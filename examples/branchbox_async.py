@@ -31,7 +31,7 @@ async def main() -> int:
 
     box = AsyncBranchbox(client, default_ttl=900)
     sandbox = await box.sandbox("docker.io/library/python:3.12-slim",
-                                command=["sleep", "infinity"], egress="off")
+                                command=["python3"], args=["-c", "import time; time.sleep(86400)"], egress="off")
     point = await box.checkpoint(sandbox, name="before-risky-change")
     branches = await box.fork(point, 4, egress="off")
     results = await box.run_all(

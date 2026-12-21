@@ -33,7 +33,9 @@ def main() -> int:
 
     box = Branchbox(client, default_ttl=900)
     sandbox = box.sandbox("docker.io/library/python:3.12-slim",
-                          command=["sleep", "infinity"], egress="off",
+                          command=["python3"],
+                          args=["-c", "import time; time.sleep(86400)"],
+                          egress="off",
                           cpus=1, memory=1024**3)
     print(f"sandbox {sandbox.id} phase={sandbox.phase}")
     # A freshly created machine can take a moment to be visible to the

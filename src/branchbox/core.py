@@ -282,14 +282,14 @@ class Branchbox(_Base):
 
     def sandbox(self, image_ref: str, *, name: str = "sandbox",
                 cpus: int = 2, memory: int = GiB(2), egress="off",
-                allow=None, command=None) -> Machine:
+                allow=None, command=None, args=None) -> Machine:
         """Fresh OCI sandbox on its own network, egress off by default."""
         label, value = normalize_egress(egress, allow)
         network = self.ensure_network()
         image = self.client.image.oci(image_ref)
         return self.client.machine.create(
             from_=image, name=name, cpus=cpus, memory=memory,
-            command=command,
+            command=command, args=args,
             devices=[self.client.machine.net(network, egress=value)],
             wait=True, timeout=120)
 
@@ -472,13 +472,13 @@ class AsyncBranchbox(_Base):
 
     async def sandbox(self, image_ref: str, *, name: str = "sandbox",
                       cpus: int = 2, memory: int = GiB(2), egress="off",
-                      allow=None, command=None) -> Machine:
+                      allow=None, command=None, args=None) -> Machine:
         label, value = normalize_egress(egress, allow)
         network = await self.ensure_network()
         image = await self.client.image.oci(image_ref)
         return await self.client.machine.create(
             from_=image, name=name, cpus=cpus, memory=memory,
-            command=command,
+            command=command, args=args,
             devices=[self.client.machine.net(network, egress=value)],
             wait=True, timeout=120)
 

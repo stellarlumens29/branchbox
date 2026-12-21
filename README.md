@@ -43,7 +43,8 @@ from branchbox import Branchbox
 
 box = Branchbox(connect())
 sandbox = box.sandbox("docker.io/library/python:3.12-slim",
-                      command=["sleep", "infinity"])   # egress off
+                      command=["python3"],
+                      args=["-c", "import time; time.sleep(86400)"])  # egress off
 point = box.checkpoint(sandbox, name="before-risky-change")
 branches = box.fork(point, 3)                          # 3 parallel attempts
 results = box.run_all(branches, [["python3", "fix_a.py"],
