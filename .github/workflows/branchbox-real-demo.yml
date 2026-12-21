@@ -239,7 +239,7 @@ jobs:
           set -euxo pipefail
           cd "$GITHUB_WORKSPACE"
           export VIRTAX_API="$CARD_IP"
-          VIRTAX_API_KEY=$(cat .virtax-state/api-key)
+          VIRTAX_API_KEY=$(cat $GATE_DIR/.virtax-state/api-key)
           echo "::add-mask::$VIRTAX_API_KEY"
           export VIRTAX_API_KEY
           python3 --version
