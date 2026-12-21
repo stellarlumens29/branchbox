@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterable, Iterable, Protocol
 
-from .errors import GRPC_STATUS_TO_CLASS, Failure, VirtaxError, fail
+from .errors import VirtaxError, detail_type_names, fail, failure_of
 
 API_PORT = 7400
 OUTSIDE_PORT = 443
@@ -156,17 +156,120 @@ def _bytes_to_b64(data: Any) -> Any:
     return data
 
 
-def _grpc_error(e: Exception) -> VirtaxError:
+def _status_details_bin(e: Exception) -> bytes | None:
+    metadata = getattr(e, "trailing_metadata", None)
+    if metadata is None:
+        return None
+    try:
+        for key, value in metadata() or ():
+            if key == "grpc-status-details-bin":
+                return value if isinstance(value, (bytes, bytearray)) \
+                    else str(value).encode("latin-1")
+    except Exception:
+        return None
+    return None
+
+
+def _grpc_error(e: Exception, pool=None) -> VirtaxError:
+    """One gRPC error -> VirtaxError with failure details decoded
+    (errors.failure_of, TS failureOf parity)."""
+    if isinstance(e, VirtaxError):
+        return e
     code = getattr(e, "code", lambda: None)()
     status = code.value[0] if code is not None else 14
-    cls = GRPC_STATUS_TO_CLASS.get(status, "unavailable")
-    details = getattr(e, "details", lambda: str(e))() or str(e)
-    return VirtaxError(Failure(cls, "api-error", details, {"grpc_status": status}))
+    details = getattr(e, "details", lambda: str(e))() or ""
+    return failure_of(status, details, _status_details_bin(e), pool)
+
+
+# -- leader following (TS internal/wire.ts, bare endpoints only) ----------
+
+LEADER_WAIT = 10.0  # seconds to keep asking through a leader election
+
+
+def host_port(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host and not host.startswith("[") \
+        else f"{host}:{port}"
+
+
+def resolve_all(host: str, port: int) -> list[str]:
+    """Every address a bare endpoint name resolves to (TS resolveAll)."""
+    import socket
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return [host]
+    out = []
+    for info in infos:
+        address = info[4][0]
+        if address not in out:
+            out.append(address)
+    return out or [host]
+
+
+def choose_leader(nodes_answer: dict, known: list[str], resolve_fn,
+                  reachable_fn) -> str | None:
+    """TS findLeader's choice: the leader control's address, followed
+    only when already known or reachable; else None (keep answering node)."""
+    leader = nodes_answer.get("leader")
+    if not leader:
+        return None
+    for control in nodes_answer.get("controls") or []:
+        if control.get("name") != leader:
+            continue
+        addresses = resolve_fn(control.get("at", ""))
+        for address in addresses:
+            if address in known:
+                return address
+        for address in addresses:
+            if reachable_fn(address):
+                return address
+        return None
+    return None
+
+
+def is_no_leader(details_bin: bytes | None) -> bool:
+    return "virtax.cluster.NoLeader" in detail_type_names(details_bin)
+
+
+def no_leader_delays(wait: float = LEADER_WAIT):
+    """Retry backoff through an election: 200ms doubling to 1s (TS)."""
+    delay, waited = 0.2, 0.0
+    while waited < wait:
+        yield delay
+        waited += delay
+        delay = min(delay * 2, 1.0)
+
+
+class _LeaderState:
+    """Known control addresses + current leader, TS Client selection:
+    leader when set, else round-robin over known."""
+
+    def __init__(self, host: str, port: int, tls: bool):
+        self.host, self.port, self.tls = host, port, tls
+        self.known: list[str] = [host] if tls else resolve_all(host, port)
+        self.leader: str | None = None
+        self._next = 0
+
+    def pick(self) -> str:
+        if self.leader:
+            return self.leader
+        address = self.known[self._next % len(self.known)]
+        self._next += 1
+        return address
+
+    def target(self, address: str) -> str:
+        return host_port(address, self.port)
+
+    def note_unavailable(self):
+        """TS: a bare UNAVAILABLE clears the leader / rotates."""
+        self.leader = None
 
 
 class GrpcTransport:
-    """Sync dynamic-protobuf transport. Leader following (Cluster.Nodes) is
-    a documented TODO; calls go to the endpoint given, as with https://."""
+    """Sync dynamic-protobuf transport. Bare endpoints follow the leader
+    via Cluster.Nodes (TS wire.ts); https:// outside stays on its name.
+    NoLeader answers retry through the election (unary, and streams
+    before their first item; bidi never, requests may be consumed)."""
 
     def __init__(self, endpoint: str, proof: str | None = None,
                  descriptor_path=None):
@@ -179,44 +282,136 @@ class GrpcTransport:
         ep = parse_endpoint(endpoint)
         self.endpoint = ep
         self._pool = _descriptor_pool(descriptor_path)
-        creds = grpc.ssl_channel_credentials() if ep.tls else None
-        self._channel = (grpc.secure_channel(ep.target, creds) if ep.tls
-                         else grpc.insecure_channel(ep.target))
-        self._metadata = (("authorization", f"Bearer {proof}"),) if proof else ()
+        port = OUTSIDE_PORT if ep.tls else int(ep.target.rsplit(":", 1)[1])
+        host = ep.host.rsplit(":", 1)[0] if not ep.tls and \
+            re.search(r":\d+$", ep.host) else ep.host
+        self._state = _LeaderState(host, port, ep.tls)
+        self._channels: dict[str, Any] = {}
+        self._metadata = ((("authorization", f"Bearer {proof}"),)
+                          if proof else ())
 
-    def _callable(self, service, method, kind):
+    def _channel_for(self, address: str):
+        if address not in self._channels:
+            target = self._state.target(address)
+            if self.endpoint.tls:
+                creds = self._grpc.ssl_channel_credentials()
+                self._channels[address] = self._grpc.secure_channel(
+                    target, creds)
+            else:
+                self._channels[address] = self._grpc.insecure_channel(target)
+        return self._channels[address]
+
+    def _callable(self, channel, service, method, kind):
         req_cls, res_cls = _message_classes(self._pool, service, method)
         path = f"/{SERVICE_PACKAGES[service]}.{service}/{method}"
-        fn = getattr(self._channel, kind)
-        return fn(path, request_serializer=lambda d: _from_wire(req_cls, d).SerializeToString(),
-                  response_deserializer=lambda b: _to_wire(res_cls.FromString(b)))
+        fn = getattr(channel, kind)
+        return fn(path,
+                  request_serializer=lambda d: _from_wire(
+                      req_cls, d).SerializeToString(),
+                  response_deserializer=lambda b: _to_wire(
+                      res_cls.FromString(b)))
+
+    def _reachable(self, address: str) -> bool:
+        try:
+            self._grpc.channel_ready_future(
+                self._channel_for(address)).result(timeout=1)
+            return True
+        except Exception:
+            return False
+
+    def find_leader(self):
+        """Best-effort Cluster.Nodes leader lookup; never raises."""
+        if self.endpoint.tls:
+            return
+        try:
+            answer = self._callable(
+                self._channel_for(self._state.pick()),
+                "Cluster", "Nodes", "unary_unary")(
+                    {}, metadata=self._metadata, timeout=5)
+            leader = choose_leader(
+                answer, self._state.known,
+                lambda at: resolve_all(at, self._state.port),
+                self._reachable)
+            if leader:
+                if leader not in self._state.known:
+                    self._state.known.append(leader)
+                self._state.leader = leader
+        except Exception:
+            pass
+
+    def _raw_unary(self, service, method, request):
+        channel = self._channel_for(self._state.pick())
+        return self._callable(channel, service, method, "unary_unary")(
+            request, metadata=self._metadata)
 
     def unary(self, service, method, request):
-        try:
-            return self._callable(service, method, "unary_unary")(
-                request, metadata=self._metadata)
-        except Exception as e:
-            raise _grpc_error(e) from e
+        delays = no_leader_delays()
+        while True:
+            try:
+                return self._raw_unary(service, method, request)
+            except Exception as e:
+                details_bin = _status_details_bin(e)
+                if is_no_leader(details_bin):
+                    delay = next(delays, None)
+                    if delay is not None:
+                        import time
+                        time.sleep(delay)
+                        self.find_leader()
+                        continue
+                elif not details_bin and _status_of(e) == 14:
+                    self._state.note_unavailable()
+                    self.find_leader()
+                raise _grpc_error(e, self._pool) from e
 
     def server_stream(self, service, method, request):
-        try:
-            yield from self._callable(service, method, "unary_stream")(
-                request, metadata=self._metadata)
-        except Exception as e:
-            raise _grpc_error(e) from e
+        delays = no_leader_delays()
+        while True:
+            started = False
+            try:
+                channel = self._channel_for(self._state.pick())
+                for item in self._callable(
+                        channel, service, method, "unary_stream")(
+                        request, metadata=self._metadata):
+                    started = True
+                    yield item
+                return
+            except Exception as e:
+                details_bin = _status_details_bin(e)
+                if not started and is_no_leader(details_bin):
+                    delay = next(delays, None)
+                    if delay is not None:
+                        import time
+                        time.sleep(delay)
+                        self.find_leader()
+                        continue
+                if not details_bin and _status_of(e) == 14:
+                    self._state.note_unavailable()
+                    self.find_leader()
+                raise _grpc_error(e, self._pool) from e
 
     def bidi(self, service, method, requests):
         try:
-            yield from self._callable(service, method, "stream_stream")(
+            channel = self._channel_for(self._state.pick())
+            yield from self._callable(channel, service, method,
+                                      "stream_stream")(
                 iter(requests), metadata=self._metadata)
         except Exception as e:
-            raise _grpc_error(e) from e
+            raise _grpc_error(e, self._pool) from e
 
     def close(self):
-        self._channel.close()
+        for channel in self._channels.values():
+            channel.close()
+        self._channels.clear()
+
+
+def _status_of(e: Exception) -> int:
+    code = getattr(e, "code", lambda: None)()
+    return code.value[0] if code is not None else 14
 
 
 class AsyncGrpcTransport:
+    """Async mirror: leader following + NoLeader retry as GrpcTransport."""
+
     def __init__(self, endpoint: str, proof: str | None = None,
                  descriptor_path=None):
         try:
@@ -228,43 +423,135 @@ class AsyncGrpcTransport:
         ep = parse_endpoint(endpoint)
         self.endpoint = ep
         self._pool = _descriptor_pool(descriptor_path)
-        creds = grpc.ssl_channel_credentials() if ep.tls else None
-        self._channel = (grpc.aio.secure_channel(ep.target, creds) if ep.tls
-                         else grpc.aio.insecure_channel(ep.target))
-        self._metadata = (("authorization", f"Bearer {proof}"),) if proof else ()
+        port = OUTSIDE_PORT if ep.tls else int(ep.target.rsplit(":", 1)[1])
+        host = ep.host.rsplit(":", 1)[0] if not ep.tls and \
+            re.search(r":\d+$", ep.host) else ep.host
+        self._state = _LeaderState(host, port, ep.tls)
+        self._channels: dict[str, Any] = {}
+        self._metadata = ((("authorization", f"Bearer {proof}"),)
+                          if proof else ())
 
-    def _callable(self, service, method, kind):
+    def _channel_for(self, address: str):
+        if address not in self._channels:
+            target = self._state.target(address)
+            if self.endpoint.tls:
+                creds = self._grpc.ssl_channel_credentials()
+                self._channels[address] = self._grpc.aio.secure_channel(
+                    target, creds)
+            else:
+                self._channels[address] = self._grpc.aio.insecure_channel(
+                    target)
+        return self._channels[address]
+
+    def _callable(self, channel, service, method, kind):
         req_cls, res_cls = _message_classes(self._pool, service, method)
         path = f"/{SERVICE_PACKAGES[service]}.{service}/{method}"
-        fn = getattr(self._channel, kind)
-        return fn(path, request_serializer=lambda d: _from_wire(req_cls, d).SerializeToString(),
-                  response_deserializer=lambda b: _to_wire(res_cls.FromString(b)))
+        fn = getattr(channel, kind)
+        return fn(path,
+                  request_serializer=lambda d: _from_wire(
+                      req_cls, d).SerializeToString(),
+                  response_deserializer=lambda b: _to_wire(
+                      res_cls.FromString(b)))
+
+    async def _reachable(self, address: str) -> bool:
+        import asyncio
+        try:
+            await asyncio.wait_for(
+                self._channel_for(address).channel_ready(), timeout=1)
+            return True
+        except Exception:
+            return False
+
+    async def find_leader(self):
+        if self.endpoint.tls:
+            return
+        try:
+            answer = await self._callable(
+                self._channel_for(self._state.pick()),
+                "Cluster", "Nodes", "unary_unary")(
+                    {}, metadata=self._metadata, timeout=5)
+            leader_name = answer.get("leader")
+            for control in answer.get("controls") or []:
+                if control.get("name") != leader_name:
+                    continue
+                addresses = resolve_all(control.get("at", ""),
+                                        self._state.port)
+                chosen = next((a for a in addresses
+                               if a in self._state.known), None)
+                if chosen is None:
+                    for address in addresses:
+                        if await self._reachable(address):
+                            chosen = address
+                            break
+                if chosen:
+                    if chosen not in self._state.known:
+                        self._state.known.append(chosen)
+                    self._state.leader = chosen
+        except Exception:
+            pass
 
     async def unary(self, service, method, request):
-        try:
-            return await self._callable(service, method, "unary_unary")(
-                request, metadata=self._metadata)
-        except Exception as e:
-            raise _grpc_error(e) from e
+        import asyncio
+        delays = no_leader_delays()
+        while True:
+            try:
+                channel = self._channel_for(self._state.pick())
+                return await self._callable(
+                    channel, service, method, "unary_unary")(
+                        request, metadata=self._metadata)
+            except Exception as e:
+                details_bin = _status_details_bin(e)
+                if is_no_leader(details_bin):
+                    delay = next(delays, None)
+                    if delay is not None:
+                        await asyncio.sleep(delay)
+                        await self.find_leader()
+                        continue
+                elif not details_bin and _status_of(e) == 14:
+                    self._state.note_unavailable()
+                    await self.find_leader()
+                raise _grpc_error(e, self._pool) from e
 
     async def server_stream(self, service, method, request):
-        try:
-            async for item in self._callable(service, method, "unary_stream")(
-                    request, metadata=self._metadata):
-                yield item
-        except Exception as e:
-            raise _grpc_error(e) from e
+        import asyncio
+        delays = no_leader_delays()
+        while True:
+            started = False
+            try:
+                channel = self._channel_for(self._state.pick())
+                async for item in self._callable(
+                        channel, service, method, "unary_stream")(
+                        request, metadata=self._metadata):
+                    started = True
+                    yield item
+                return
+            except Exception as e:
+                details_bin = _status_details_bin(e)
+                if not started and is_no_leader(details_bin):
+                    delay = next(delays, None)
+                    if delay is not None:
+                        await asyncio.sleep(delay)
+                        await self.find_leader()
+                        continue
+                if not details_bin and _status_of(e) == 14:
+                    self._state.note_unavailable()
+                    await self.find_leader()
+                raise _grpc_error(e, self._pool) from e
 
     async def bidi(self, service, method, requests):
         async def gen():
             async for r in requests:
                 yield r
         try:
-            async for item in self._callable(service, method, "stream_stream")(
+            channel = self._channel_for(self._state.pick())
+            async for item in self._callable(
+                    channel, service, method, "stream_stream")(
                     gen(), metadata=self._metadata):
                 yield item
         except Exception as e:
-            raise _grpc_error(e) from e
+            raise _grpc_error(e, self._pool) from e
 
     async def close(self):
-        await self._channel.close()
+        for channel in self._channels.values():
+            await channel.close()
+        self._channels.clear()

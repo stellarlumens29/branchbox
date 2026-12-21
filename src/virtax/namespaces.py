@@ -22,7 +22,7 @@ from .models import (ApiKey, Certificate, ClusterEvent, ClusterVersion,
                      GuestService, Host, HostService, Issuer, Node, Person,
                      Pool, PublicPort, PublicRange, RegistryCredential,
                      Reporting, Secret, SecretRef, SecretStore, Session,
-                     SshGateway, SshKey, Totals, Zone, _time)
+                     LicenseSeen, SshGateway, SshKey, Totals, Zone, _time)
 
 
 class Ranges:
@@ -637,3 +637,21 @@ class UsageReports:
 
     def get(self):
         return Reporting.from_wire(self._t.unary("UsageReports", "Get", {}))
+
+
+class Licenses:
+    """TS Licenses: install/get/remove. The text is the license itself;
+    it is never logged, kept, or put in an error by this SDK."""
+
+    def __init__(self, t):
+        self._t = t
+
+    def install(self, text):
+        return LicenseSeen.from_wire(
+            self._t.unary("License", "Install", {"text": text}))
+
+    def get(self):
+        return LicenseSeen.from_wire(self._t.unary("License", "Get", {}))
+
+    def remove(self):
+        return LicenseSeen.from_wire(self._t.unary("License", "Remove", {}))

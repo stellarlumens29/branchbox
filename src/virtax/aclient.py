@@ -7,26 +7,33 @@ import time
 
 from .anamespaces import (AsyncAccess, AsyncCertificates, AsyncCluster,
                           AsyncEvents, AsyncGateways, AsyncGuestServices,
-                          AsyncHosts, AsyncHostServices, AsyncIssuers,
+                          AsyncHosts, AsyncHostServices, AsyncIssuers, AsyncLicenses,
                           AsyncNodes, AsyncPorts, AsyncRanges,
                           AsyncRegistryCredentials, AsyncSecrets,
                           AsyncUsageReports, AsyncZones)
 from .client import _as_bytes, _path_bytes
 from .convert import (block_device, create_machine_request, describing,
-                      device_in, egress_in, enum_value, matching, net_device)
-from .errors import fail
+                      device_in, egress_in, enum_value, environment_in,
+                      environment_out, matching, net_device, services_in,
+                      services_out)
+from .errors import VirtaxError, fail
 from .ids import ref
-from .models import Disk, ExecResult, FsEntry, Image, Machine, Network, Point
+from .models import (Disk, ExecResult, FsEntry, Image, Machine,
+                     MoveProgress, Network, Point, judged)
+from .streams import AsyncDuplex, AsyncGuestChannel, AsyncProcess
 from .transport import AsyncGrpcTransport, AsyncTransport, resolve_options
 
 
 class AsyncNetworks:
     def __init__(self, t): self._t = t
 
-    async def create(self, *, range=None, name=None, labels=None, tags=None):
+    async def create(self, *, range=None, extern=None, name=None,
+                     labels=None, tags=None):
         req = {**describing(name, labels, tags)}
         if range is not None:
             req["range"] = range
+        if extern is not None:
+            req["extern"] = extern
         return Network.from_wire(await self._t.unary("Network", "Create", req))
 
     async def get(self, network):
@@ -36,6 +43,27 @@ class AsyncNetworks:
     async def list(self, *, name=None, labels=None, tags=None):
         ans = await self._t.unary("Network", "List", matching(name, labels, tags))
         return [Network.from_wire(w) for w in ans.get("networks") or []]
+
+    async def update(self, network, *, name=None, labels=None, tags=None,
+                     extern=None):
+        req = {"network": ref(network), **describing(name, labels, tags)}
+        if extern is not None:
+            req["extern"] = extern
+        return Network.from_wire(await self._t.unary("Network", "Update", req))
+
+    async def members(self, network, machines):
+        nid = ref(network)
+        out = []
+        for m in await machines.list(network=nid):
+            for d in m.devices:
+                net = d.get("net") or {}
+                if net.get("network") == nid and net.get("address"):
+                    ip = net["address"]
+                    mac = ":".join(["02", "00"] + [
+                        f"{int(part):02x}" for part in ip.split(".")])
+                    out.append({"machine": m.id, "net": net.get("name", ""),
+                                "ip": ip, "mac": mac})
+        return out
 
     async def remove(self, network):
         await self._t.unary("Network", "Remove", {"network": ref(network)})
@@ -60,21 +88,56 @@ class AsyncDisks:
             "disk": ref(disk), **describing(name, labels, tags)}))
         return await self.ready(made) if wait else made
 
-    async def from_image(self, image, *, architecture=None, name=None,
-                         labels=None, tags=None, wait=False):
+    async def from_image(self, image, *, credentials=None, architecture=None,
+                         name=None, labels=None, tags=None, wait=False):
         req = {"image": image, **describing(name, labels, tags)}
         if architecture is not None:
             req["architecture"] = enum_value(architecture, "architecture")
+        if isinstance(credentials, str) or hasattr(credentials, "id"):
+            req["credential"] = ref(credentials)
+        elif credentials is not None:
+            pw = credentials["password"]
+            req["credentials"] = {"username": credentials["username"],
+                                  **({"text": pw} if isinstance(pw, str)
+                                     else {"secret": pw})}
         made = Disk.from_wire(await self._t.unary("Disk", "FromImage", req))
         return await self.ready(made) if wait else made
+
+    async def from_url(self, url, *, name=None, labels=None, tags=None,
+                       wait=False):
+        made = Disk.from_wire(await self._t.unary("Disk", "FromUrl", {
+            "url": url, **describing(name, labels, tags)}))
+        return await self.ready(made) if wait else made
+
+    async def grow(self, disk, *, size):
+        return Disk.from_wire(await self._t.unary(
+            "Disk", "Grow", {"disk": ref(disk), "size": size}))
 
     async def get(self, disk):
         return Disk.from_wire(await self._t.unary(
             "Disk", "Get", {"disk": ref(disk)}))
 
-    async def list(self, *, name=None, labels=None, tags=None):
-        ans = await self._t.unary("Disk", "List", matching(name, labels, tags))
+    async def list(self, *, frozen=None, unused=None, name=None,
+                   labels=None, tags=None):
+        req = matching(name, labels, tags)
+        if frozen is not None:
+            req["frozen"] = frozen
+        if unused is not None:
+            req["unused"] = unused
+        ans = await self._t.unary("Disk", "List", req)
         return [Disk.from_wire(w) for w in ans.get("disks") or []]
+
+    async def update(self, disk, *, name=None, labels=None, tags=None):
+        return Disk.from_wire(await self._t.unary("Disk", "Update", {
+            "disk": ref(disk), **describing(name, labels, tags)}))
+
+    async def pin(self, disk, *, on=None):
+        return Disk.from_wire(await self._t.unary(
+            "Disk", "Pin", {"disk": ref(disk), "on": list(on or [])}))
+
+    async def unpin(self, disk):
+        return Disk.from_wire(await self._t.unary(
+            "Disk", "Unpin", {"disk": ref(disk)}))
 
     async def remove(self, disk):
         await self._t.unary("Disk", "Remove", {"disk": ref(disk)})
@@ -101,6 +164,18 @@ class AsyncPoints:
             raise fail("conflict", "point-failed", p.failed, point=p.id)
         return p
 
+    async def update(self, point, *, name=None, labels=None, tags=None):
+        return Point.from_wire(await self._t.unary("Point", "Update", {
+            "point": ref(point), **describing(name, labels, tags)}))
+
+    async def pin(self, point, *, on=None):
+        return Point.from_wire(await self._t.unary(
+            "Point", "Pin", {"point": ref(point), "on": list(on or [])}))
+
+    async def unpin(self, point):
+        return Point.from_wire(await self._t.unary(
+            "Point", "Unpin", {"point": ref(point)}))
+
     async def remove(self, point):
         await self._t.unary("Point", "Remove", {"point": ref(point)})
 
@@ -115,7 +190,18 @@ class AsyncImages:
                 await self._disks.from_image(from_, **options))
         else:
             ready = await self._disks.ready(from_)
-        return Image(kind="oci", disk=ready.id)
+        says = ready.raw.get("says") or {}
+        return Image(kind="oci", disk=ready.id, reference=says.get("image"),
+                     digest=says.get("digest"),
+                     defaults={"command": says.get("command") or [],
+                               "args": says.get("args") or [],
+                               "env": says.get("env") or {}})
+
+    async def efi(self, from_, **options) -> Image:
+        if isinstance(from_, dict) and "url" in from_:
+            made = await self._disks.from_url(from_["url"], **options)
+            return Image(kind="efi", disk=(await self._disks.ready(made)).id)
+        return Image(kind="efi", disk=ref(from_))
 
     async def point(self, point, *, disk=None) -> Image:
         ready = await self._points.ready(point)
@@ -128,15 +214,47 @@ class AsyncImages:
 class AsyncMachineFs:
     def __init__(self, t): self._t = t
 
-    async def read(self, machine, path, *, user=None) -> bytes:
+    async def read_stream(self, machine, path, *, offset=None, length=None,
+                          user=None):
         req = {"machine": ref(machine), "path": _path_bytes(path)}
-        if user:
+        if offset is not None:
+            req["offset"] = offset
+        if length is not None:
+            req["length"] = length
+        if user is not None:
             req["user"] = user
-        chunks = []
+        received = 0
         async for item in self._t.server_stream("Fs", "Read", req):
             if "bytes" in item:
-                chunks.append(_as_bytes(item["bytes"]))
+                chunk = _as_bytes(item["bytes"])
+                received += len(chunk)
+                yield chunk
+            elif "end" in item:
+                sent = int((item["end"] or {}).get("sent", received))
+                if sent != received:
+                    raise fail("unavailable", "cut-short",
+                               "the file stream ended early",
+                               sent=sent, received=received)
+
+    async def read(self, machine, path, *, offset=None, length=None,
+                   user=None) -> bytes:
+        chunks = []
+        async for chunk in self.read_stream(
+                machine, path, offset=offset, length=length, user=user):
+            chunks.append(chunk)
         return b"".join(chunks)
+
+    async def read_text(self, machine, path, **kw) -> str:
+        return (await self.read(machine, path, **kw)).decode()
+
+    async def exists(self, machine, path, *, user=None) -> bool:
+        try:
+            await self.stat(machine, path, user=user)
+            return True
+        except VirtaxError as error:
+            if error.cls == "missing":
+                return False
+            raise
 
     async def write(self, machine, path, data, *, mode=None, user=None):
         raw = data.encode() if isinstance(data, str) else bytes(data)
@@ -169,19 +287,89 @@ class AsyncMachineFs:
         return [FsEntry.from_wire(w)
                 async for w in self._t.server_stream("Fs", "List", req)]
 
+    async def mkdir(self, machine, path, *, mode=None, user=None):
+        req = {"machine": ref(machine), "path": _path_bytes(path)}
+        if mode is not None:
+            req["mode"] = mode
+        if user is not None:
+            req["user"] = user
+        await self._t.unary("Fs", "Mkdir", req)
+
+    async def remove(self, machine, path, *, recursive=None, user=None):
+        req = {"machine": ref(machine), "path": _path_bytes(path)}
+        if recursive is not None:
+            req["recursive"] = recursive
+        if user is not None:
+            req["user"] = user
+        await self._t.unary("Fs", "Remove", req)
+
+    async def rename(self, machine, from_path, to_path, *, overwrite=None,
+                     user=None):
+        req = {"machine": ref(machine), "from": _path_bytes(from_path),
+               "to": _path_bytes(to_path)}
+        if overwrite is not None:
+            req["overwrite"] = overwrite
+        if user is not None:
+            req["user"] = user
+        return FsEntry.from_wire(await self._t.unary("Fs", "Rename", req))
+
+    async def realpath(self, machine, path, *, user=None) -> str:
+        req = {"machine": ref(machine), "path": _path_bytes(path)}
+        if user is not None:
+            req["user"] = user
+        ans = await self._t.unary("Fs", "Realpath", req)
+        return _as_bytes(ans.get("path", b"")).decode(
+            errors="surrogateescape")
+
 
 class AsyncMachines:
-    block = staticmethod(block_device)
-    net = staticmethod(net_device)
+    # block/net: constructors stay sync (existing surface); the TS state
+    # lookup block(machine, name)/net(machine, name) returns a coroutine
+    # to await. See client.Machines for the dispatch rule.
+    def block(self, machine_or_disk, name="data", mount_at=None):
+        if str(ref(machine_or_disk)).startswith("mch_") and mount_at is None:
+            return self._device_state(machine_or_disk, "block", name)
+        return block_device(machine_or_disk, name, mount_at)
+
+    def net(self, machine_or_network, name=None, *, ip=None, egress=None,
+            names=None):
+        if name is not None and ip is None and egress is None \
+                and names is None \
+                and str(ref(machine_or_network)).startswith("mch_"):
+            return self._device_state(machine_or_network, "net", name)
+        return net_device(machine_or_network, name or "main", ip, egress,
+                          names)
+
+    async def _device_state(self, machine, kind, name):
+        current = await self.get(machine)
+        for device in current.devices:
+            body = device.get(kind)
+            if body and body.get("name") == name:
+                state = {"kind": kind, **body}
+                if kind == "net" and body.get("address"):
+                    octets = body["address"].split(".")
+                    if len(octets) == 4:
+                        state["mac"] = "02:00:" + ":".join(
+                            f"{int(o):02x}" for o in octets)
+                return state
+        raise fail("missing", "no-such-device",
+                   f"the machine has no {kind} device named {name}",
+                   name=name)
 
     def __init__(self, t, points):
         self._t, self._points = t, points
         self.fs = AsyncMachineFs(t)
 
-    async def create(self, *, from_, wait=False, timeout=None, **options):
+    async def create(self, *, from_, wait=False, arrival=False,
+                     timeout=None, **options):
         machine = Machine.from_wire(await self._t.unary(
-            "Machine", "Create", create_machine_request(from_=from_, **options)))
-        return await self.until(machine, "running", timeout=timeout) if wait else machine
+            "Machine", "Create",
+            create_machine_request(from_=from_, **options)))
+        if arrival or wait:
+            return await self._wait_arrival(
+                machine, phase="running", asked="start", timeout=timeout,
+                want_arrival=arrival)
+        return machine
 
     async def get(self, machine):
         return Machine.from_wire(await self._t.unary(
@@ -203,8 +391,13 @@ class AsyncMachines:
         ans = await self._t.unary("Machine", "List", req)
         return [Machine.from_wire(w) for w in ans.get("machines") or []]
 
+    async def update(self, machine, *, name=None, labels=None, tags=None):
+        return Machine.from_wire(await self._t.unary("Machine", "Update", {
+            "machine": ref(machine), **describing(name, labels, tags)}))
+
     async def remove(self, machine, *, disks=None):
-        ans = await self._t.unary("Machine", "Remove", {"machine": ref(machine)})
+        ans = await self._t.unary("Machine", "Remove",
+                                  {"machine": ref(machine)})
         left = list(ans.get("left") or [])
         removed = []
         if disks in ("boot", "all") and left:
@@ -215,44 +408,97 @@ class AsyncMachines:
         return {"removed": ans.get("removed", ref(machine)),
                 "disks": removed, "left": left}
 
-    async def _wanted(self, rpc, machine, extra=None, wait_phase=None, timeout=None):
+    async def _wanted(self, rpc, machine, extra=None, wait_phase=None,
+                      asked=None, wait=False, arrival=False, timeout=None):
         ans = await self._t.unary(
             "Machine", rpc, {"machine": ref(machine), **(extra or {})})
-        return await self.until(machine, wait_phase, timeout=timeout) if wait_phase else ans
+        if arrival or wait:
+            return await self._wait_arrival(
+                machine, phase=wait_phase, asked=asked, timeout=timeout,
+                want_arrival=arrival)
+        return ans
 
-    async def start(self, machine, *, wait=False, timeout=None):
-        return await self._wanted("Start", machine,
-                                  wait_phase="running" if wait else None, timeout=timeout)
+    async def start(self, machine, *, wait=False, arrival=False,
+                    timeout=None):
+        return await self._wanted("Start", machine, wait_phase="running",
+                                  asked="start", wait=wait,
+                                  arrival=arrival, timeout=timeout)
 
-    async def stop(self, machine, *, force=None, grace=None, wait=False, timeout=None):
+    async def stop(self, machine, *, force=None, grace=None, wait=False,
+                   arrival=False, timeout=None):
         extra = {}
         if force is not None:
             extra["force"] = force
         if grace is not None:
             extra["grace"] = grace
         return await self._wanted("Stop", machine, extra,
-                                  wait_phase="stopped" if wait else None, timeout=timeout)
+                                  wait_phase="stopped", wait=wait,
+                                  arrival=arrival, timeout=timeout)
 
-    async def pause(self, machine, *, wait=False, timeout=None):
-        return await self._wanted("Pause", machine,
-                                  wait_phase="paused" if wait else None, timeout=timeout)
+    async def restart(self, machine, *, force=None, grace=None,
+                      arrival=False, timeout=None):
+        stopped = await self.stop(machine, force=force, grace=grace,
+                                  arrival=arrival, wait=not arrival,
+                                  timeout=timeout)
+        if arrival and not stopped.arrived:
+            return stopped
+        return await self.start(machine, arrival=arrival,
+                                wait=not arrival, timeout=timeout)
 
-    async def resume(self, machine, *, wait=False, timeout=None):
-        return await self._wanted("Resume", machine,
-                                  wait_phase="running" if wait else None, timeout=timeout)
+    async def pause(self, machine, *, wait=False, arrival=False,
+                    timeout=None):
+        return await self._wanted("Pause", machine, wait_phase="paused",
+                                  wait=wait, arrival=arrival,
+                                  timeout=timeout)
 
-    async def hibernate(self, machine, *, wait=False, timeout=None):
+    async def resume(self, machine, *, wait=False, arrival=False,
+                     timeout=None):
+        return await self._wanted("Resume", machine, wait_phase="running",
+                                  wait=wait, arrival=arrival,
+                                  timeout=timeout)
+
+    async def hibernate(self, machine, *, wait=False, arrival=False,
+                        timeout=None):
         return await self._wanted("Hibernate", machine,
-                                  wait_phase="hibernated" if wait else None, timeout=timeout)
+                                  wait_phase="hibernated",
+                                  asked="hibernation", wait=wait,
+                                  arrival=arrival, timeout=timeout)
 
-    async def wake(self, machine, *, wait=False, timeout=None):
-        return await self._wanted("Wake", machine,
-                                  wait_phase="running" if wait else None, timeout=timeout)
+    async def wake(self, machine, *, wait=False, arrival=False,
+                   timeout=None):
+        return await self._wanted("Wake", machine, wait_phase="running",
+                                  wait=wait, arrival=arrival,
+                                  timeout=timeout)
 
-    async def capture(self, machine, *, name=None, labels=None, tags=None, wait=False):
+    async def capture(self, machine, *, name=None, labels=None, tags=None,
+                      wait=False):
         point = Point.from_wire(await self._t.unary("Machine", "Capture", {
             "machine": ref(machine), **describing(name, labels, tags)}))
         return await self._points.ready(point) if wait else point
+
+    async def move(self, machine, *, to=None, held_still_at_most=None,
+                   wait=False, arrival=False, timeout=None):
+        before = await self.get(machine) if (wait or arrival) else None
+        req = {"machine": ref(machine)}
+        if to is not None:
+            req["to"] = to
+        if held_still_at_most is not None:
+            req["held_still_at_most"] = held_still_at_most
+        ans = await self._t.unary("Machine", "Move", req)
+        if wait or arrival:
+            return await self._wait_arrival(
+                machine, moved_to=to,
+                moved_from=before.on if before else None,
+                move_known=True, asked="move", timeout=timeout,
+                want_arrival=arrival)
+        return Machine.from_wire(ans) if "shape" in ans \
+            else await self.get(machine)
+
+    async def back(self, machine, *, silent=None):
+        req = {"machine": ref(machine)}
+        if silent is not None:
+            req["silent"] = silent
+        return Machine.from_wire(await self._t.unary("Machine", "Back", req))
 
     async def resize(self, machine, *, cpus=None, memory=None):
         req = {"machine": ref(machine)}
@@ -262,11 +508,34 @@ class AsyncMachines:
             req["memory"] = memory
         return Machine.from_wire(await self._t.unary("Machine", "Resize", req))
 
+    async def add_device(self, machine, device):
+        return Machine.from_wire(await self._t.unary("Machine", "Plug", {
+            "machine": ref(machine), "device": device_in(device)}))
+
+    async def add_block(self, machine, *, disk, name="data", mount_at=None):
+        return await self.add_device(
+            machine, block_device(disk, name, mount_at))
+
+    async def add_net(self, machine, *, network, name="main", ip=None,
+                      egress=None, names=None):
+        return await self.add_device(
+            machine, net_device(network, name, ip, egress, names))
+
+    async def remove_device(self, machine, name):
+        return Machine.from_wire(await self._t.unary("Machine", "Unplug", {
+            "machine": ref(machine), "name": name}))
+
     async def set_egress(self, machine, net, egress):
         return Machine.from_wire(await self._t.unary("Machine", "Egress", {
-            "machine": ref(machine), "net": net, "egress": egress_in(egress)}))
+            "machine": ref(machine), "net": net,
+            "egress": egress_in(egress)}))
 
-    async def until(self, machine, phase, *, timeout=None, poll_interval=0.25):
+    async def set_names(self, machine, net, names):
+        return Machine.from_wire(await self._t.unary("Machine", "Names", {
+            "machine": ref(machine), "net": net, "names": list(names)}))
+
+    async def until(self, machine, phase, *, timeout=None,
+                    poll_interval=0.25):
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             current = await self.get(machine)
@@ -277,8 +546,223 @@ class AsyncMachines:
                            f"machine {ref(machine)} did not reach {phase}")
             await asyncio.sleep(poll_interval)
 
-    async def exec(self, machine, command, *, input=None, cwd=None, env=None,
-                   user=None, timeout=None) -> ExecResult:
+    async def _wait_arrival(self, machine, *, phase=None, moved_to=None,
+                            moved_from=None, move_known=False, asked=None,
+                            timeout=None, poll_interval=0.25,
+                            want_arrival=False):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        seen_switched = seen_current = False
+
+        def judge(current):
+            nonlocal seen_switched, seen_current
+            if move_known and moved_to is not None:
+                if current.on == moved_to or \
+                        current.arriving_from == moved_to:
+                    seen_switched = True
+                if current.moving == moved_to or current.on == moved_to \
+                        or current.arriving_from is not None:
+                    seen_current = True
+            return judged(current, phase=phase, moved_to=moved_to,
+                          moved_from=moved_from, move_known=move_known,
+                          asked=asked, seen_switched=seen_switched,
+                          seen_current=seen_current)
+
+        def finish(arrival):
+            if want_arrival or arrival.arrived:
+                return arrival if want_arrival else arrival.machine
+            raise fail("conflict", arrival.state.replace("_", "-"),
+                       arrival.why or
+                       f"the wait ended {arrival.state.replace('_', ' ')}",
+                       machine=arrival.machine.id, doing=arrival.doing)
+
+        def timed_out(current):
+            raise fail("unavailable", "timed-out",
+                       f"machine {ref(machine)} did not arrive "
+                       f"(phase={current.phase} wanted={current.wanted} "
+                       f"on={current.on})")
+
+        try:
+            async for current in self.watch(machine, refollow=False):
+                arrival = judge(current)
+                if arrival is not None:
+                    return finish(arrival)
+                if deadline is not None and time.monotonic() >= deadline:
+                    timed_out(current)
+        except VirtaxError as error:
+            if error.code not in ("not-in-api", "unreachable"):
+                raise
+        while True:
+            current = await self.get(machine)
+            arrival = judge(current)
+            if arrival is not None:
+                return finish(arrival)
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out(current)
+            await asyncio.sleep(poll_interval)
+
+    async def watch(self, machine, *, refollow=True, after=None):
+        machine_id = ref(machine)
+        current = await self.get(machine_id)
+        import copy
+        last = copy.deepcopy(current.raw)
+        yield current
+        cursor = after
+        while True:
+            req = {"follow": True, "machine": machine_id}
+            if cursor is not None:
+                req["after"] = cursor
+            try:
+                async for event in self._t.server_stream(
+                        "Cluster", "Events", req):
+                    if isinstance(event.get("at"), int):
+                        cursor = event["at"]
+                    what = event.get("what")
+                    body = event.get(what) or {} if what else {}
+                    if what == "machine_removed" and \
+                            body.get("machine") == machine_id:
+                        return
+                    if body.get("machine") not in (None, machine_id):
+                        continue
+                    try:
+                        current = await self.get(machine_id)
+                    except VirtaxError as error:
+                        if error.cls == "missing":
+                            return
+                        raise
+                    if current.raw != last:
+                        last = copy.deepcopy(current.raw)
+                        yield current
+            except VirtaxError as error:
+                if error.code == "not-in-api":
+                    return
+                raise
+            if not refollow:
+                return
+            await asyncio.sleep(0.25)
+
+    async def moving(self, machine):
+        async for item in self._t.server_stream(
+                "Machine", "Moving", {"machine": ref(machine)}):
+            yield MoveProgress.from_wire(item)
+
+    async def console(self, machine) -> AsyncDuplex:
+        return AsyncDuplex(self._t, "Machine", "Console",
+                           [{"machine": ref(machine)}], field="typed")
+
+    async def spawn(self, machine, command, *, cwd=None, env=None,
+                    user=None, terminal=None, timeout=None, keep=None,
+                    as_=None) -> AsyncProcess:
+        spec: dict = {"command": list(command)}
+        if cwd is not None:
+            spec["cwd"] = cwd
+        if env is not None:
+            spec["env"] = dict(env)
+        if user is not None:
+            spec["user"] = user
+        if terminal is not None:
+            spec["terminal"] = {"columns": terminal[0], "rows": terminal[1]}
+        if timeout is not None:
+            spec["timeout"] = timeout
+        if keep is not None:
+            spec["keep"] = keep
+        if as_ is not None:
+            spec["as"] = as_
+        return AsyncProcess(self._t, "Exec",
+                            {"start": {"machine": ref(machine),
+                                       "exec": spec}})
+
+    async def join(self, machine, as_) -> AsyncProcess:
+        return AsyncProcess(self._t, "Join",
+                            {"start": {"machine": ref(machine),
+                                       "exec": as_}})
+
+    async def connect(self, machine, *, shell="/bin/sh", user=None,
+                      terminal=(80, 24)) -> AsyncProcess:
+        return await self.spawn(machine, [shell], user=user,
+                                terminal=terminal)
+
+    async def tunnel(self, machine, port=None, *, address=None,
+                     socket=None) -> AsyncDuplex:
+        start: dict = {"machine": ref(machine)}
+        if socket is not None:
+            start["socket"] = socket
+        else:
+            target = {"port": port}
+            if address is not None:
+                target["address"] = address
+            start["port"] = target
+        return AsyncDuplex(self._t, "Inside", "Tunnel", [start],
+                           field="chunk")
+
+    async def service(self, machine, service) -> AsyncGuestChannel:
+        return AsyncGuestChannel(self._t, machine, service)
+
+    async def set_environment(self, machine, environment):
+        return Machine.from_wire(await self._t.unary(
+            "Inside", "Environment",
+            {"machine": ref(machine),
+             "environment": environment_in(environment)}))
+
+    async def set_env(self, machine, name, value):
+        current = await self.get(machine)
+        environment = environment_out(current.raw.get("inside"))
+        if value is None:
+            environment["env"].pop(name, None)
+        else:
+            environment["env"][name] = value
+        return await self.set_environment(machine, environment)
+
+    async def _set_services(self, machine, services):
+        return Machine.from_wire(await self._t.unary(
+            "Inside", "Services",
+            {"machine": ref(machine), "services": services_in(services)}))
+
+    async def add_service(self, machine, service, config=None):
+        current = await self.get(machine)
+        services = [s for s in services_out(
+            (current.raw.get("inside") or {}).get("services"))
+            if s["service"] != service]
+        entry = {"service": service}
+        if config is not None:
+            entry["config"] = config
+        services.append(entry)
+        return await self._set_services(machine, services)
+
+    async def configure_service(self, machine, service, config):
+        current = await self.get(machine)
+        services = services_out(
+            (current.raw.get("inside") or {}).get("services"))
+        for entry in services:
+            if entry["service"] == service:
+                entry["config"] = config
+        return await self._set_services(machine, services)
+
+    async def remove_service(self, machine, service):
+        current = await self.get(machine)
+        services = [s for s in services_out(
+            (current.raw.get("inside") or {}).get("services"))
+            if s["service"] != service]
+        return await self._set_services(machine, services)
+
+    async def add_cpu(self, machine, count=1):
+        current = await self.get(machine)
+        return await self.resize(machine, cpus=current.cpus + count)
+
+    async def remove_cpu(self, machine, count=1):
+        current = await self.get(machine)
+        return await self.resize(machine, cpus=current.cpus - count)
+
+    async def add_memory(self, machine, amount):
+        current = await self.get(machine)
+        return await self.resize(machine, memory=current.memory + amount)
+
+    async def remove_memory(self, machine, amount):
+        current = await self.get(machine)
+        return await self.resize(machine, memory=current.memory - amount)
+
+    async def exec(self, machine, command, *, input=None, cwd=None,
+                   env=None, user=None, timeout=None, keep=None, as_=None,
+                   terminal=None) -> ExecResult:
         exec_req = {"command": list(command)}
         if cwd is not None:
             exec_req["cwd"] = cwd
@@ -288,13 +772,22 @@ class AsyncMachines:
             exec_req["user"] = user
         if timeout is not None:
             exec_req["timeout"] = timeout
+        if keep is not None:
+            exec_req["keep"] = keep
+        if as_ is not None:
+            exec_req["as"] = as_
+        if terminal is not None:
+            exec_req["terminal"] = {"columns": terminal[0],
+                                    "rows": terminal[1]}
 
         async def requests():
             yield {"start": {"machine": ref(machine), "exec": exec_req}}
             if input is not None:
                 yield {"typed": {"bytes": input.encode()
-                                 if isinstance(input, str) else bytes(input)}}
+                                 if isinstance(input, str)
+                                 else bytes(input)}}
             yield {"typed": {"end": True}}
+
         output, errors, code = [], [], 128
         async for item in self._t.bidi("Inside", "Exec", requests()):
             if "output" in item:
@@ -306,6 +799,16 @@ class AsyncMachines:
                 code = int(exited["code"]) if "code" in exited else 128
         return ExecResult(code=code, output=b"".join(output),
                           errors=b"".join(errors))
+
+    async def logs(self, machine, *, follow=None, tail=None):
+        req = {"machine": ref(machine)}
+        if follow is not None:
+            req["follow"] = follow
+        if tail is not None:
+            req["tail"] = tail
+        async for item in self._t.server_stream("Inside", "Logs", req):
+            yield item
+
 
 
 class AsyncClient:
@@ -334,6 +837,7 @@ class AsyncClient:
         self.events = AsyncEvents(transport)
         self.usage_reports = AsyncUsageReports(transport)
         self.usage = self.usage_reports
+        self.license = AsyncLicenses(transport)
 
     async def wait_for_ready(self, thing):
         if isinstance(thing, Disk) or str(ref(thing)).startswith("dsk_"):

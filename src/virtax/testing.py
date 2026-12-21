@@ -12,6 +12,15 @@ from typing import Callable
 from .errors import fail
 
 
+def _streaming(fn):
+    """Mark a bidi handler interactive: it receives a request iterator
+    and answers as requests arrive instead of after the list closes."""
+    def wrap(requests):
+        yield from fn(requests)
+    wrap.streaming = True
+    return wrap
+
+
 class FakeTransport:
     """Record calls; answer from handlers keyed by (service, method)."""
 
@@ -39,9 +48,23 @@ class FakeTransport:
         yield from self._handler(service, method)(request)
 
     def bidi(self, service, method, requests):
+        handler = self._handler(service, method)
+        if getattr(handler, "streaming", False):
+            # interactive handler: consumes requests as they arrive,
+            # answers as it goes (console/tunnel/spawn in InMemoryControl)
+            recorded = []
+
+            def tapped():
+                for request in requests:
+                    recorded.append(request)
+                    yield request
+
+            self.calls.append((service, method, {"requests": recorded}))
+            yield from handler(tapped())
+            return
         reqs = list(requests)
         self.calls.append((service, method, {"requests": reqs}))
-        yield from self._handler(service, method)(reqs)
+        yield from handler(reqs)
 
     def close(self):
         pass
@@ -60,9 +83,60 @@ class AsyncFakeTransport:
             yield item
 
     async def bidi(self, service, method, requests):
-        reqs = [r async for r in requests]
-        for item in self._sync.bidi(service, method, reqs):
-            yield item
+        handler = self._sync.handlers.get((service, method))
+        if handler is None or not getattr(handler, "streaming", False):
+            reqs = [r async for r in requests]
+            for item in self._sync.bidi(service, method, reqs):
+                yield item
+            return
+        # bridge the sync streaming handler on a thread so async callers
+        # can write, read the answer, then write again
+        import asyncio
+        import queue
+        import threading
+        loop = asyncio.get_running_loop()
+        in_q: queue.Queue = queue.Queue()
+        out_q: asyncio.Queue = asyncio.Queue()
+        recorded = []
+        self._sync.calls.append((service, method, {"requests": recorded}))
+
+        def request_iter():
+            while True:
+                item = in_q.get()
+                if item is None:
+                    return
+                recorded.append(item)
+                yield item
+
+        def run():
+            try:
+                for answer in handler(request_iter()):
+                    loop.call_soon_threadsafe(out_q.put_nowait, answer)
+                loop.call_soon_threadsafe(out_q.put_nowait, None)
+            except BaseException as error:
+                loop.call_soon_threadsafe(out_q.put_nowait, error)
+
+        threading.Thread(target=run, daemon=True,
+                         name="virtax-fake-bidi").start()
+
+        async def pump_in():
+            try:
+                async for request in requests:
+                    in_q.put(request)
+            finally:
+                in_q.put(None)
+
+        pump = asyncio.ensure_future(pump_in())
+        try:
+            while True:
+                item = await out_q.get()
+                if item is None:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            pump.cancel()
 
     async def close(self):
         pass
@@ -123,6 +197,9 @@ class InMemoryControl(FakeTransport):
         self.person = {"id": "person-1", "email": "fake@example.com",
                        "name": "Fake Person"}
         self._next_port = 30000
+        self.cluster_id = "fake-cluster"
+        self.license_state: dict = {"cluster": self.cluster_id, "none": {}}
+        self.kept_execs: dict[tuple[str, str], dict] = {}
         self._install()
         self._install_extended()
 
@@ -178,14 +255,24 @@ class InMemoryControl(FakeTransport):
                            ("Wake", "PHASE_RUNNING")):
             h[("Machine", rpc)] = lambda r, p=phase: self._phase(r, p)
         h[("Machine", "Capture")] = self._capture
-        h[("Machine", "Move")] = lambda r: self._get(self.machines, r["machine"], "machine")
-        h[("Machine", "Back")] = lambda r: self._get(self.machines, r["machine"], "machine")
+        h[("Machine", "Move")] = self._machine_move
+        h[("Machine", "Back")] = self._machine_back
+        h[("Machine", "Console")] = _streaming(self._console)
+        h[("Machine", "Moving")] = self._moving
+        h[("License", "Install")] = self._license_install
+        h[("License", "Get")] = lambda r: self.license_state
+        h[("License", "Remove")] = self._license_remove
+        h[("Inside", "Join")] = _streaming(self._join)
+        h[("Inside", "Tunnel")] = _streaming(self._tunnel)
+        h[("Inside", "Call")] = _streaming(self._call)
+        h[("Inside", "Environment")] = self._environment
+        h[("Inside", "Services")] = self._services
         h[("Machine", "Resize")] = self._resize
         h[("Machine", "Plug")] = self._plug
         h[("Machine", "Unplug")] = self._unplug
         h[("Machine", "Egress")] = self._egress
         h[("Machine", "Names")] = lambda r: self._get(self.machines, r["machine"], "machine")
-        h[("Inside", "Exec")] = self._exec
+        h[("Inside", "Exec")] = _streaming(self._exec)
         h[("Inside", "Logs")] = lambda r: iter([])
         h[("Fs", "Read")] = self._fs_read
         h[("Fs", "Write")] = self._fs_write
@@ -277,6 +364,9 @@ class InMemoryControl(FakeTransport):
         wire = {"id": mid, "shape": shape, "phase": "PHASE_RUNNING",
                 "wanted": "PHASE_RUNNING", "on": req.get("on", "worker-0"),
                 **self._described(req)}
+        if req.get("inside"):
+            import copy
+            wire["inside"] = copy.deepcopy(req["inside"])
         self.machines[mid] = wire
         self.files[mid] = files
         self._event("machine_created", {"machine": mid})
@@ -309,6 +399,9 @@ class InMemoryControl(FakeTransport):
         wire = self._get(self.machines, req["machine"], "machine")
         wire["phase"] = phase
         wire["wanted"] = phase
+        wire.pop("called_off", None)
+        self._event("machine_phase", {"machine": req["machine"],
+                                      "phase": phase})
         return {"machine": req["machine"], "wanted": phase}
 
     def _capture(self, req):
@@ -352,21 +445,166 @@ class InMemoryControl(FakeTransport):
         return wire
 
     def _exec(self, requests):
-        start = requests[0]["start"]
+        """Streaming: typed bytes echo back as output as they arrive; with
+        no input the joined command answers on end (deterministic demo).
+        A registered exec_handler still sees the whole stdin at end."""
+        first = next(requests, None)
+        if first is None:
+            return
+        start = first["start"]
         machine_id = start["machine"]
         self._get(self.machines, machine_id, "machine")
-        command = start["exec"].get("command") or []
-        stdin = b"".join((r.get("typed") or {}).get("bytes", b"")
-                         for r in requests[1:])
+        spec = start["exec"]
+        command = spec.get("command") or []
+        if spec.get("as") and spec.get("keep"):
+            key = (machine_id, spec["as"])
+            if key in self.kept_execs:
+                raise fail("conflict", "name-taken",
+                           "a kept command already has that name",
+                           name=spec["as"])
+            self.kept_execs[key] = {"command": command}
+        stdin = b""
+        for request in requests:
+            typed = request.get("typed") or {}
+            if typed.get("bytes"):
+                stdin += typed["bytes"]
+                if self.exec_handler is None:
+                    yield {"output": typed["bytes"]}
+            if typed.get("end"):
+                break
+            if typed.get("signal"):
+                yield {"exited": {"signal": typed["signal"]
+                                  .removeprefix("SIGNAL_").lower()}}
+                return
         if self.exec_handler is not None:
             code, output, errors = self.exec_handler(machine_id, command, stdin)
+            if output:
+                yield {"output": output}
+            if errors:
+                yield {"errors": errors}
+            yield {"exited": {"code": code}}
         else:
-            code, output, errors = 0, (" ".join(command) + "\n").encode(), b""
-        if output:
-            yield {"output": output}
-        if errors:
-            yield {"errors": errors}
-        yield {"exited": {"code": code}}
+            if not stdin:
+                yield {"output": (" ".join(command) + "\n").encode()}
+            yield {"exited": {"code": 0}}
+
+    def _join(self, requests):
+        first = next(requests, None)
+        if first is None:
+            return
+        start = first["start"]
+        machine_id, name = start["machine"], start.get("exec", "")
+        self._get(self.machines, machine_id, "machine")
+        kept = self.kept_execs.get((machine_id, name))
+        if kept is None:
+            raise fail("missing", "no-such-exec",
+                       "no kept command has that name", name=name)
+        yield {"output": (" ".join(kept["command"]) + "\n").encode()}
+        for request in requests:
+            typed = request.get("typed") or {}
+            if typed.get("bytes"):
+                yield {"output": typed["bytes"]}
+            if typed.get("end"):
+                break
+        yield {"exited": {"code": 0}}
+
+    def _console(self, requests):
+        first = next(requests, None)
+        if first is None:
+            return
+        self._get(self.machines, first["machine"], "machine")
+        for request in requests:
+            typed = request.get("typed") or {}
+            if typed.get("bytes"):
+                yield {"bytes": typed["bytes"]}
+
+    def _tunnel(self, requests):
+        first = next(requests, None)
+        if first is None:
+            return
+        self._get(self.machines, first["machine"], "machine")
+        for request in requests:
+            chunk = request.get("chunk") or {}
+            if chunk.get("bytes"):
+                yield {"bytes": chunk["bytes"]}
+
+    def _call(self, requests):
+        first = next(requests, None)
+        if first is None:
+            return
+        start = first["start"]
+        self._get(self.machines, start["machine"], "machine")
+        for request in requests:
+            chunk = request.get("chunk") or {}
+            if chunk.get("bytes"):
+                yield {"bytes": chunk["bytes"]}
+
+    def _environment(self, req):
+        wire = self._get(self.machines, req["machine"], "machine")
+        wire.setdefault("inside", {})["environment"] = req["environment"]
+        return wire
+
+    def _services(self, req):
+        wire = self._get(self.machines, req["machine"], "machine")
+        wire.setdefault("inside", {})["services"] = req["services"]
+        return wire
+
+    def _machine_move(self, req):
+        wire = self._get(self.machines, req["machine"], "machine")
+        origin = wire.get("on", "worker-0")
+        dest = req.get("to") or ("worker-1" if origin != "worker-1"
+                                 else "worker-0")
+        wire["on"] = dest
+        wire.pop("moving", None)
+        wire.pop("arriving", None)  # fake settles instantly; no go-back window
+        wire.pop("called_off", None)
+        self._event("machine_moved", {"machine": req["machine"],
+                                      "from": origin, "to": dest})
+        return {"machine": req["machine"], "wanted": wire["wanted"]}
+
+    def _machine_back(self, req):
+        wire = self._get(self.machines, req["machine"], "machine")
+        arriving = wire.pop("arriving", None)
+        if arriving:
+            wire["on"] = arriving.get("from", wire.get("on", "worker-0"))
+        wire.pop("moving", None)
+        return wire
+
+    def _moving(self, req):
+        wire = self._get(self.machines, req["machine"], "machine")
+        dest = wire.get("moving")
+        if not dest:
+            raise fail("conflict", "not-moving",
+                       "the machine is not moving", machine=req["machine"])
+        origin = wire.get("on", "worker-0")
+        for step in ("STEP_PREPARING", "STEP_COPYING_MEMORY",
+                     "STEP_SWITCHING_OVER", "STEP_DONE"):
+            yield {"machine": req["machine"], "from": origin, "to": dest,
+                   "step": step, "remaining": 0}
+
+    def _license_install(self, req):
+        text = req.get("text", "")
+        if not text.startswith("virtax-lic1_"):
+            # never echo the text back: it is the license itself
+            raise fail("invalid", "not-taken",
+                       "the license was not taken", why="not-a-license")
+        self.license_state = {
+            "cluster": self.cluster_id,
+            "valid": {"license": {
+                "id": "lic_fake", "licensee": "Fake Licensee",
+                "issued": dict(self._TS),
+                "expires": {"seconds": self._TS["seconds"] + 365 * 86400,
+                            "nanos": 0},
+                "grace": 30, "terms": "TERMS_COMMERCIAL",
+                "features": []}}}
+        return self.license_state
+
+    def _license_remove(self, req):
+        if "none" in self.license_state:
+            raise fail("missing", "no-license",
+                       "the cluster holds no license")
+        self.license_state = {"cluster": self.cluster_id, "none": {}}
+        return self.license_state
 
     # -- extended namespaces --------------------------------------------
     _TS = {"seconds": 1767225600, "nanos": 0}

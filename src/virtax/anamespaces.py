@@ -17,7 +17,7 @@ from .models import (ApiKey, Certificate, ClusterEvent, ClusterVersion,
                      GuestService, Host, HostService, Issuer, Node, Person,
                      Pool, PublicPort, PublicRange, RegistryCredential,
                      Reporting, Secret, SecretRef, SecretStore, Session,
-                     SshGateway, SshKey, Totals, Zone, _time)
+                     LicenseSeen, SshGateway, SshKey, Totals, Zone, _time)
 
 
 class AsyncRanges:
@@ -632,3 +632,19 @@ class AsyncUsageReports:
 
     async def get(self):
         return Reporting.from_wire(await self._t.unary("UsageReports", "Get", {}))
+
+
+class AsyncLicenses:
+    def __init__(self, t):
+        self._t = t
+
+    async def install(self, text):
+        return LicenseSeen.from_wire(
+            await self._t.unary("License", "Install", {"text": text}))
+
+    async def get(self):
+        return LicenseSeen.from_wire(await self._t.unary("License", "Get", {}))
+
+    async def remove(self):
+        return LicenseSeen.from_wire(
+            await self._t.unary("License", "Remove", {}))

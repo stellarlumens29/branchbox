@@ -211,3 +211,86 @@ def timestamp_in(value) -> dict:
         ms = int(float(value) * 1000)
     seconds, rem_ms = divmod(ms, 1000)
     return {"seconds": seconds, "nanos": rem_ms * 1_000_000}
+
+
+def env_value_in(value) -> dict:
+    """str -> {value}; SecretRef/{store,name}/(store,name) -> {secret}."""
+    if isinstance(value, str):
+        return {"value": value}
+    return {"secret": secret_ref_in(value)}
+
+
+def environment_in(environment: dict | None) -> dict:
+    """{env, env_from, files} (TS Environment, snake_case) -> wire."""
+    environment = environment or {}
+    out: dict[str, Any] = {}
+    if environment.get("env") is not None:
+        out["env"] = {k: env_value_in(v)
+                      for k, v in environment["env"].items()}
+    if environment.get("env_from") is not None:
+        out["env_from"] = [ref(s) for s in environment["env_from"]]
+    if environment.get("files") is not None:
+        files = []
+        for f in environment["files"]:
+            wire = {"path": f["path"], "secret": secret_ref_in(f["secret"])}
+            if f.get("mode") is not None:
+                wire["mode"] = f["mode"]
+            if f.get("user") is not None:
+                wire["user"] = f["user"]
+            files.append(wire)
+        out["files"] = files
+    return out
+
+
+def environment_out(inside: dict | None) -> dict:
+    """Wire inside.environment -> {env, env_from, files} for set_env."""
+    environment = (inside or {}).get("environment") or {}
+    env = {}
+    for name, value in (environment.get("env") or {}).items():
+        if isinstance(value, str):
+            env[name] = value
+        elif isinstance(value, dict) and "secret" in value:
+            env[name] = dict(value["secret"])
+        elif isinstance(value, dict):
+            env[name] = value.get("value", "")
+    files = []
+    for f in environment.get("files") or []:
+        entry = {"path": f.get("path", ""), "secret": dict(f.get("secret") or {})}
+        if "mode" in f:
+            entry["mode"] = f["mode"]
+        if "user" in f:
+            entry["user"] = f["user"]
+        files.append(entry)
+    return {"env": env,
+            "env_from": list(environment.get("env_from") or []),
+            "files": files}
+
+
+def services_in(services) -> list:
+    """[{service, config?}] -> wire; config rides as a JSON string."""
+    import json as _json
+    out = []
+    for used in services or []:
+        wire = {"service": used["service"]}
+        if used.get("config") is not None:
+            wire["config"] = (used["config"] if isinstance(used["config"], str)
+                              else _json.dumps(used["config"]))
+        out.append(wire)
+    return out
+
+
+def services_out(wire_services) -> list:
+    import json as _json
+    out = []
+    for used in wire_services or []:
+        entry = {"service": used.get("service", "")}
+        if "config" in used:
+            cfg = used["config"]
+            if isinstance(cfg, str) and cfg:
+                try:
+                    cfg = _json.loads(cfg)
+                except ValueError:
+                    pass
+            entry["config"] = cfg
+        out.append(entry)
+    return out

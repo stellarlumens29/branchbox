@@ -23,8 +23,9 @@ codegen needs those roots too (generate_protos.py checks and says so).
 machine, point, range, port, gateway, host, zone, issuer, certificate,
 secret, registryCredential, guestService, hostService, access, node,
 cluster, events, license, usageReports; plus `waitForReady(disk|point)` and
-`close()`. ~169 unique namespace methods (machine alone 43 incl. fs 11
-under `machine.fs`). Examples: access, efi, fork, fresh-machine,
+`close()`. **177 unique namespace methods** (machine 44, plus fs 11
+under `machine.fs`; counted from the exported interfaces, overloads
+and property-style methods deduped). Examples: access, efi, fork, fresh-machine,
 guest-service, hibernate, host-service, ids, ingress, inside, operate,
 rollback, template. ~37 test files.
 
@@ -70,36 +71,83 @@ Layers:
 5. `branchbox.core` — checkpoint/fork/run/meter/keep-winner/rollback on
    points, per-branch egress, local metering (labelled local, not billing).
 
-## Coverage (honest, counted 22 Dec)
+## Coverage (honest, recounted 22 Dec after gap closure)
 
-Sync client implemented, fake-tested:
-network 6/6, disk 11/11, point 6/6, image 3/3, machine 26/43, fs 10/11
-= **62/80 core methods (78%)**, **62/169 of the full TS surface (37%)**.
-RPCs touched: Network 5/5, Disk 12/12, Point 7/7, Machine 19/21,
-Inside 2/7, Fs 8/8 = **53/155 (34%)**.
-Async client: core subset (~35 methods), same request building.
-Not implemented: the other 16 namespaces, machine watch/moving/console/
-spawn/join/connect/tunnel/service/env conveniences, fs.read_stream,
-events-based until (polling fallback, documented), leader following,
-grpc-status-details-bin failure-field decoding (class+message only),
-Arrival semantics for wait variants (until() raises timed-out instead).
+Denominator correction: the earlier "155/169 (92%)" used a wrong total.
+Counting unique method names across the 22 exported TS namespace
+interfaces (overloads deduped, property-style methods included) gives
+**177**. Against that:
 
-## Remaining work, prioritised for 12 days
+- **Sync client: 177/177 namespace methods present**, fake-tested.
+  access 12, disk 11, zone 7, events 1, fs 11, gateway 9, image 3,
+  range 2, port 7, host 10, license 3, machine 44, network 6, node 9,
+  cluster 5, point 6, registryCredential 5, secret 11, guestService 2,
+  hostService 2, issuer 2, certificate 8, usageReports 1.
+  Plus pair/paired helpers beyond the Access interface, and client
+  wait_for_ready/close.
+- **Async client: 177/177 present** (same inventory script, method
+  presence; behaviour fake-tested per area, not every method
+  individually). Async block/net state lookups return a coroutine to
+  await, because the sync device constructors keep their surface.
+- **RPCs: 155/155** have InMemoryControl fake handlers (was 145/155:
+  License 3, Machine Console/Moving, Inside Join/Tunnel/Call/
+  Environment/Services now covered).
+- Tests: **84 passing** (`PYTHONPATH=src python3 -m unittest discover
+  -s tests`), including 35 gap tests in tests/test_gaps.py. No
+  protobuf/grpcio needed for the suite.
 
-1. **Server gate (day 1-2, blocks everything real):** prove free virtax
-   single-node (GitHub Actions ubuntu-26.04 KVM route) or get organizer
-   server; then generate descriptor.bin from full proto roots and run
-   examples/fresh_machine.py + fork.py against the real cluster.
-2. Failure-details decoding (google.rpc.Status -> code/fields) + codes table
-   parity test vs TS errors.ts. (day 2-3)
-3. Streaming processes: spawn/join/connect/tunnel/console/logs follow,
-   fs.read_stream/write streaming. (day 3-5)
-4. Ingress namespaces port/host/range/zone/gateway + secret/registry —
-   Branchbox needs ports for demo URLs. (day 5-7)
-5. Branchbox hardening: async fan-out run_all, diff of branch filesystems,
-   TTL cleanup, egress presets, metering from usageReports when available.
-   (day 7-9)
-6. Remaining namespaces access/node/cluster/events/license/usage/services
-   as time allows; leader following; Arrival waits. (day 9-10)
-7. README/examples polish, demo video <=3min on real cluster, register +
-   hand in early (re-hand-in allowed). (day 10-12)
+What landed in gap closure (22 Dec):
+- license install/get/remove (`LicenseSeen`/`License` models; license
+  text never echoed in errors).
+- machine watch (Cluster.Events follow, refollow), moving
+  (MoveProgress stream), console/spawn/join/connect/tunnel/service
+  (Duplex/Process/GuestChannel in `streams.py`, sync thread-pumped +
+  async), set_environment/set_env, add/configure/remove_service,
+  add/remove_cpu/memory, net/block device-state lookups.
+- fs.read_stream with TS cut-short check; read() rides it.
+- Failure-details decoding: pure-Python google.rpc.Status/Any wire
+  parser, detail type -> kebab/renamed code, by-reason table (149
+  sentences) and known-code set (139) in parity with TS failures.ts,
+  fields_of camelCase/secret-flatten/lacks/path, OutcomeUnknown /
+  timed-out / cancelled / not-in-api / unmapped branches. Named detail
+  fields need the descriptor pool; without it fields decode generically
+  by field number (code still names itself).
+- Leader following for bare endpoints via Cluster.Nodes: resolve-all,
+  leader choice only when known/reachable, round-robin otherwise,
+  UNAVAILABLE clears leader, NoLeader retry 200ms->1s up to 10s
+  (unary + pre-first-item streams; bidi never retries). https://
+  outside does not follow, as TS. Pure helpers unit-tested; the gRPC
+  channel plumbing itself is **not** exercised here (grpcio/protobuf
+  absent in this VM).
+- Arrival waits: `arrival=True` on create/start/stop/restart/pause/
+  resume/hibernate/wake/move returns Arrival (arrived/called_off/
+  overtaken, TS judged logic incl. move undo/third-node). Legacy
+  `wait=True` still returns the Machine and raises on
+  called-off/overtaken (Branchbox compatibility; TS wait:true returns
+  Arrival). Waits judge over watch() event states first, polling
+  fallback when the stream ends; timeout is a Python-side bound.
+
+Still not implemented / not proven:
+- Guest/host service **runtimes** (TS serveGuestService /
+  hostServiceRuntime) and the TS signIn() convenience wrapper
+  (pair/paired RPC helpers exist).
+- Real-cluster verification of this SDK surface: everything above is
+  fake-tested. The free-server gate passed separately (GitHub Actions
+  single-node virtax, machine/point/fork proven 22 Dec), but descriptor
+  generation + dynamic-protobuf transport + leader following have not
+  yet run against that cluster from this code.
+- Events watch refollow and until() remain hybrid: until() polls;
+  arrival waits fall back to polling when the events stream ends.
+- InMemoryControl simplifications: phases flip instantly, move settles
+  instantly (no arriving/go-back window unless seeded), exec echoes
+  typed bytes, console/tunnel/call echo, license accepts any
+  `virtax-lic1_` text. It is a test double, not a cluster.
+
+## Remaining work, prioritised
+
+1. **Real-cluster SDK proof:** generate descriptor.bin from full proto
+   roots, run examples + a license/watch/spawn smoke against the
+   gate-proven single-node cluster; fix dynamic-protobuf mismatches.
+2. Guest/host service runtimes + signIn wrapper, if time after (1).
+3. README/examples polish, demo video <=3min on real cluster, register
+   + hand in early (re-hand-in allowed).

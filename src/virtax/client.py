@@ -9,13 +9,18 @@ import time
 from typing import Iterable
 
 from .convert import (block_device, create_machine_request, describing,
-                      device_in, egress_in, enum_value, matching, net_device)
-from .errors import fail
+                      device_in, egress_in, enum_value, environment_in,
+                      environment_out, matching, net_device, services_in,
+                      services_out)
+from .errors import VirtaxError, fail
 from .ids import checked, ref
-from .models import Disk, ExecResult, FsEntry, Image, Machine, Network, Point
+from .models import (Arrival, Disk, ExecResult, FsEntry, Image, Machine,
+                     MoveProgress, Network, Point, judged)
+from .streams import Duplex, GuestChannel, Process
 from .namespaces import (Access, Certificates, Cluster, Events, Gateways,
                          GuestServices, Hosts, HostServices, Issuers, Nodes,
-                         Ports, Ranges, RegistryCredentials, Secrets,
+                         Licenses, Ports, Ranges, RegistryCredentials,
+                         Secrets,
                          UsageReports, Zones)
 from .transport import GrpcTransport, Transport, resolve_options
 
@@ -217,7 +222,10 @@ class MachineFs:
     def __init__(self, t: Transport):
         self._t = t
 
-    def read(self, machine, path, *, offset=None, length=None, user=None) -> bytes:
+    def read_stream(self, machine, path, *, offset=None, length=None,
+                    user=None):
+        """TS readStream: byte chunks as they come; the end marker's sent
+        count is checked, a short stream fails unavailable/cut-short."""
         req = {"machine": ref(machine), "path": _path_bytes(path)}
         if offset is not None:
             req["offset"] = offset
@@ -225,13 +233,22 @@ class MachineFs:
             req["length"] = length
         if user is not None:
             req["user"] = user
-        chunks = []
+        received = 0
         for item in self._t.server_stream("Fs", "Read", req):
             if "bytes" in item:
-                b = item["bytes"]
-                chunks.append(b if isinstance(b, (bytes, bytearray))
-                              else _b64(b))
-        return b"".join(bytes(c) for c in chunks)
+                chunk = _as_bytes(item["bytes"])
+                received += len(chunk)
+                yield chunk
+            elif "end" in item:
+                sent = int((item["end"] or {}).get("sent", received))
+                if sent != received:
+                    raise fail("unavailable", "cut-short",
+                               "the file stream ended early",
+                               sent=sent, received=received)
+
+    def read(self, machine, path, *, offset=None, length=None, user=None) -> bytes:
+        return b"".join(self.read_stream(machine, path, offset=offset,
+                                         length=length, user=user))
 
     def read_text(self, machine, path, **kw) -> str:
         return self.read(machine, path, **kw).decode()
@@ -315,17 +332,55 @@ def _b64(value) -> bytes:
 
 
 class Machines:
-    block = staticmethod(block_device)
-    net = staticmethod(net_device)
+    # block/net double as device constructors (existing Python surface)
+    # and TS state lookups block(machine, name)/net(machine, name):
+    # a machine id (mch_...) plus a plain name reads state, anything
+    # else builds a device dict for create/add_device.
+    def block(self, machine_or_disk, name="data", mount_at=None):
+        if str(ref(machine_or_disk)).startswith("mch_") and mount_at is None:
+            return self._device_state(machine_or_disk, "block", name)
+        return block_device(machine_or_disk, name, mount_at)
+
+    def net(self, machine_or_network, name=None, *, ip=None, egress=None,
+            names=None):
+        if name is not None and ip is None and egress is None \
+                and names is None \
+                and str(ref(machine_or_network)).startswith("mch_"):
+            return self._device_state(machine_or_network, "net", name)
+        return net_device(machine_or_network, name or "main", ip, egress,
+                          names)
+
+    def _device_state(self, machine, kind, name):
+        current = self.get(machine)
+        for device in current.devices:
+            body = device.get(kind)
+            if body and body.get("name") == name:
+                state = {"kind": kind, **body}
+                if kind == "net" and body.get("address"):
+                    octets = body["address"].split(".")
+                    if len(octets) == 4:
+                        state["mac"] = "02:00:" + ":".join(
+                            f"{int(o):02x}" for o in octets)
+                return state
+        raise fail("missing", "no-such-device",
+                   f"the machine has no {kind} device named {name}",
+                   name=name)
 
     def __init__(self, t: Transport, points: Points):
         self._t, self._points = t, points
         self.fs = MachineFs(t)
 
-    def create(self, *, from_, wait=False, timeout=None, **options) -> Machine:
+    def create(self, *, from_, wait=False, arrival=False, timeout=None,
+               **options):
+        """wait=True returns the running Machine (legacy); arrival=True
+        returns an Arrival (TS wait semantics). See _wait_arrival."""
         req = create_machine_request(from_=from_, **options)
         machine = Machine.from_wire(self._t.unary("Machine", "Create", req))
-        return self.until(machine, "running", timeout=timeout) if wait else machine
+        if arrival or wait:
+            return self._wait_arrival(machine, phase="running",
+                                      asked="start", timeout=timeout,
+                                      want_arrival=arrival)
+        return machine
 
     def get(self, machine):
         return Machine.from_wire(self._t.unary(
@@ -365,58 +420,78 @@ class Machines:
         return {"removed": ans.get("removed", ref(machine)),
                 "disks": removed_disks, "left": left}
 
-    def _wanted(self, rpc, machine, extra=None, wait_phase=None, timeout=None):
+    def _wanted(self, rpc, machine, extra=None, wait_phase=None,
+                asked=None, wait=False, arrival=False, timeout=None):
         req = {"machine": ref(machine), **(extra or {})}
         ans = self._t.unary("Machine", rpc, req)
-        if wait_phase:
-            return self.until(machine, wait_phase, timeout=timeout)
+        if arrival or wait:
+            return self._wait_arrival(machine, phase=wait_phase, asked=asked,
+                                      timeout=timeout,
+                                      want_arrival=arrival)
         return ans
 
-    def start(self, machine, *, wait=False, timeout=None):
-        return self._wanted("Start", machine,
-                            wait_phase="running" if wait else None, timeout=timeout)
+    def start(self, machine, *, wait=False, arrival=False, timeout=None):
+        return self._wanted("Start", machine, wait_phase="running",
+                            asked="start", wait=wait, arrival=arrival,
+                            timeout=timeout)
 
-    def stop(self, machine, *, force=None, grace=None, wait=False, timeout=None):
+    def stop(self, machine, *, force=None, grace=None, wait=False,
+             arrival=False, timeout=None):
         extra = {}
         if force is not None:
             extra["force"] = force
         if grace is not None:
             extra["grace"] = grace
-        return self._wanted("Stop", machine, extra,
-                            wait_phase="stopped" if wait else None, timeout=timeout)
+        return self._wanted("Stop", machine, extra, wait_phase="stopped",
+                            wait=wait, arrival=arrival, timeout=timeout)
 
-    def restart(self, machine, *, force=None, grace=None, timeout=None):
-        self.stop(machine, force=force, grace=grace, wait=True, timeout=timeout)
-        return self.start(machine, wait=True, timeout=timeout)
+    def restart(self, machine, *, force=None, grace=None, arrival=False,
+                timeout=None):
+        stopped = self.stop(machine, force=force, grace=grace,
+                            arrival=arrival, wait=not arrival,
+                            timeout=timeout)
+        if arrival and not stopped.arrived:
+            return stopped
+        return self.start(machine, arrival=arrival, wait=not arrival,
+                          timeout=timeout)
 
-    def pause(self, machine, *, wait=False, timeout=None):
-        return self._wanted("Pause", machine,
-                            wait_phase="paused" if wait else None, timeout=timeout)
+    def pause(self, machine, *, wait=False, arrival=False, timeout=None):
+        return self._wanted("Pause", machine, wait_phase="paused",
+                            wait=wait, arrival=arrival, timeout=timeout)
 
-    def resume(self, machine, *, wait=False, timeout=None):
-        return self._wanted("Resume", machine,
-                            wait_phase="running" if wait else None, timeout=timeout)
+    def resume(self, machine, *, wait=False, arrival=False, timeout=None):
+        return self._wanted("Resume", machine, wait_phase="running",
+                            wait=wait, arrival=arrival, timeout=timeout)
 
-    def hibernate(self, machine, *, wait=False, timeout=None):
-        return self._wanted("Hibernate", machine,
-                            wait_phase="hibernated" if wait else None, timeout=timeout)
+    def hibernate(self, machine, *, wait=False, arrival=False, timeout=None):
+        return self._wanted("Hibernate", machine, wait_phase="hibernated",
+                            asked="hibernation", wait=wait, arrival=arrival,
+                            timeout=timeout)
 
-    def wake(self, machine, *, wait=False, timeout=None):
-        return self._wanted("Wake", machine,
-                            wait_phase="running" if wait else None, timeout=timeout)
+    def wake(self, machine, *, wait=False, arrival=False, timeout=None):
+        return self._wanted("Wake", machine, wait_phase="running",
+                            wait=wait, arrival=arrival, timeout=timeout)
 
     def capture(self, machine, *, name=None, labels=None, tags=None, wait=False):
         point = Point.from_wire(self._t.unary("Machine", "Capture", {
             "machine": ref(machine), **describing(name, labels, tags)}))
         return self._points.ready(point) if wait else point
 
-    def move(self, machine, *, to=None, held_still_at_most=None):
+    def move(self, machine, *, to=None, held_still_at_most=None,
+             wait=False, arrival=False, timeout=None):
+        before = self.get(machine) if (wait or arrival) else None
         req = {"machine": ref(machine)}
         if to is not None:
             req["to"] = to
         if held_still_at_most is not None:
             req["held_still_at_most"] = held_still_at_most
-        return Machine.from_wire(self._t.unary("Machine", "Move", req))
+        ans = self._t.unary("Machine", "Move", req)
+        if wait or arrival:
+            return self._wait_arrival(
+                machine, moved_to=to, moved_from=before.on if before else None,
+                move_known=True, asked="move", timeout=timeout,
+                want_arrival=arrival)
+        return Machine.from_wire(ans) if "shape" in ans else self.get(machine)
 
     def back(self, machine, *, silent=None):
         req = {"machine": ref(machine)}
@@ -457,8 +532,8 @@ class Machines:
             "machine": ref(machine), "net": net, "names": list(names)}))
 
     def until(self, machine, phase, *, timeout=None, poll_interval=0.25):
-        """Poll until phase. TS follows cluster events; polling is the
-        documented fallback until Events.Watch lands (see ARCHITECTURE)."""
+        """Wait until the machine is in phase; returns it, or timed-out.
+        (Arrival-judged waits live on the lifecycle calls: arrival=True.)"""
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             current = self.get(machine)
@@ -470,8 +545,233 @@ class Machines:
                            f"(phase={current.phase} wanted={current.wanted})")
             time.sleep(poll_interval)
 
+    def _wait_arrival(self, machine, *, phase=None, moved_to=None,
+                      moved_from=None, move_known=False, asked=None,
+                      timeout=None, poll_interval=0.25, want_arrival=False):
+        """TS Arrival wait, judged by models.judged() over watch() states
+        (events when the stream lives, polling when it ends early).
+        timeout is a Python-side bound TS does not impose; None waits
+        until judged. Legacy wait=True unwraps arrived to the Machine
+        and raises on called-off/overtaken."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        seen_switched = seen_current = False
+
+        def judge(current):
+            nonlocal seen_switched, seen_current
+            if move_known and moved_to is not None:
+                if current.on == moved_to or \
+                        current.arriving_from == moved_to:
+                    seen_switched = True
+                if current.moving == moved_to or current.on == moved_to \
+                        or current.arriving_from is not None:
+                    seen_current = True
+            return judged(current, phase=phase, moved_to=moved_to,
+                          moved_from=moved_from, move_known=move_known,
+                          asked=asked, seen_switched=seen_switched,
+                          seen_current=seen_current)
+
+        def finish(arrival):
+            if want_arrival or arrival.arrived:
+                return arrival if want_arrival else arrival.machine
+            raise fail("conflict", arrival.state.replace("_", "-"),
+                       arrival.why or
+                       f"the wait ended {arrival.state.replace('_', ' ')}",
+                       machine=arrival.machine.id, doing=arrival.doing)
+
+        def timed_out(current):
+            raise fail("unavailable", "timed-out",
+                       f"machine {ref(machine)} did not arrive "
+                       f"(phase={current.phase} wanted={current.wanted} "
+                       f"on={current.on})")
+
+        # events first: watch yields current state, then each change
+        try:
+            for current in self.watch(machine, refollow=False):
+                arrival = judge(current)
+                if arrival is not None:
+                    return finish(arrival)
+                if deadline is not None and time.monotonic() >= deadline:
+                    timed_out(current)
+        except VirtaxError as error:
+            if error.code not in ("not-in-api", "unreachable"):
+                raise
+        # stream ended (or no events surface): poll to the deadline
+        while True:
+            current = self.get(machine)
+            arrival = judge(current)
+            if arrival is not None:
+                return finish(arrival)
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out(current)
+            time.sleep(poll_interval)
+
+    def watch(self, machine, *, refollow=True, after=None):
+        """TS watch: the machine now, then each change, until removed.
+        Follows Cluster.Events; a stream that ends is refollowed after
+        250ms unless refollow=False (finite fakes/tests)."""
+        machine_id = ref(machine)
+        current = self.get(machine_id)
+        import copy
+        last = copy.deepcopy(current.raw)
+        yield current
+        cursor = after
+        while True:
+            req = {"follow": True, "machine": machine_id}
+            if cursor is not None:
+                req["after"] = cursor
+            try:
+                for event in self._t.server_stream("Cluster", "Events", req):
+                    if isinstance(event.get("at"), int):
+                        cursor = event["at"]
+                    what = event.get("what")
+                    body = event.get(what) or {} if what else {}
+                    if what == "machine_removed" and \
+                            body.get("machine") == machine_id:
+                        return
+                    if body.get("machine") not in (None, machine_id):
+                        continue
+                    try:
+                        current = self.get(machine_id)
+                    except VirtaxError as error:
+                        if error.cls == "missing":
+                            return
+                        raise
+                    if current.raw != last:
+                        last = copy.deepcopy(current.raw)
+                        yield current
+            except VirtaxError as error:
+                if error.code == "not-in-api":
+                    return
+                raise
+            if not refollow:
+                return
+            time.sleep(0.25)
+
+    def moving(self, machine):
+        """MoveProgress stream for a move in flight; not-moving otherwise."""
+        for item in self._t.server_stream(
+                "Machine", "Moving", {"machine": ref(machine)}):
+            yield MoveProgress.from_wire(item)
+
+    def console(self, machine) -> Duplex:
+        """Serial console duplex: write typed bytes, read output bytes."""
+        return Duplex(self._t, "Machine", "Console",
+                      [{"machine": ref(machine)}], field="typed")
+
+    def spawn(self, machine, command, *, cwd=None, env=None, user=None,
+              terminal=None, timeout=None, keep=None, as_=None) -> Process:
+        """TS spawn: a running command you can write to and watch end."""
+        spec: dict = {"command": list(command)}
+        if cwd is not None:
+            spec["cwd"] = cwd
+        if env is not None:
+            spec["env"] = dict(env)
+        if user is not None:
+            spec["user"] = user
+        if terminal is not None:
+            spec["terminal"] = {"columns": terminal[0], "rows": terminal[1]}
+        if timeout is not None:
+            spec["timeout"] = timeout
+        if keep is not None:
+            spec["keep"] = keep
+        if as_ is not None:
+            spec["as"] = as_
+        return Process(self._t, "Exec",
+                       {"start": {"machine": ref(machine), "exec": spec}})
+
+    def join(self, machine, as_) -> Process:
+        """Attach to a kept command by name (TS join)."""
+        return Process(self._t, "Join",
+                       {"start": {"machine": ref(machine), "exec": as_}})
+
+    def connect(self, machine, *, shell="/bin/sh", user=None,
+                terminal=(80, 24)) -> Process:
+        """TS connect: spawn a shell on a terminal."""
+        return self.spawn(machine, [shell], user=user, terminal=terminal)
+
+    def tunnel(self, machine, port=None, *, address=None,
+               socket=None) -> Duplex:
+        """TS tunnel(port); address/socket are proto-allowed extensions."""
+        start: dict = {"machine": ref(machine)}
+        if socket is not None:
+            start["socket"] = socket
+        else:
+            target = {"port": port}
+            if address is not None:
+                target["address"] = address
+            start["port"] = target
+        return Duplex(self._t, "Inside", "Tunnel", [start], field="chunk")
+
+    def service(self, machine, service) -> GuestChannel:
+        """Channel to a guest service running in the machine (TS service)."""
+        return GuestChannel(self._t, machine, service)
+
+    def set_environment(self, machine, environment):
+        return Machine.from_wire(self._t.unary("Inside", "Environment", {
+            "machine": ref(machine),
+            "environment": environment_in(environment)}))
+
+    def set_env(self, machine, name, value):
+        """Set/delete one env entry, preserving env_from/files (TS setEnv).
+        value: str | SecretRef dict/(store,name) | None to delete."""
+        current = self.get(machine)
+        environment = environment_out(current.raw.get("inside"))
+        if value is None:
+            environment["env"].pop(name, None)
+        else:
+            environment["env"][name] = value
+        return self.set_environment(machine, environment)
+
+    def _set_services(self, machine, services):
+        return Machine.from_wire(self._t.unary("Inside", "Services", {
+            "machine": ref(machine), "services": services_in(services)}))
+
+    def add_service(self, machine, service, config=None):
+        current = self.get(machine)
+        services = [s for s in services_out(
+            (current.raw.get("inside") or {}).get("services"))
+            if s["service"] != service]
+        entry = {"service": service}
+        if config is not None:
+            entry["config"] = config
+        services.append(entry)
+        return self._set_services(machine, services)
+
+    def configure_service(self, machine, service, config):
+        current = self.get(machine)
+        services = services_out(
+            (current.raw.get("inside") or {}).get("services"))
+        for entry in services:
+            if entry["service"] == service:
+                entry["config"] = config
+        return self._set_services(machine, services)
+
+    def remove_service(self, machine, service):
+        current = self.get(machine)
+        services = [s for s in services_out(
+            (current.raw.get("inside") or {}).get("services"))
+            if s["service"] != service]
+        return self._set_services(machine, services)
+
+    def add_cpu(self, machine, count=1):
+        current = self.get(machine)
+        return self.resize(machine, cpus=current.cpus + count)
+
+    def remove_cpu(self, machine, count=1):
+        current = self.get(machine)
+        return self.resize(machine, cpus=current.cpus - count)
+
+    def add_memory(self, machine, amount):
+        current = self.get(machine)
+        return self.resize(machine, memory=current.memory + amount)
+
+    def remove_memory(self, machine, amount):
+        current = self.get(machine)
+        return self.resize(machine, memory=current.memory - amount)
+
     def exec(self, machine, command: Iterable[str], *, input=None, cwd=None,
-             env=None, user=None, timeout=None, keep=None, as_=None) -> ExecResult:
+             env=None, user=None, timeout=None, keep=None, as_=None,
+             terminal=None) -> ExecResult:
         exec_req: dict = {"command": list(command)}
         if cwd is not None:
             exec_req["cwd"] = cwd
@@ -485,6 +785,9 @@ class Machines:
             exec_req["keep"] = keep
         if as_ is not None:
             exec_req["as"] = as_
+        if terminal is not None:
+            exec_req["terminal"] = {"columns": terminal[0],
+                                    "rows": terminal[1]}
         requests = [{"start": {"machine": ref(machine), "exec": exec_req}}]
         if input is not None:
             data = input.encode() if isinstance(input, str) else bytes(input)
@@ -541,6 +844,7 @@ class Client:
         self.events = Events(transport)
         self.usage_reports = UsageReports(transport)
         self.usage = self.usage_reports
+        self.license = Licenses(transport)
 
     def wait_for_ready(self, thing):
         if isinstance(thing, Disk) or str(ref(thing)).startswith("dsk_"):

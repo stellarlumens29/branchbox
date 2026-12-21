@@ -136,6 +136,13 @@ class Machine:
     command: list[str] = field(default_factory=list)
     args: list[str] = field(default_factory=list)
     waiting: str | None = None
+    moving: str | None = None            # worker it is moving to
+    arriving_from: str | None = None     # worker it came from, may go back
+    held_still_at_most: int | None = None
+    called_off: dict | None = None       # {doing, why, at}
+    env: dict = field(default_factory=dict)       # name -> str | SecretRef dict
+    services: list = field(default_factory=list)  # [{service, config?}]
+    ended: dict | None = None            # {code} | {signal}
     raw: dict = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -143,6 +150,34 @@ class Machine:
         shape = w.get("shape") or {}
         inside = w.get("inside") or {}
         run = inside.get("run") or {}
+        env = {}
+        for name, value in ((inside.get("environment") or {}).get("env")
+                            or {}).items():
+            if isinstance(value, str):
+                env[name] = value
+            elif isinstance(value, dict) and "secret" in value:
+                env[name] = dict(value["secret"])
+            elif isinstance(value, dict):
+                env[name] = value.get("value", "")
+        services = []
+        for used in inside.get("services") or []:
+            entry = {"service": used.get("service", "")}
+            if "config" in used:
+                cfg = used["config"]
+                if isinstance(cfg, str) and cfg:
+                    import json as _json
+                    try:
+                        cfg = _json.loads(cfg)
+                    except ValueError:
+                        pass
+                entry["config"] = cfg
+            services.append(entry)
+        called = w.get("called_off") or None
+        ended = None
+        if w.get("ended") == "signal" or "signal" in w and w.get("ended"):
+            ended = {"signal": w.get("signal", "")}
+        elif w.get("ended") == "code" or "code" in w and w.get("ended"):
+            ended = {"code": _int(w.get("code"))}
         return cls(
             id=w["id"], kind=_word(shape.get("kind", "oci"), "kind"),
             phase=_word(w.get("phase", "stopped"), "phase"),
@@ -150,7 +185,16 @@ class Machine:
             cpus=int(shape.get("cpus", 1)), memory=int(shape.get("memory", 0)),
             on=w.get("on", ""), devices=list(shape.get("devices") or []),
             command=list(run.get("command") or []), args=list(run.get("args") or []),
-            waiting=w.get("waiting") or None, raw=w, **_described(w))
+            waiting=w.get("waiting") or None,
+            moving=w.get("moving") or None,
+            arriving_from=(w.get("arriving") or {}).get("from") or None,
+            held_still_at_most=(_int(w["held_still_at_most"])
+                                if "held_still_at_most" in w else None),
+            called_off=({"doing": _word(called.get("doing", ""), "doing"),
+                         "why": called.get("why", ""),
+                         "at": _time(called.get("at"))} if called else None),
+            env=env, services=services, ended=ended,
+            raw=w, **_described(w))
 
 
 @dataclass
@@ -886,3 +930,155 @@ class Reporting:
                    because=_word(w.get("because", ""), "because"),
                    last=_time(w.get("last")),
                    next=UsageReport.from_wire(w["next"]) if w.get("next") else None, raw=w)
+
+
+@dataclass
+class License:
+    """What a license names; never the license text itself."""
+    id: str = ""
+    licensee: str = ""
+    issued: datetime | None = None
+    expires: datetime | None = None
+    grace: int = 0
+    terms: str | None = None      # noncommercial|small-company|evaluation|commercial
+    cluster: str | None = None
+    features: list = field(default_factory=list)
+    raw: dict = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_wire(cls, w):
+        return cls(
+            id=w.get("id", ""), licensee=w.get("licensee", ""),
+            issued=_time(w.get("issued")), expires=_time(w.get("expires")),
+            grace=_int(w.get("grace")),
+            terms=_word(w["terms"], "terms") if w.get("terms") else None,
+            cluster=w.get("cluster") or None,
+            features=[_word(f, "feature") for f in w.get("features") or []],
+            raw=w)
+
+
+@dataclass
+class LicenseSeen:
+    """How the cluster stands with its license (TS LicenseSeen)."""
+    state: str = "none"  # none|valid|expiring-soon|grace|expired|rejected
+    cluster: str | None = None
+    license: License | None = None
+    why: str | None = None  # Rejection word when state == "rejected"
+    raw: dict = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_wire(cls, w):
+        state = w.get("state")
+        # dynamic-protobuf dicts carry the oneof member, not the
+        # discriminator protobufjs adds; accept either shape.
+        if state is None:
+            for member in ("valid", "expiring_soon", "grace", "expired",
+                           "rejected", "none"):
+                if member in w:
+                    state = member
+                    break
+        cluster = w.get("cluster") or None
+        if state == "rejected":
+            why = (w.get("rejected") or {}).get("why", "")
+            return cls(state="rejected", cluster=cluster,
+                       why=_word(why, "rejection") if why else None, raw=w)
+        if state in ("valid", "expiring_soon", "grace", "expired"):
+            held = w.get(state) or {}
+            return cls(state=state.replace("_", "-"), cluster=cluster,
+                       license=License.from_wire(held.get("license") or {}),
+                       raw=w)
+        return cls(state="none", cluster=cluster, raw=w)
+
+
+@dataclass
+class MoveProgress:
+    machine: str = ""
+    from_: str = ""
+    to: str = ""
+    step: str = ""  # preparing|copying-memory|switching-over|done|failed
+    round: int | None = None
+    remaining: int | None = None
+    held_still: int | None = None
+    why: str | None = None
+    raw: dict = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_wire(cls, w):
+        return cls(
+            machine=w.get("machine", ""), from_=w.get("from", ""),
+            to=w.get("to", ""), step=_word(w.get("step", ""), "step"),
+            round=_int(w["round"]) if "round" in w else None,
+            remaining=_int(w["remaining"]) if "remaining" in w else None,
+            held_still=_int(w["held_still"]) if "held_still" in w else None,
+            why=w.get("why") or None, raw=w)
+
+
+@dataclass
+class Arrival:
+    """How a wait on a machine ended (TS Arrival): it arrived where it was
+    asked to be, what was asked was called off (with why), or someone asked
+    for something else meanwhile (overtaken). Carries the machine as it is
+    then; ``arrival.machine`` always, ``arrival.arrived`` etc. as bools."""
+    state: str  # "arrived" | "called_off" | "overtaken"
+    machine: Machine
+    doing: str | None = None
+    why: str | None = None
+
+    @property
+    def arrived(self) -> bool:
+        return self.state == "arrived"
+
+    @property
+    def called_off(self) -> bool:
+        return self.state == "called_off"
+
+    @property
+    def overtaken(self) -> bool:
+        return self.state == "overtaken"
+
+
+def judged(now: Machine, *, phase: str | None = None,
+           moved_to: str | None = None, moved_from: str | None = None,
+           move_known: bool = False, asked: str | None = None,
+           seen_switched: bool = False,
+           seen_current: bool = False) -> Arrival | None:
+    """TS judged()/moved(): has this wait ended, and how? ``move_known``
+    distinguishes a move wait whose answer named no destination."""
+    if move_known and moved_to is not None:
+        return _judged_move(now, moved_from, moved_to,
+                            seen_switched, seen_current)
+    if asked is not None and now.called_off \
+            and now.called_off.get("doing") == asked:
+        return Arrival("called_off", now, doing=asked,
+                       why=now.called_off.get("why", ""))
+    if move_known:
+        if now.wanted not in ("running", "paused"):
+            return Arrival("overtaken", now)
+        if now.moving is None and now.arriving_from is None \
+                and now.phase in ("running", "paused"):
+            return Arrival("arrived", now)
+        return None
+    if phase is not None:
+        if now.wanted != phase:
+            return Arrival("overtaken", now)
+        return Arrival("arrived", now) if now.phase == phase else None
+    return None
+
+
+def _judged_move(now, from_, to, switched, current):
+    if (now.on == to and now.arriving_from is None) \
+            or now.arriving_from == to:
+        return Arrival("arrived", now)
+    if now.called_off and now.called_off.get("doing") == "move" \
+            and now.on != to and current:
+        return Arrival("called_off", now, doing="move",
+                       why=now.called_off.get("why", ""))
+    if now.wanted not in ("running", "paused"):
+        return Arrival("overtaken", now)
+    if now.on == from_:
+        if switched:
+            return Arrival(
+                "called_off", now, doing="move",
+                why=f"the move was undone: the machine is on {from_} again")
+        return None
+    return Arrival("overtaken", now) if now.on != to else None

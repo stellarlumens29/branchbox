@@ -8,13 +8,16 @@ from .convert import block_device, net_device
 from .errors import Failure, VirtaxError, failed
 from .ids import checked as _checked
 from .ids import kind_of
-from .models import (ApiKey, Certificate, ClusterEvent, ClusterVersion, Disk,
-                     DnsRecord, ExecResult, FsEntry, GiB, GuestService, Host,
-                     HostService, Image, Issuer, Machine, MiB, Network, Node,
-                     Person, Point, Pool, PublicPort, PublicRange,
-                     RegistryCredential, Reporting, Secret, SecretRef,
-                     SecretStore, Session, SshGateway, SshKey, Totals,
-                     UsageReport, Zone)
+from .models import (ApiKey, Arrival, Certificate, ClusterEvent,
+                     ClusterVersion, Disk, DnsRecord, ExecResult, FsEntry,
+                     GiB, GuestService, Host, HostService, Image, Issuer,
+                     License, LicenseSeen, Machine, MiB, MoveProgress,
+                     Network, Node, Person, Point, Pool, PublicPort,
+                     PublicRange, RegistryCredential, Reporting, Secret,
+                     SecretRef, SecretStore, Session, SshGateway, SshKey,
+                     Totals, UsageReport, Zone)
+from .streams import (AsyncDuplex, AsyncGuestChannel, AsyncProcess, Duplex,
+                      GuestChannel, Process)
 
 __version__ = "0.1.0"
 
@@ -36,6 +39,8 @@ __all__ = [
     "DnsRecord", "SecretRef", "SecretStore", "Secret", "RegistryCredential",
     "Issuer", "Certificate", "Node", "ClusterVersion", "Pool", "Totals",
     "ClusterEvent", "Person", "Session", "ApiKey", "GuestService",
-    "HostService", "UsageReport", "Reporting",
+    "HostService", "UsageReport", "Reporting", "License", "LicenseSeen",
+    "MoveProgress", "Arrival", "Duplex", "Process", "GuestChannel",
+    "AsyncDuplex", "AsyncProcess", "AsyncGuestChannel",
     "__version__",
 ]
