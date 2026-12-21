@@ -39,7 +39,7 @@ def main() -> int:
     # A freshly created machine can take a moment to be visible to the
     # guest filesystem service; retry briefly instead of failing the demo.
     import time
-    for attempt in range(15):
+    for attempt in range(60):
         try:
             try:
                 client.machine.fs.mkdir(sandbox, ROOT)
@@ -50,7 +50,13 @@ def main() -> int:
             break
         except Exception as e:
             print(f"fs not ready yet ({attempt}): {e}")
-            if attempt == 14:
+            if attempt % 10 == 9:
+                try:
+                    got = client.machine.get(sandbox)
+                    print(f"machine get phase={got.phase} raw={got.raw}")
+                except Exception as ge:
+                    print(f"machine get failed: {ge}")
+            if attempt == 59:
                 raise
             time.sleep(2)
     point = box.checkpoint(sandbox, name="before-risky-change")
