@@ -128,7 +128,8 @@ def _message_classes(pool, service: str, method: str):
     svc = pool.FindServiceByName(full)
     m = svc.methods_by_name[method]
     factory = message_factory.MessageFactory(pool)
-    return factory.GetPrototype(m.input_type), factory.GetPrototype(m.output_type)
+    get = getattr(factory, "GetPrototype", None) or message_factory.GetMessageClass
+    return get(m.input_type), get(m.output_type)
 
 
 def _to_wire(msg) -> dict:

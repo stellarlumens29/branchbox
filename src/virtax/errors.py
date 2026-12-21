@@ -564,7 +564,10 @@ def _pool_fields(pool, type_name: str, value: bytes) -> dict | None:
             # init failures ride under init's name; control declares the same
             desc = pool.FindMessageTypeByName(
                 "virtax.control.inside." + name[len("virtax.init."):])
-        msg = message_factory.MessageFactory(pool).GetPrototype(desc)()
+        factory = message_factory.MessageFactory(pool)
+        get = getattr(factory, "GetPrototype", None) \
+            or message_factory.GetMessageClass
+        msg = get(desc)()
         msg.ParseFromString(value)
         raw = json_format.MessageToDict(
             msg, preserving_proto_field_name=True,
