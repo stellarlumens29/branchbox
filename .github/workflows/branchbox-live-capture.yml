@@ -1,0 +1,339 @@
+name: branchbox-live-capture
+"on":
+  workflow_dispatch:
+    inputs:
+      virtax_version:
+        description: "Pinned virtax release"
+        required: true
+        default: "0.1.16"
+      pool_size:
+        description: "File pool size (runner disk is small; 64GiB default will not fit)"
+        required: true
+        default: "6GiB"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: branchbox-live-capture
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: branchbox live screen capture on real virtax
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      VIRTAX_VERSION: ${{ inputs.virtax_version }}
+      POOL_SIZE: ${{ inputs.pool_size }}
+      GATE_DIR: ${{ github.workspace }}/.virtax-gate
+    steps:
+      - name: Checkout SDK repo (the project this CI tests)
+        uses: actions/checkout@v4
+
+      - name: Probe host and fail fast on hard requirements
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$GATE_DIR/logs"
+          {
+            id; uname -a; cat /etc/os-release; ldd --version | head -1
+            nproc; free -h; df -h / "$GITHUB_WORKSPACE" /mnt 2>/dev/null || df -h
+            ip -br -4 addr; ip route get 1.1.1.1
+            ls -l /dev/kvm || true
+            grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -E '^(vmx|svm)$' || echo "no vmx/svm flag"
+            ps -p 1 -o comm=; systemctl --version | head -1
+            mokutil --sb-state 2>/dev/null || echo "mokutil: unavailable"
+            cat /sys/kernel/security/lockdown 2>/dev/null || echo "lockdown: unavailable"
+            sudo ss -tulnp | grep -E ':(22|53|80|443|7400|7401|7402|7480|30000)\b' || echo "virtax ports look free"
+            ls -l "/boot/config-$(uname -r)" "/lib/modules/$(uname -r)/build" 2>/dev/null || true
+            grep -E '^CONFIG_CC_VERSION_TEXT=' "/boot/config-$(uname -r)" 2>/dev/null || true
+          } 2>&1 | tee "$GATE_DIR/logs/probe.log"
+
+          test "$(uname -m)" = "x86_64"
+          test -e /dev/kvm || { echo "::error::no /dev/kvm on this runner (nested virt not exposed); re-run job to land on another host"; exit 1; }
+          sudo -n true
+          python3 - <<'PY'
+          import os, re, shutil, subprocess, sys
+          rel = subprocess.check_output(["uname", "-r"], text=True).strip()
+          nums = [int(x) for x in re.match(r"(\d+)\.(\d+)", rel).groups()]
+          assert nums >= [6, 17], f"kernel {rel} < 6.17"
+          print(f"kernel ok: {rel}")
+          free = shutil.disk_usage("/").free
+          print(f"free disk on /: {free/2**30:.1f} GiB")
+          PY
+
+      - name: Free disk if needed (preinstalled toolchains we do not use)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          df -h /
+          FREE_GIB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          if [ "$FREE_GIB" -lt 12 ]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+              /usr/local/share/boost /usr/local/lib/heroku /opt/hostedtoolcache/CodeQL || true
+            sudo apt-get clean || true
+          fi
+          df -h /
+          FREE_GIB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          test "$FREE_GIB" -ge 9 || { echo "::error::only ${FREE_GIB}GiB free; pool ${POOL_SIZE} + downloads will not fit"; exit 1; }
+
+      - name: SSH to self (installer runs from one of the servers itself)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server
+          fi
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519
+          cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          sudo ssh-keygen -A
+          sudo systemctl enable --now ssh || sudo service ssh start || sudo /usr/sbin/sshd
+          ROUTE=$(ip route get 1.1.1.1)
+          DEV=$(echo "$ROUTE" | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+          CARD_IP=$(echo "$ROUTE" | sed -n 's/.* src \([^ ]*\).*/\1/p')
+          echo "DEV=$DEV" >> "$GITHUB_ENV"
+          echo "CARD_IP=$CARD_IP" >> "$GITHUB_ENV"
+          echo "outside dev=$DEV card_ip=$CARD_IP"
+          # machines block defaults to 10.64.0.0/10; card IP must not sit inside it
+          python3 -c "import ipaddress,sys; ip=ipaddress.ip_address('$CARD_IP'); sys.exit(1 if ip in ipaddress.ip_network('10.64.0.0/10') else 0)" \
+            || { echo "::error::card IP $CARD_IP overlaps machines block 10.64.0.0/10; set [cluster] addresses to a free block"; exit 1; }
+          ssh-keyscan -H "$CARD_IP" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh -o BatchMode=yes -o ConnectTimeout=10 "$USER@$CARD_IP" 'sudo -n true && echo ssh-sudo-ok'
+
+      - name: Download pinned virtax-install and vx (checksum verified)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$GATE_DIR/bin" && cd "$GATE_DIR"
+          BASE="https://storage.googleapis.com/virtax-releases/releases/$VIRTAX_VERSION"
+          curl -fsSLO "$BASE/virtax-install-linux-x86_64"
+          curl -fsSLO "$BASE/vx-linux-x86_64.tar.gz"
+          curl -fsSLO "$BASE/SHA256SUMS"
+          grep -E ' (virtax-install-linux-x86_64|vx-linux-x86_64\.tar\.gz)$' SHA256SUMS | sha256sum -c
+          chmod +x virtax-install-linux-x86_64
+          mv virtax-install-linux-x86_64 virtax-install
+          tar -xzf vx-linux-x86_64.tar.gz -C bin
+          ./virtax-install --help | head -20 || true
+          ./bin/vx --help | head -20 || true
+
+      - name: Write single-node cluster.toml for this runner
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$GATE_DIR"
+          cat > cluster.toml <<EOF
+          [release]
+          url = "https://storage.googleapis.com/virtax-releases"
+          version = "$VIRTAX_VERSION"
+
+          [cluster]
+          ssh = "$USER@$CARD_IP"
+          at = "$CARD_IP"
+          name_servers = ["1.1.1.1", "8.8.8.8"]
+
+          [[cluster.ranges]]
+          name = "ports"
+          use = "ports"
+          blocks = ["$CARD_IP/32"]
+          only = [{ from = 30000, to = 32767 }]
+
+          [[cluster.ranges]]
+          name = "hosts"
+          use = "hosts"
+          blocks = ["$CARD_IP/32"]
+
+          [cluster.worker]
+          outside = "$DEV"
+
+          [[control]]
+          name = "ctl-0"
+
+          [[worker]]
+          name = "worker-0"
+
+          [worker.storage.pools.local]
+          file = "/var/lib/virtax/pool.img"
+          size = "$POOL_SIZE"
+
+          [[ingress]]
+          name = "ingress-0"
+          addresses = ["$CARD_IP"]
+          EOF
+          cat cluster.toml
+          ./virtax-install up cluster.toml --dry-run 2>&1 | tee logs/dry-run.log
+
+      - name: Install virtax single-node (DKMS builds host module here)
+        shell: bash
+        timeout-minutes: 25
+        run: |
+          set -uxo pipefail
+          cd "$GATE_DIR"
+          timeout 20m ./virtax-install up cluster.toml 2>&1 | tee logs/up.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Diagnostics on failure
+        if: failure()
+        shell: bash
+        run: |
+          set -x
+          sudo systemctl status 'virtax-*' --no-pager || true
+          sudo journalctl -u 'virtax-*' -n 300 --no-pager || true
+          dkms status virtax-host || true
+          lsmod | grep -E 'virtax|kvm' || true
+          sudo dmesg | tail -100 || true
+          sudo ss -tulnp | head -50 || true
+          df -h; free -h
+          ls -la /var/lib/virtax/ 2>/dev/null || true
+
+      - name: Proof - nodes, machine, point fork
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -euxo pipefail
+          cd "$GATE_DIR"
+          export VIRTAX_API="$CARD_IP"
+          VIRTAX_API_KEY=$(cat .virtax-state/api-key)
+          echo "::add-mask::$VIRTAX_API_KEY"
+          export VIRTAX_API_KEY
+          VX=./bin/vx
+          {
+            $VX node list
+            NET=$($VX network create --name gate --json | jq -r .id)
+            BOOT=$($VX disk from-image docker.io/library/busybox:1.37 --name gate-boot --json | jq -r .id)
+            $VX disk wait "$BOOT"
+            M=$($VX machine create "$BOOT" --name gate-1 --cpus 1 --memory 1G \
+                  --net "eth0=${NET}" --wait --json -- httpd -f -p 8080 | jq -r .id)
+            $VX machine get "$M"
+            $VX machine exec "$M" -- hostname
+            echo "hello-from-gate-1" | $VX machine fs write "$M" /index.html
+            time POINT=$($VX machine capture "$M" --name gate-ready --json | jq -r .id)
+            $VX point wait "$POINT"
+            $VX point get "$POINT"
+            COPY=$($VX disk copy "$($VX point get "$POINT" --json | jq -r '.disks[] | select(.name == "boot") | .disk')" \
+                    --name gate-2-boot --json | jq -r .id)
+            $VX disk wait "$COPY"
+            time M2=$($VX machine create "$COPY" --point "$POINT" --name gate-2 \
+                    --net "eth0=${NET}" --wait --json | jq -r .id)
+            $VX machine get "$M2"
+            $VX machine exec "$M2" -- hostname
+            $VX machine exec "$M2" -- cat /index.html
+            $VX machine exec "$M2" -- wget -q -O - http://127.0.0.1:8080/
+            echo "GATE PASS: virtax single-node + machine + point fork on free runner"
+            # cleanup inside the ephemeral job
+            $VX machine stop "$M2" --force --wait || true
+            $VX machine remove "$M2" --disks all || true
+            $VX machine stop "$M" --force --wait || true
+            $VX machine remove "$M" --disks all || true
+            $VX point remove "$POINT" || true
+            $VX network remove "$NET" || true
+          } 2>&1 | tee logs/proof.log
+
+      - name: Python SDK + Branchbox against the real cluster
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -euxo pipefail
+          cd "$GITHUB_WORKSPACE"
+          export VIRTAX_API="$CARD_IP"
+          VIRTAX_API_KEY=$(cat $GATE_DIR/.virtax-state/api-key)
+          echo "::add-mask::$VIRTAX_API_KEY"
+          export VIRTAX_API_KEY
+          python3 --version
+          python3 -m pip install --quiet grpcio protobuf grpcio-tools
+          git clone --depth 1 https://github.com/boxd-sh/virtax.git "$GATE_DIR/upstream-virtax"
+          python3 scripts/generate_protos.py --virtax "$GATE_DIR/upstream-virtax"
+          ls -lh src/virtax/descriptor.bin
+          PYTHONPATH=src python3 -m unittest discover -s tests 2>&1 | tail -3
+          # warm the demo image on the worker BEFORE recording, so the
+          # capture is the demo itself, not a registry pull
+          WARM=$("$GATE_DIR/bin/vx" disk from-image docker.io/library/python:3.12-slim --name warm-python --json | jq -r .id)
+          "$GATE_DIR/bin/vx" disk wait "$WARM"
+          echo "image warm: $WARM"
+
+      - name: Live screen capture - terminal running the demo on the real cluster
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -euxo pipefail
+          cd "$GITHUB_WORKSPACE"
+          export VIRTAX_API="$CARD_IP"
+          VIRTAX_API_KEY=$(cat $GATE_DIR/.virtax-state/api-key)
+          echo "::add-mask::$VIRTAX_API_KEY"
+          export VIRTAX_API_KEY
+          # capture tooling only; everything above this step is the proven gate
+          for pkg in xvfb xterm ffmpeg fonts-dejavu-core; do
+            dpkg -s "$pkg" >/dev/null 2>&1 || NEED_INSTALL=1
+          done
+          if [ -n "${NEED_INSTALL:-}" ]; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb xterm ffmpeg fonts-dejavu-core
+          fi
+          mkdir -p "$GATE_DIR/capture"
+          # the script the terminal runs: types the real command visibly,
+          # then executes it for real against the cluster. The API key is
+          # only in the environment, never printed.
+          cat > "$GATE_DIR/capture/run-demo.sh" <<'EOS'
+          #!/usr/bin/env bash
+          cd "$GITHUB_WORKSPACE"
+          sleep 3
+          clear
+          CMD='PYTHONPATH=src python3 examples/branchbox_demo.py --real'
+          printf '$ '
+          for ((i=0; i<${#CMD}; i++)); do printf '%s' "${CMD:i:1}"; sleep 0.03; done
+          printf '\n'
+          PYTHONPATH=src timeout 12m python3 examples/branchbox_demo.py --real 2>&1 | tee "$GATE_DIR/logs/branchbox-real-demo.log"
+          echo "${PIPESTATUS[0]}" > "$GATE_DIR/capture/demo-exit-code"
+          printf '\n$ '
+          sleep 6
+          EOS
+          chmod +x "$GATE_DIR/capture/run-demo.sh"
+          Xvfb :99 -screen 0 1920x1080x24 > "$GATE_DIR/logs/xvfb.log" 2>&1 &
+          XVFB_PID=$!
+          sleep 2
+          DISPLAY=:99 xterm -geometry 150x42+0+0 -fa 'DejaVu Sans Mono' -fs 20 \
+            -bg '#0b0e14' -fg '#e6edf3' -title 'branchbox - real virtax cluster' \
+            -e "$GATE_DIR/capture/run-demo.sh" &
+          XTERM_PID=$!
+          sleep 2
+          ffmpeg -hide_banner -loglevel warning -y -f x11grab -draw_mouse 0 \
+            -video_size 1920x1080 -framerate 24 -i :99 \
+            -c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p \
+            "$GATE_DIR/capture/branchbox-live-capture.mp4" \
+            > "$GATE_DIR/logs/ffmpeg.log" 2>&1 &
+          FFMPEG_PID=$!
+          wait "$XTERM_PID"
+          sleep 1
+          kill -INT "$FFMPEG_PID" || true
+          wait "$FFMPEG_PID" || true
+          kill "$XVFB_PID" || true
+          ls -lh "$GATE_DIR/capture/branchbox-live-capture.mp4"
+          ffprobe -v error -show_entries format=duration,size \
+            -show_entries stream=width,height,avg_frame_rate,codec_name \
+            "$GATE_DIR/capture/branchbox-live-capture.mp4"
+          test "$(cat "$GATE_DIR/capture/demo-exit-code")" = "0" \
+            || { echo "::error::demo inside capture failed, see branchbox-real-demo.log"; exit 1; }
+          grep -q 'REAL CLUSTER MODE' "$GATE_DIR/logs/branchbox-real-demo.log"
+          grep -q 'rollback' "$GATE_DIR/logs/branchbox-real-demo.log"
+          echo "BRANCHBOX LIVE CAPTURE PASS"
+
+      - name: Upload gate logs only (never .virtax-state)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtax-gate-logs
+          path: ${{ github.workspace }}/.virtax-gate/logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload live capture mp4 (never .virtax-state)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: branchbox-live-capture
+          path: ${{ github.workspace }}/.virtax-gate/capture/branchbox-live-capture.mp4
+          retention-days: 7
+          if-no-files-found: warn
