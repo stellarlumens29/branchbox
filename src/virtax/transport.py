@@ -134,8 +134,35 @@ def _message_classes(pool, service: str, method: str):
 
 def _to_wire(msg) -> dict:
     from google.protobuf import json_format
-    return json_format.MessageToDict(
+    wire = json_format.MessageToDict(
         msg, preserving_proto_field_name=True, use_integers_for_enums=False)
+    _restore_bytes(msg, wire)
+    return wire
+
+
+def _restore_bytes(msg, wire) -> None:
+    """MessageToDict base64-encodes bytes fields; the wire dict convention
+    in this SDK carries raw bytes (fs paths/names, exec output), so walk
+    the descriptor and put the real bytes back."""
+    if not isinstance(wire, dict):
+        return
+    for field, value in msg.ListFields():
+        if getattr(field, "is_map", False):
+            continue
+        key = field.name
+        if key not in wire:
+            continue
+        if field.message_type is not None:
+            if field.label == field.LABEL_REPEATED:
+                for sub, sub_wire in zip(value, wire[key]):
+                    _restore_bytes(sub, sub_wire)
+            elif isinstance(wire[key], dict):
+                _restore_bytes(value, wire[key])
+        elif field.type == field.TYPE_BYTES:
+            if field.label == field.LABEL_REPEATED:
+                wire[key] = [bytes(v) for v in value]
+            else:
+                wire[key] = bytes(value)
 
 
 def _from_wire(cls, data: dict):
