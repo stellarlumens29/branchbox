@@ -35,12 +35,24 @@ def main() -> int:
     sandbox = box.sandbox("docker.io/library/python:3.12-slim",
                           command=["sleep", "infinity"], egress="off",
                           cpus=1, memory=1024**3)
-    try:
-        client.machine.fs.mkdir(sandbox, ROOT)
-    except Exception:
-        pass
-    client.machine.fs.write(sandbox, f"{ROOT}/task.txt",
-                            "fix the bug, keep the tests green\n")
+    print(f"sandbox {sandbox.id} phase={sandbox.phase}")
+    # A freshly created machine can take a moment to be visible to the
+    # guest filesystem service; retry briefly instead of failing the demo.
+    import time
+    for attempt in range(15):
+        try:
+            try:
+                client.machine.fs.mkdir(sandbox, ROOT)
+            except Exception:
+                pass
+            client.machine.fs.write(sandbox, f"{ROOT}/task.txt",
+                                    "fix the bug, keep the tests green\n")
+            break
+        except Exception as e:
+            print(f"fs not ready yet ({attempt}): {e}")
+            if attempt == 14:
+                raise
+            time.sleep(2)
     point = box.checkpoint(sandbox, name="before-risky-change")
     print(f"sandbox {sandbox.id} checkpoint {point.id}")
 
