@@ -407,8 +407,9 @@ class InMemoryControl(FakeTransport):
     def _capture(self, req):
         machine = self._get(self.machines, req["machine"], "machine")
         pid = self._id("pnt")
-        disks = {(d.get("block") or {}).get("name"): (d.get("block") or {}).get("disk")
-                 for d in machine["shape"]["devices"] if d.get("block")}
+        disks = [{"name": (d.get("block") or {}).get("name"),
+                  "disk": (d.get("block") or {}).get("disk")}
+                 for d in machine["shape"]["devices"] if d.get("block")]
         wire = {"id": pid, "of": req["machine"], "ready": True,
                 "shape": dict(machine["shape"]), "disks": disks,
                 **self._described(req)}

@@ -29,6 +29,17 @@ def _word(value: Any, prefix: str) -> str:
     return bare.lower().replace("_", "-")
 
 
+def _point_disks(value: Any) -> dict[str, str]:
+    """Real wire: [{name, disk}, ...]; tolerate a plain {name: disk} map."""
+    if isinstance(value, dict):
+        return dict(value)
+    out: dict[str, str] = {}
+    for entry in value or []:
+        if isinstance(entry, dict) and entry.get("name"):
+            out[entry["name"]] = entry.get("disk") or entry.get("id") or ""
+    return out
+
+
 def _described(wire: dict) -> dict:
     out: dict[str, Any] = {}
     if isinstance(wire.get("name"), str) and wire["name"]:
@@ -101,7 +112,7 @@ class Point:
         shape = w.get("shape") or {}
         return cls(
             id=w["id"], of=w.get("of", ""), kind=_word(shape.get("kind", "oci"), "kind"),
-            disks=dict(w.get("disks") or {}), ready=bool(w.get("ready")),
+            disks=_point_disks(w.get("disks")), ready=bool(w.get("ready")),
             failed=w.get("failed") or None, shape=shape, raw=w, **_described(w))
 
 
