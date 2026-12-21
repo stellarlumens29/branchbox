@@ -1,0 +1,213 @@
+"""Python options -> wire dicts, mirroring TS internal/convert + machines."""
+from __future__ import annotations
+
+from typing import Any
+
+from .ids import ref
+
+
+def describing(name=None, labels=None, tags=None) -> dict:
+    out: dict[str, Any] = {}
+    if name is not None:
+        out["name"] = name
+    if labels is not None:
+        out["labels"] = {"labels": dict(labels)}
+    if tags is not None:
+        out["tags"] = {"tags": list(tags)}
+    return {"described": out}
+
+
+def matching(name=None, labels=None, tags=None) -> dict:
+    out: dict[str, Any] = {}
+    if name is not None:
+        out["name"] = name
+    if labels is not None:
+        out["labels"] = dict(labels)
+    if tags is not None:
+        out["tags"] = list(tags)
+    return {"matching": out}
+
+
+def enum_value(value: str, prefix: str) -> str:
+    return f"{prefix.upper()}_{value.upper().replace('-', '_')}"
+
+
+def egress_in(egress) -> dict:
+    """True/False = everything/nothing; a list of Rule dicts = allow/deny."""
+    if isinstance(egress, bool):
+        return {"everything": egress}
+    rules = []
+    for rule in egress:
+        ports = []
+        for p in rule.get("ports") or []:
+            ports.append({"ports": {"from": p["from"], "to": p["to"]}}
+                         if isinstance(p, dict) else {"port": p})
+        wire = {"action": enum_value(rule["action"], "action"), "to": rule["to"],
+                "ports": ports}
+        if rule.get("protocol"):
+            wire["protocol"] = enum_value(rule["protocol"], "protocol")
+        rules.append(wire)
+    return {"rules": {"rules": rules}}
+
+
+def device_in(device: dict) -> dict:
+    if device["kind"] == "block":
+        block = {"name": device["name"], "disk": ref(device["disk"])}
+        if device.get("mount_at") is not None:
+            block["mount_at"] = device["mount_at"]
+        return {"block": block}
+    net: dict[str, Any] = {"name": device["name"], "network": ref(device["network"])}
+    if device.get("ip") is not None:
+        net["address"] = device["ip"]
+    if device.get("egress") is not None:
+        net["egress"] = egress_in(device["egress"])
+    if device.get("names") is not None:
+        net["names"] = list(device["names"])
+    return {"net": net}
+
+
+def block_device(disk, name: str = "data", mount_at: str | None = None) -> dict:
+    return {"kind": "block", "name": name, "disk": ref(disk), "mount_at": mount_at}
+
+
+def net_device(network, name: str = "main", ip: str | None = None,
+               egress=None, names=None) -> dict:
+    return {"kind": "net", "name": name, "network": ref(network),
+            "ip": ip, "egress": egress, "names": names}
+
+
+def _named(device: dict, index: int, devices: list[dict]) -> dict:
+    device = dict(device)
+    if not device.get("name"):
+        device["name"] = f"{device['kind']}{index}"
+    return device
+
+
+def create_machine_request(*, from_, name=None, labels=None, tags=None,
+                           devices=None, on=None, cpus=None, memory=None,
+                           most=None, command=None, args=None, workdir=None,
+                           user=None, when_it_ends=None, stop_signal=None,
+                           env=None, architecture=None) -> dict:
+    from .errors import fail
+    devices = devices or []
+    request: dict[str, Any] = {
+        **describing(name, labels, tags),
+        "devices": [device_in(_named(d, i, devices)) for i, d in enumerate(devices)],
+    }
+    if on is not None:
+        request["on"] = on
+    if getattr(from_, "is_resume", False):
+        for field_name, value in (("cpus", cpus), ("memory", memory),
+                                  ("command", command), ("env", env)):
+            if value is not None:
+                raise fail("invalid", "not-from-a-point",
+                           f"a machine from a point takes no {field_name}")
+        request["start"] = {"point": {"point": from_.point, "disk": from_.disk}}
+        return request
+    size: dict[str, Any] = {"cpus": cpus or 1, "memory": memory or 1024 ** 3}
+    if most is not None:
+        size["most"] = {"cpus": most["cpus"], "memory": most["memory"]}
+    if from_.kind == "efi":
+        efi: dict[str, Any] = {"disk": from_.disk, "size": size}
+        if architecture is not None:
+            efi["architecture"] = enum_value(architecture, "architecture")
+        request["start"] = {"efi": efi}
+    else:
+        run: dict[str, Any] = {}
+        if command is not None:
+            run["command"] = list(command)
+        if args is not None:
+            run["args"] = list(args)
+        if workdir is not None:
+            run["workdir"] = workdir
+        if user is not None:
+            run["user"] = user
+        if when_it_ends is not None:
+            run["when_it_ends"] = enum_value(when_it_ends, "when_it_ends")
+        if stop_signal is not None:
+            run["stop_signal"] = stop_signal
+        environment: dict[str, Any] = {}
+        if env is not None:
+            environment["env"] = {
+                k: ({"value": v} if isinstance(v, str)
+                    else {"secret": {"store": ref(v["store"]), "name": v["name"]}})
+                for k, v in env.items()}
+        request["start"] = {"oci": {"disk": from_.disk, "size": size,
+                                    "inside": {"run": run, "environment": environment}}}
+    return request
+
+
+def port_or_range_in(port) -> dict:
+    """int -> {port}, {from,to}/(from,to) -> {ports:{from,to}} (PortOrRange)."""
+    if isinstance(port, dict):
+        return {"ports": {"from": port["from"], "to": port["to"]}}
+    if isinstance(port, (tuple, list)):
+        return {"ports": {"from": port[0], "to": port[1]}}
+    return {"port": int(port)}
+
+
+def address_blocks_in(blocks) -> dict:
+    """AddressBlocks wrapper for the `from` allow-list fields."""
+    return {"from": {"blocks": list(blocks)}}
+
+
+def target_in(to) -> dict:
+    """Port target {machine, net, port} (dict or object attrs)."""
+    if isinstance(to, dict):
+        return {"machine": ref(to["machine"]), "net": to["net"],
+                "port": int(to["port"])}
+    return {"machine": ref(to.machine), "net": to.net, "port": int(to.port)}
+
+
+def host_target_in(to) -> dict:
+    if isinstance(to, dict):
+        return {"machine": ref(to["machine"]), "port": int(to["port"])}
+    return {"machine": ref(to.machine), "port": int(to.port)}
+
+
+def certificate_choice_in(certificate) -> dict:
+    """Certificate ref/id, or {issuer: name} -> CertificateChoice oneof."""
+    if isinstance(certificate, dict) and "issuer" in certificate \
+            and "id" not in certificate:
+        return {"issuer": certificate["issuer"]}
+    return {"certificate": ref(certificate)}
+
+
+def secret_ref_in(secret) -> dict:
+    """SecretRef / {store,name} / (store,name) -> wire SecretRef."""
+    if isinstance(secret, dict):
+        return {"store": ref(secret["store"]), "name": secret["name"]}
+    if isinstance(secret, (tuple, list)):
+        return {"store": ref(secret[0]), "name": secret[1]}
+    return {"store": ref(secret.store), "name": secret.name}
+
+
+def password_in(password) -> dict:
+    """Registry password: text, or a secret ref read at fetch time."""
+    if isinstance(password, str):
+        return {"text": password}
+    return {"secret": secret_ref_in(password)}
+
+
+def secret_value_in(value) -> bytes:
+    return value.encode() if isinstance(value, str) else bytes(value)
+
+
+def secrets_in(secrets) -> dict:
+    return {name: secret_value_in(value) for name, value in dict(secrets).items()}
+
+
+def timestamp_in(value) -> dict:
+    """datetime / epoch seconds / wire dict -> {seconds, nanos}."""
+    from datetime import datetime, timezone
+    if isinstance(value, dict):
+        return {"seconds": int(value["seconds"]),
+                "nanos": int(value.get("nanos", 0))}
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        ms = int(value.timestamp() * 1000)
+    else:
+        ms = int(float(value) * 1000)
+    seconds, rem_ms = divmod(ms, 1000)
+    return {"seconds": seconds, "nanos": rem_ms * 1_000_000}

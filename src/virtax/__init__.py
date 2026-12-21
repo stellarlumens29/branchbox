@@ -1,0 +1,41 @@
+"""Python SDK for virtax: fast microVMs, disks, networks and points
+(snapshots with memory) under one API. Mirrors the TypeScript SDK surface
+for the core namespaces; see ARCHITECTURE.md for coverage vs TS.
+"""
+from .aclient import AsyncClient, aconnect
+from .client import Client, connect
+from .convert import block_device, net_device
+from .errors import Failure, VirtaxError, failed
+from .ids import checked as _checked
+from .ids import kind_of
+from .models import (ApiKey, Certificate, ClusterEvent, ClusterVersion, Disk,
+                     DnsRecord, ExecResult, FsEntry, GiB, GuestService, Host,
+                     HostService, Image, Issuer, Machine, MiB, Network, Node,
+                     Person, Point, Pool, PublicPort, PublicRange,
+                     RegistryCredential, Reporting, Secret, SecretRef,
+                     SecretStore, Session, SshGateway, SshKey, Totals,
+                     UsageReport, Zone)
+
+__version__ = "0.1.0"
+
+
+class _Ids:
+    """id.machine("mch_...") validators, like TS ``id``."""
+    def __getattr__(self, kind):
+        return lambda value: _checked(kind, value)
+    kind = staticmethod(kind_of)
+
+
+id = _Ids()
+
+__all__ = [
+    "connect", "aconnect", "Client", "AsyncClient", "VirtaxError", "Failure",
+    "failed", "id", "GiB", "MiB", "Network", "Disk", "Point", "Machine",
+    "Image", "ExecResult", "FsEntry", "block_device", "net_device",
+    "PublicRange", "PublicPort", "SshKey", "SshGateway", "Host", "Zone",
+    "DnsRecord", "SecretRef", "SecretStore", "Secret", "RegistryCredential",
+    "Issuer", "Certificate", "Node", "ClusterVersion", "Pool", "Totals",
+    "ClusterEvent", "Person", "Session", "ApiKey", "GuestService",
+    "HostService", "UsageReport", "Reporting",
+    "__version__",
+]

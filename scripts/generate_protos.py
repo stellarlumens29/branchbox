@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Build the descriptor set the dynamic transport loads.
+
+Usage:
+  pip install grpcio-tools
+  python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
+
+The virtax checkout must contain these proto roots (sparse checkout is fine):
+  control/api/proto  machine/proto  cluster/proto  guest/init/proto
+plus virtax/not_given.proto at the repo root layout the TS SDK expects.
+Output: src/virtax/descriptor.bin (not committed; regenerate per release).
+"""
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+ROOTS = ["control/api/proto", "machine/proto", "cluster/proto",
+         "guest/init/proto"]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--virtax", required=True, help="path to virtax checkout")
+    ap.add_argument("--out", default=str(
+        Path(__file__).resolve().parents[1] / "src/virtax/descriptor.bin"))
+    args = ap.parse_args()
+    repo = Path(args.virtax).expanduser().resolve()
+    missing = [r for r in ROOTS if not (repo / r).is_dir()]
+    if missing:
+        print(f"missing proto roots in {repo}: {missing}\n"
+              "sparse-checkout them first, e.g.:\n"
+              "  git sparse-checkout add " + " ".join(missing),
+              file=sys.stderr)
+        return 2
+    protos = sorted(
+        str(p.relative_to(repo / "control/api/proto"))
+        for p in (repo / "control/api/proto").rglob("*.proto"))
+    cmd = [sys.executable, "-m", "grpc_tools.protoc",
+           *[f"-I{repo / r}" for r in ROOTS],
+           f"--descriptor_set_out={args.out}",
+           "--include_imports", *protos]
+    print("+", " ".join(cmd))
+    return subprocess.call(cmd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
