@@ -158,7 +158,7 @@ def _restore_bytes(msg, wire) -> None:
                     _restore_bytes(sub, sub_wire)
             elif isinstance(wire[key], dict):
                 _restore_bytes(value, wire[key])
-        elif field.type == 12  # TYPE_BYTES:
+        elif field.type == 12:  # TYPE_BYTES
             if getattr(field, "is_repeated", False):
                 wire[key] = [bytes(v) for v in value]
             else:
