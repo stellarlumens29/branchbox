@@ -33,7 +33,8 @@ def main() -> int:
 
     box = Branchbox(client, default_ttl=900)
     sandbox = box.sandbox("docker.io/library/python:3.12-slim",
-                          command=["sleep", "infinity"], egress="off")
+                          command=["sleep", "infinity"], egress="off",
+                          cpus=1, memory=1024**3)
     try:
         client.machine.fs.mkdir(sandbox, ROOT)
     except Exception:
