@@ -410,6 +410,10 @@ class Branchbox(_Base):
         already-discarded branch is a no-op returning False."""
         if self.branches.get(branch.name) is not branch:
             return False
+        try:
+            self.client.machine.stop(branch.machine, force=True, wait=True)
+        except Exception:
+            pass  # already stopped; remove below is the real test
         self.client.machine.remove(branch.machine, disks="boot")
         del self.branches[branch.name]
         return True
@@ -599,6 +603,11 @@ class AsyncBranchbox(_Base):
     async def discard(self, branch: Branch) -> bool:
         if self.branches.get(branch.name) is not branch:
             return False
+        try:
+            await self.client.machine.stop(branch.machine, force=True,
+                                           wait=True)
+        except Exception:
+            pass
         await self.client.machine.remove(branch.machine, disks="boot")
         del self.branches[branch.name]
         return True
