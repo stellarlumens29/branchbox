@@ -72,14 +72,20 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 
 ## Status / honesty box
 
-- Core namespaces implemented and unit-tested against the fake:
-  network, disk, point, image, machine, machine.fs (see ARCHITECTURE.md
-  for exact coverage vs the TypeScript SDK).
-- Not yet: ingress/host/port/zone, secrets, registry, access, node/cluster,
-  events, certificates, usage, guest/host services, spawn/join/tunnel/console
-  streaming processes, leader following.
-- Real-cluster verification is pending a free KVM server (the hackathon's
-  own requirement); until then every claim here is fake-verified only.
+- Full namespace parity with the TypeScript SDK: 177/177 methods, sync
+  and async, 155/155 control RPCs with in-memory fake handlers, 84 unit
+  tests (see ARCHITECTURE.md for the exact inventory).
+- **Verified against a real virtax cluster**, not just the fake: the
+  `branchbox-real-demo` workflow installs virtax single-node on a free
+  GitHub Actions runner (kernel 7.0, /dev/kvm), generates the descriptor
+  from the official protos, and runs `examples/branchbox_demo.py --real`
+  end to end — sandbox, checkpoint, fork 3 branches with different egress
+  presets, run, diff, meter, keep winner, rollback. Passing run:
+  https://github.com/stellarlumens29/branchbox/actions/runs/50873541023
+- Not yet: guest/host service runtimes (serveGuestService /
+  hostServiceRuntime) and the `signIn()` wrapper; pair/paired RPC helpers
+  exist. Descriptor generation is a documented build step, not yet bundled
+  into a published wheel.
 
 ## License
 
