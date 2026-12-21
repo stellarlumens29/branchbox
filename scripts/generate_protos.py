@@ -7,18 +7,44 @@ Usage:
 
 The virtax checkout must contain these proto roots (sparse checkout is fine):
   control/api/proto  machine/proto  cluster/proto  guest/init/proto
-plus virtax/not_given.proto at the repo root layout the TS SDK expects.
 Output: src/virtax/descriptor.bin (not committed; regenerate per release).
+
+One upstream quirk is patched in a temp copy (checkout untouched):
+`rpc Totals(...) returns (Totals)` in control/cluster.proto shadows the
+Totals message with the method name, which protoc rejects; the return type
+is qualified to `.virtax.control.cluster.Totals`. The patch is generic:
+any `rpc Name(...) returns (Name)` gets its return type fully qualified.
 """
 from __future__ import annotations
 
 import argparse
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOTS = ["control/api/proto", "machine/proto", "cluster/proto",
          "guest/init/proto"]
+
+
+def patched_control_root(repo: Path, tmp: Path) -> Path:
+    src = repo / "control/api/proto"
+    dst = tmp / "control-proto"
+    shutil.copytree(src, dst)
+    for proto in dst.rglob("*.proto"):
+        text = proto.read_text()
+        pkg = re.search(r"^package\s+([\w.]+);", text, re.M)
+        if not pkg:
+            continue
+        fixed = re.sub(
+            r"(rpc\s+(\w+)\s*\([^)]*\)\s*returns\s*\(\s*(?:stream\s+)?)\2(\s*\))",
+            rf"\g<1>.{pkg.group(1)}.\2\3", text)
+        if fixed != text:
+            proto.write_text(fixed)
+            print(f"patched rpc/message name shadow in {proto.name}")
+    return dst
 
 
 def main() -> int:
@@ -38,12 +64,15 @@ def main() -> int:
     protos = sorted(
         str(p.relative_to(repo / "control/api/proto"))
         for p in (repo / "control/api/proto").rglob("*.proto"))
-    cmd = [sys.executable, "-m", "grpc_tools.protoc",
-           *[f"-I{repo / r}" for r in ROOTS],
-           f"--descriptor_set_out={args.out}",
-           "--include_imports", *protos]
-    print("+", " ".join(cmd))
-    return subprocess.call(cmd)
+    with tempfile.TemporaryDirectory() as tmp:
+        control = patched_control_root(repo, Path(tmp))
+        cmd = [sys.executable, "-m", "grpc_tools.protoc",
+               f"-I{control}",
+               *[f"-I{repo / r}" for r in ROOTS[1:]],
+               f"--descriptor_set_out={args.out}",
+               "--include_imports", *protos]
+        print("+", " ".join(cmd))
+        return subprocess.call(cmd)
 
 
 if __name__ == "__main__":
