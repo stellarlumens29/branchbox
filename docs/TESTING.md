@@ -1,6 +1,6 @@
 # Testing
 
-104 unit tests, all against the in-memory fake control plane
+112 unit tests, all against the in-memory fake control plane
 (`virtax.testing.InMemoryControl`) — no cluster, no network, no
 credentials. The suite runs in about half a second.
 
@@ -21,6 +21,16 @@ anywhere Python ≥3.10 runs. (pytest discovers it too if you have it.)
 | `tests/test_branchbox_hardening.py` | Egress presets reaching the wire, TTL reap + expired run, diff added/removed/changed, snapshot truncation + `max_files`, metering, keep/rollback correctness, name collisions, async fan-out concurrency, CLI `--fake` chain. |
 | `tests/test_async_branchbox.py` | Async fork/run_all/diff/keep end to end. |
 | `tests/test_edge_cases.py` | Egress validation forms (dict entries, port ranges, protocols, deny rejection), pure `compute_diff` (unknown/truncated/type-change), partial-failure cleanup for fork / keep_winner / rollback, metering byte counts (str + bytes input), CLI state-file guards, async failure paths (`return_exceptions`, expired reap). |
+| `tests/test_prompt_injection.py` | Prompt-injection containment harness (`examples/prompt_injection_harness.py`): poisoned README/email/tool-output fixtures fully obeyed inside egress-off and allowlist branches — exfiltration never leaves the branch, diff exposes the attempt, rollback is byte-exact, canary stays only in its original file; legitimate control completes and is kept; negative controls (open egress leaks, allowlisted attacker is the documented limitation). |
+
+## Prompt-injection containment harness
+
+`PYTHONPATH=src python3 examples/prompt_injection_harness.py` prints the
+results table published in the README. The simulated agent obeys each
+poisoned fixture; the egress gate evaluates the actual wire config
+Branchbox created on the branch machine, because the in-memory fake does
+not enforce network policy itself. That distinction is deliberate and
+labelled in the harness docstring.
 
 ## Design rules the tests pin down
 
