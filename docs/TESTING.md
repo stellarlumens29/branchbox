@@ -1,0 +1,61 @@
+# Testing
+
+104 unit tests, all against the in-memory fake control plane
+(`virtax.testing.InMemoryControl`) — no cluster, no network, no
+credentials. The suite runs in about half a second.
+
+```sh
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+No test framework dependency: the suite is plain `unittest`, so it runs
+anywhere Python ≥3.10 runs. (pytest discovers it too if you have it.)
+
+## Layout
+
+| File | Covers |
+|---|---|
+| `tests/test_client.py` | SDK connect/env handling, TLS vs plaintext endpoints, machine lifecycle, exec/fs, capture/fork/rollback at SDK level, error classes. |
+| `tests/test_namespaces.py` | Namespace parity surface: access, certificates, events, gateways, hosts, issuers, nodes, ports, registry, secrets (values never returned), usage, zones — sync and async. |
+| `tests/test_gaps.py` | License flow, machine conveniences, `fs.read_stream`, failure-details decoding, leader following, arrival waits. |
+| `tests/test_branchbox_hardening.py` | Egress presets reaching the wire, TTL reap + expired run, diff added/removed/changed, snapshot truncation + `max_files`, metering, keep/rollback correctness, name collisions, async fan-out concurrency, CLI `--fake` chain. |
+| `tests/test_async_branchbox.py` | Async fork/run_all/diff/keep end to end. |
+| `tests/test_edge_cases.py` | Egress validation forms (dict entries, port ranges, protocols, deny rejection), pure `compute_diff` (unknown/truncated/type-change), partial-failure cleanup for fork / keep_winner / rollback, metering byte counts (str + bytes input), CLI state-file guards, async failure paths (`return_exceptions`, expired reap). |
+
+## Design rules the tests pin down
+
+- **Failure cleanup is part of the API.** A fork that fails halfway
+  discards the branches it already made; `keep_winner` attempts every
+  discard and reports all failures together; a failed rollback leaves
+  the replaced branch untouched. These are tested with fault injection,
+  not just happy paths.
+- **Validation happens before creation.** Bad egress presets, fork
+  counts, and list-length mismatches raise `ValueError` before any
+  machine exists.
+- **The fake is labelled.** CLI `--fake` output and state files say so;
+  mixing a fake state file with real mode (or vice versa) is rejected.
+- **Secrets never come back.** The secret-store tests assert values are
+  write-only through the SDK surface.
+
+## Beyond unit tests: real-cluster verification
+
+Unit tests prove the SDK's logic against a fake; they do not prove it
+against virtax itself. That proof is the `branchbox-real-demo` GitHub
+Actions workflow: it installs virtax single-node on a free runner
+(kernel 7.0, `/dev/kvm`), generates the protobuf descriptor from the
+official protos, and runs `examples/branchbox_demo.py --real` end to
+end — sandbox, checkpoint, fork 3 branches with different egress
+presets, run, diff, meter, keep winner, rollback.
+
+Passing run:
+https://github.com/stellarlumens29/branchbox/actions/runs/50873541023
+
+## Adding a test
+
+1. Put it in the file whose area it covers; new failure-path tests go in
+   `tests/test_edge_cases.py`.
+2. Use `InMemoryControl` (sync) or `AsyncFakeTransport` (async) — never
+   a real endpoint.
+3. For TTL behaviour inject a fake clock (`Branchbox(client, clock=...)`)
+   instead of sleeping.
+4. Run the full suite; update the count in `README.md` and here.

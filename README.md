@@ -73,8 +73,9 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 84 unit
-  tests (see ARCHITECTURE.md for the exact inventory).
+  and async, 155/155 control RPCs with in-memory fake handlers, 104 unit
+  tests (see ARCHITECTURE.md for the exact inventory,
+  docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the
   `branchbox-real-demo` workflow installs virtax single-node on a free
   GitHub Actions runner (kernel 7.0, /dev/kvm), generates the descriptor
