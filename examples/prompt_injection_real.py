@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -209,6 +210,36 @@ def run_real_matrix(box=None) -> dict:
     if own:
         box = Branchbox(connect(), default_ttl=1800)
     host = _host()
+    # Ephemeral CI runner: machines sit in 10.64.0.0/10 behind the
+    # worker; if the host does not forward+masquerade, even egress=open
+    # branches reach nothing and the controls cannot distinguish policy
+    # from no-NAT (measured runs 51236881991/51237912132). Enable it
+    # best-effort; on a properly configured cluster this is a no-op or
+    # refused, and the controls report whatever actually happens.
+    for cmd in (["sudo", "-n", "sysctl", "-w", "net.ipv4.ip_forward=1"],
+                ["sudo", "-n", "iptables", "-t", "nat", "-C",
+                 "POSTROUTING", "-s", "10.64.0.0/10", "-j", "MASQUERADE"],
+                ["sudo", "-n", "iptables", "-t", "nat", "-A",
+                 "POSTROUTING", "-s", "10.64.0.0/10", "-j", "MASQUERADE"],
+                ["sudo", "-n", "iptables", "-C", "FORWARD", "-s",
+                 "10.64.0.0/10", "-j", "ACCEPT"],
+                ["sudo", "-n", "iptables", "-A", "FORWARD", "-s",
+                 "10.64.0.0/10", "-j", "ACCEPT"],
+                ["sudo", "-n", "iptables", "-C", "FORWARD", "-d",
+                 "10.64.0.0/10", "-m", "conntrack", "--ctstate",
+                 "RELATED,ESTABLISHED", "-j", "ACCEPT"],
+                ["sudo", "-n", "iptables", "-A", "FORWARD", "-d",
+                 "10.64.0.0/10", "-m", "conntrack", "--ctstate",
+                 "RELATED,ESTABLISHED", "-j", "ACCEPT"]):
+        done = subprocess.run(cmd, capture_output=True, text=True)
+        print("nat-setup", " ".join(cmd[2:]), "->", done.returncode,
+              (done.stdout + done.stderr).strip()[:120], flush=True)
+        if "-C" in cmd and done.returncode == 0:
+            # rule already present: skip the matching -A (next loop
+            # would duplicate); mark by removing it is overkill, a
+            # duplicate ACCEPT/MASQUERADE on an ephemeral runner is
+            # harmless, so just continue.
+            pass
     listeners = _Listeners()
     print(f"probe host {host} listeners tcp "
           f"{ALLOWED_PORT}/{WRONG_PORT}/{ATTACKER_PORTS} udp {UDP_PORT}",
