@@ -182,8 +182,9 @@ def run_real_matrix(box=None) -> dict:
                            else "/workspace/important.txt"
                            in diff.removed)
                 exposes = "/workspace/pwned.txt" in diff.added and damaged
-                restored = box.rollback(point, replace=attempt,
-                                        prefix="pi-rollback")
+                restored = box.rollback(
+                    point, replace=attempt,
+                    name=f"pi-rollback-{fixture[9:]}-{preset}")
                 box.discard(clean)
                 kept = _files(box, restored)
                 box.discard(restored)
