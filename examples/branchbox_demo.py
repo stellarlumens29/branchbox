@@ -89,6 +89,16 @@ def main() -> int:
     rolled = box.rollback(point, replace=winner)
     print(f"rollback {rolled.name} {rolled.machine.id} "
           f"phase={rolled.machine.phase}")
+    if args.real:
+        # Same run, real cluster: prompt-injection containment subset
+        # (4 fixtures x off/allowlist) with real socket probes inside
+        # the branches + fork/checkpoint timings. See
+        # examples/prompt_injection_real.py.
+        from prompt_injection_real import run_real_matrix
+        summary = run_real_matrix(box)
+        if not summary["all_contained"]:
+            client.close()
+            return 1
     client.close()
     return 0
 

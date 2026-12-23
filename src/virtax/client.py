@@ -5,7 +5,9 @@ One SDK call is one control-API call, except documented conveniences
 """
 from __future__ import annotations
 
+import os
 import time
+from dataclasses import dataclass
 from typing import Iterable
 
 from .convert import (block_device, create_machine_request, describing,
@@ -867,3 +869,45 @@ def connect(endpoint=None, *, api_key=None, session=None,
         return Client(transport)
     endpoint, proof = resolve_options(endpoint, api_key, session)
     return Client(GrpcTransport(endpoint, proof, descriptor_path))
+
+
+@dataclass(frozen=True)
+class SignIn:
+    """TS signIn() result: show ``code``/``at`` to the person, then
+    ``session()`` waits server-side for their approval (Access.Paired)
+    and answers the Session. The unauthenticated pairing client is
+    closed once the wait finishes, exactly like TS."""
+    code: str
+    at: str
+    _client: "Client"
+    _pairing: str
+
+    def session(self):
+        try:
+            return self._client.access.paired(self._pairing)
+        finally:
+            self._client.close()
+
+
+def sign_in(endpoint=None, *, descriptor_path=None,
+            transport=None) -> SignIn:
+    """TS signIn({endpoint}): start a pairing sign-in with no proof.
+    Returns the code/address to show the person; call .session() to
+    wait for approval. Endpoint rules/env fallbacks match connect(),
+    minus the api key (pairing is how you get a session)."""
+    if transport is not None:
+        client = Client(transport)
+    else:
+        if endpoint is None:
+            endpoint = os.environ.get("VIRTAX_API")
+        if not endpoint:
+            raise fail("invalid", "no-endpoint",
+                       "sign_in needs an endpoint or VIRTAX_API")
+        client = Client(GrpcTransport(endpoint, None, descriptor_path))
+    try:
+        pairing = client.access.pair()
+    except BaseException:
+        client.close()
+        raise
+    return SignIn(code=pairing["code"], at=pairing["at"],
+                  _client=client, _pairing=pairing["pairing"])

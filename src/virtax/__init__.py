@@ -2,8 +2,8 @@
 (snapshots with memory) under one API. Mirrors the TypeScript SDK surface
 for the core namespaces; see ARCHITECTURE.md for coverage vs TS.
 """
-from .aclient import AsyncClient, aconnect
-from .client import Client, connect
+from .aclient import AsyncClient, AsyncSignIn, aconnect, asign_in
+from .client import Client, SignIn, connect, sign_in
 from .convert import block_device, net_device
 from .errors import Failure, VirtaxError, failed
 from .ids import checked as _checked
@@ -16,6 +16,8 @@ from .models import (ApiKey, Arrival, Certificate, ClusterEvent,
                      PublicRange, RegistryCredential, Reporting, Secret,
                      SecretRef, SecretStore, Session, SshGateway, SshKey,
                      Totals, UsageReport, Zone)
+from .runtime import (HostServiceRuntime, ServedGuestService,
+                      host_service_runtime, serve_guest_service)
 from .streams import (AsyncDuplex, AsyncGuestChannel, AsyncProcess, Duplex,
                       GuestChannel, Process)
 
@@ -33,6 +35,9 @@ id = _Ids()
 
 __all__ = [
     "connect", "aconnect", "Client", "AsyncClient", "VirtaxError", "Failure",
+    "sign_in", "asign_in", "SignIn", "AsyncSignIn",
+    "serve_guest_service", "host_service_runtime", "ServedGuestService",
+    "HostServiceRuntime",
     "failed", "id", "GiB", "MiB", "Network", "Disk", "Point", "Machine",
     "Image", "ExecResult", "FsEntry", "block_device", "net_device",
     "PublicRange", "PublicPort", "SshKey", "SshGateway", "Host", "Zone",

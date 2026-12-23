@@ -1,0 +1,21 @@
+Branchbox / virtax Python SDK
+Copyright 2026 Fajar Sulistyo Nugroho (stellarlumens29)
+Licensed under the Apache License, Version 2.0.
+
+Bundled descriptor set
+----------------------
+src/virtax/descriptor.bin is a generated protobuf FileDescriptorSet,
+produced by scripts/generate_protos.py from the .proto files of
+boxd-sh/virtax (https://github.com/boxd-sh/virtax) at upstream commit
+a3548efee27dd93515bbe9c2b5a54bbbb237cb50 (23 Dec 2026).
+
+Those .proto files are part of the "edge" of virtax and are licensed
+under the Apache License, Version 2.0, per virtax's REUSE.toml
+(sdk/**, control/api/**, cluster/proto/**, guest/init/proto/**,
+machine/**):
+Copyright 2026 Azin Tech Operating Company B.V.
+
+No upstream source code is copied into this repository; the descriptor
+set is the machine-readable form of the public API definitions needed
+to speak the virtax control protocol. Regenerate it per virtax release
+with scripts/generate_protos.py and update the commit above.

@@ -3,7 +3,9 @@ core surface. Request building/parsing is shared with client.py."""
 from __future__ import annotations
 
 import asyncio
+import os
 import time
+from dataclasses import dataclass
 
 from .anamespaces import (AsyncAccess, AsyncCertificates, AsyncCluster,
                           AsyncEvents, AsyncGateways, AsyncGuestServices,
@@ -861,3 +863,40 @@ def aconnect(endpoint=None, *, api_key=None, session=None,
         return AsyncClient(transport)
     endpoint, proof = resolve_options(endpoint, api_key, session)
     return AsyncClient(AsyncGrpcTransport(endpoint, proof, descriptor_path))
+
+
+@dataclass(frozen=True)
+class AsyncSignIn:
+    """TS signIn() result, async: show code/at, await .session()."""
+    code: str
+    at: str
+    _client: "AsyncClient"
+    _pairing: str
+
+    async def session(self):
+        try:
+            return await self._client.access.paired(self._pairing)
+        finally:
+            await self._client.close()
+
+
+async def asign_in(endpoint=None, *, descriptor_path=None,
+                   transport=None) -> AsyncSignIn:
+    """Async sign_in(): pairing with no proof, TS signIn parity."""
+    if transport is not None:
+        client = AsyncClient(transport)
+    else:
+        if endpoint is None:
+            endpoint = os.environ.get("VIRTAX_API")
+        if not endpoint:
+            raise fail("invalid", "no-endpoint",
+                       "asign_in needs an endpoint or VIRTAX_API")
+        client = AsyncClient(AsyncGrpcTransport(endpoint, None,
+                                                descriptor_path))
+    try:
+        pairing = await client.access.pair()
+    except BaseException:
+        await client.close()
+        raise
+    return AsyncSignIn(code=pairing["code"], at=pairing["at"],
+                       _client=client, _pairing=pairing["pairing"])

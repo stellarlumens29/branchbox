@@ -7,7 +7,13 @@ Usage:
 
 The virtax checkout must contain these proto roots (sparse checkout is fine):
   control/api/proto  machine/proto  cluster/proto  guest/init/proto
-Output: src/virtax/descriptor.bin (not committed; regenerate per release).
+Output: src/virtax/descriptor.bin. The generated descriptor set IS
+committed and bundled in the wheel/sdist so installing the package needs
+no manual generate step; regenerate it per virtax release and update
+NOTICE with the upstream commit. The .proto files it is generated from
+are Apache-2.0 (the "edge" part of boxd-sh/virtax per its REUSE.toml:
+sdk/**, control/api/**, cluster/proto/**, guest/init/proto/**, machine/**),
+so bundling the generated descriptor with attribution is licence-clean.
 
 One upstream quirk is patched in a temp copy (checkout untouched):
 `rpc Totals(...) returns (Totals)` in control/cluster.proto shadows the
@@ -64,6 +70,10 @@ def main() -> int:
     protos = sorted(
         str(p.relative_to(repo / "control/api/proto"))
         for p in (repo / "control/api/proto").rglob("*.proto"))
+    # Runtime services the control protos do not import: the guest-service
+    # contract init calls (virtax.init.Guest) and the worker socket a host
+    # service talks to (virtax.cluster.Hosted).
+    protos += ["virtax/init/guest.proto", "virtax/cluster/hosted.proto"]
     with tempfile.TemporaryDirectory() as tmp:
         control = patched_control_root(repo, Path(tmp))
         cmd = [sys.executable, "-m", "grpc_tools.protoc",

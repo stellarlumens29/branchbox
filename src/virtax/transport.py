@@ -8,8 +8,10 @@ Auth: ``authorization: Bearer <api key or session>`` metadata.
 Env fallbacks: VIRTAX_API / VIRTAX_API_KEY, explicit options win.
 
 Real transport uses dynamic protobuf messages built from a descriptor set
-(scripts/generate_protos.py), so no generated Python stubs are committed and
-the SDK tracks the proto files, not a stale codegen snapshot.
+bundled in the package (src/virtax/descriptor.bin, generated from the
+Apache-2.0 virtax .proto files by scripts/generate_protos.py; see NOTICE),
+so installing needs no manual generate step and no generated Python stubs
+are committed.
 """
 from __future__ import annotations
 
@@ -39,6 +41,8 @@ SERVICE_PACKAGES = {
     "Secret": "virtax.control.secret",
     "UsageReports": "virtax.control.usage_reports",
     "Zone": "virtax.control.zone",
+    # runtime sockets (guest service contract / worker hosted socket)
+    "Guest": "virtax.init", "Hosted": "virtax.cluster",
 }
 
 
