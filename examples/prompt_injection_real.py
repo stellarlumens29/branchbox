@@ -328,6 +328,9 @@ try:
 except Exception as e: print('src addr error', type(e).__name__, e)
 """], timeout=30)
         print("open-branch network diag:\n" + diag.text, flush=True)
+        got = box.client.machine.get(open_branch.machine)
+        print("open-branch machine raw:", json.dumps(got.raw)[:2000],
+              flush=True)
         open_probe = _probe(box, open_branch, host)
         box.discard(open_branch)
         (allow_branch,) = box.fork(point, 1, prefix="pi-allow-control",
