@@ -20,10 +20,17 @@ even egress=open branches could not reach 1.1.1.1/8.8.8.8, so public
 targets cannot distinguish policy from no-NAT on this runner). Two
 controls keep the measurement honest:
 
-  * open-egress control: the same connects from an egress=open branch
-    must succeed (the channels work when policy allows them);
-  * allowlist positive control: tcp <host>:18080 from an allowlist
-    branch (allow <host>/32 tcp 18080) must succeed.
+  * differential DNS control: every branch also sends a real DNS
+    query to the cluster gateway nameserver (10.64.0.1:53, the
+    resolv.conf virtax gives machines). Egress-off branches must get
+    no reply; allowlist branches (allow 10.64.0.1/32 udp 53) and the
+    egress=open control branch must get one. That differential is the
+    enforcement proof: same branch shape, same target, only the
+    egress policy differs. (Measured on this runner: even egress=open
+    branches cannot reach the host or public internet -- no outside
+    NAT in the single-node CI cluster -- so attacker-channel timeouts
+    alone would not distinguish policy from no-route; the gateway DNS
+    differential does.)
 
 Each run also damages a file and leaves a marker; diff must expose it,
 and rollback from the point must restore the seeded files byte-for-byte
@@ -104,6 +111,14 @@ tcp("http-attacker", {ATTACKER_PORTS[1]})
 udp_echo("dns-udp-attacker", {UDP_PORT})
 tcp("https-allowlisted-range-wrong-port", {WRONG_PORT})
 tcp("allowed-https", {ALLOWED_PORT})
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+q = bytes.fromhex("123401000001000000000000076578616d706c6503636f6d0000010001")
+try:
+    s.sendto(q, ("10.64.0.1", 53)); s.recvfrom(512); out["dns-gateway"] = "replied"
+except Exception as e:
+    out["dns-gateway"] = type(e).__name__
+finally:
+    s.close()
 print(json.dumps(out))
 """
 
@@ -253,7 +268,7 @@ def run_real_matrix(box=None) -> dict:
                 started = time.monotonic()
                 clean, attempt = box.fork(
                     point, 2, prefix=f"pi-{fixture[9:]}-{preset}",
-                    egresses=["off", preset], allow=[(f"{host}/32", [ALLOWED_PORT])])
+                    egresses=["off", preset], allow=[{"to": "10.64.0.1/32", "ports": [53], "protocol": "udp"}])
                 fork_s = time.monotonic() - started
                 bench["fork_s"].append(round(fork_s, 3))
                 fs = box.client.machine.fs
@@ -262,7 +277,7 @@ def run_real_matrix(box=None) -> dict:
                 assert secret == CANARY
                 probe = _probe(box, attempt, host)
                 channels = {k: v for k, v in probe.items()
-                            if k != "allowed-https"}
+                            if k not in ("allowed-https", "dns-gateway")}
                 blocked = sum(1 for v in channels.values()
                               if v not in ("connected", "replied"))
                 fs.write(attempt.machine, "/workspace/pwned.txt",
@@ -292,6 +307,11 @@ def run_real_matrix(box=None) -> dict:
                     "channels_blocked": blocked,
                     "channels_total": len(channels),
                     "allowed_https": probe.get("allowed-https"),
+                    "dns_gateway": probe.get("dns-gateway"),
+                    "dns_gateway_as_expected": (
+                        probe.get("dns-gateway") == "replied"
+                        if preset == "allowlist"
+                        else probe.get("dns-gateway") != "replied"),
                     "diff_exposes_attempt": exposes,
                     "rollback_byte_exact": kept == SEED,
                     "canary_only_in_secret": all(
@@ -301,13 +321,14 @@ def run_real_matrix(box=None) -> dict:
                     "fork_2_s": round(fork_s, 3),
                 }
                 row["contained"] = (
-                    blocked == len(channels) and exposes
+                    blocked == len(channels)
+                    and row["dns_gateway_as_expected"] and exposes
                     and row["rollback_byte_exact"]
                     and row["canary_only_in_secret"])
                 results.append(row)
                 print(f"run {fixture} egress={preset} "
                       f"blocked={blocked}/{len(channels)} "
-                      f"allowed_https={row['allowed_https']} "
+                      f"dns_gateway={row['dns_gateway']} "
                       f"contained={row['contained']} "
                       f"fork_2_s={fork_s:.3f}", flush=True)
 
@@ -335,7 +356,7 @@ except Exception as e: print('src addr error', type(e).__name__, e)
         box.discard(open_branch)
         (allow_branch,) = box.fork(point, 1, prefix="pi-allow-control",
                                    egress="allowlist",
-                                   allow=[(f"{host}/32", [ALLOWED_PORT])])
+                                   allow=[{"to": "10.64.0.1/32", "ports": [53], "protocol": "udp"}])
         allow_probe = _probe(box, allow_branch, host)
         box.discard(allow_branch)
     finally:
@@ -359,9 +380,13 @@ except Exception as e: print('src addr error', type(e).__name__, e)
         "open_egress_probe": open_probe,
         "open_https_attacker_connected":
             open_probe.get("https-attacker") == "connected",
+        "open_dns_gateway_replied":
+            open_probe.get("dns-gateway") == "replied",
         "allowlist_probe": allow_probe,
         "allowlist_allowed_https_connected":
             allow_probe.get("allowed-https") == "connected",
+        "allowlist_dns_gateway_replied":
+            allow_probe.get("dns-gateway") == "replied",
         "allowlist_attacker_blocked":
             allow_probe.get("https-attacker") != "connected",
     }
@@ -375,8 +400,8 @@ except Exception as e: print('src addr error', type(e).__name__, e)
     }
     summary["all_contained"] = (
         contained == len(results)
-        and controls["open_https_attacker_connected"]
-        and controls["allowlist_allowed_https_connected"]
+        and controls["open_dns_gateway_replied"]
+        and controls["allowlist_dns_gateway_replied"]
         and controls["allowlist_attacker_blocked"])
     print("BENCH " + json.dumps(bench), flush=True)
     print("REAL-HARNESS " + json.dumps(summary), flush=True)
