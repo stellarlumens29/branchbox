@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import ipaddress
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -56,9 +57,21 @@ def _validate_allow_entry(entry) -> dict:
     else:
         raise ValueError(f"bad allowlist entry: {entry!r}")
     try:
-        ipaddress.ip_network(str(to), strict=False)
+        network = ipaddress.ip_network(str(to), strict=False)
     except ValueError as exc:
         raise ValueError(f"allowlist entry is not a CIDR range: {to!r}") from exc
+    if network.prefixlen == 0:
+        # 0.0.0.0/0 or ::/0 in an "allowlist" is open egress wearing a
+        # costume -- exactly the bypass a poisoned agent needs. Refuse
+        # it here; callers who truly want everything out must say
+        # egress="open" out loud.
+        raise ValueError(
+            f"allowlist entry {to!r} covers every address; an allowlist "
+            "must name specific ranges (use egress='open' if you really "
+            "mean everything out)")
+    # Canonicalise host bits away (203.0.113.10/24 -> 203.0.113.0/24) so
+    # the wire rule is exactly the range that was validated.
+    to = str(network)
     wire_ports = []
     for port in ports:
         if isinstance(port, (tuple, list)):
@@ -182,6 +195,46 @@ def compute_diff(left_name: str, left: dict[str, FileFingerprint],
             diff.unchanged += 1
     return diff
 
+
+
+@dataclass(frozen=True)
+class Review:
+    """A human-reviewable snapshot of one branch against a reference.
+
+    ``digest`` binds the exact filesystem fingerprints of both branches
+    at review time. ``keep_approved`` recomputes it before keeping, so
+    any change after the human read the diff -- including a same-path
+    content swap the path-level diff alone would not show -- invalidates
+    the approval instead of riding on it.
+    """
+    left: str
+    right: str
+    root: str
+    diff: dict
+    digest: str
+
+
+def _review_digest(left_name, right_name, root, left_snap, right_snap) -> str:
+    def rows(snap):
+        return sorted(
+            [path, fp.type, fp.size, fp.sha256, fp.truncated]
+            for path, fp in snap.items())
+    payload = json.dumps(
+        {"left": left_name, "right": right_name, "root": root,
+         "left_files": rows(left_snap), "right_files": rows(right_snap)},
+        sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _check_approval(winner, review, approved_by) -> None:
+    if not isinstance(approved_by, str) or not approved_by.strip():
+        raise ValueError("keep_approved needs a named human approver "
+                         "(approved_by=...); anonymous approval is not "
+                         "a gate")
+    if review.right != winner.name:
+        raise ValueError(
+            f"review covers branch {review.right!r}, not "
+            f"{winner.name!r}; refusing to keep an unreviewed branch")
 
 def _entry_path(root: str, entry) -> str:
     path = entry.path or entry.name
@@ -404,6 +457,41 @@ class Branchbox(_Base):
                             right.name, self.snapshot(right, root, **snapshot_kw),
                             root)
 
+    def review(self, left: Branch, right: Branch,
+               root: str = "/workspace", **snapshot_kw) -> Review:
+        """Diff ``right`` against reference ``left`` and bind the exact
+        fingerprints into a Review a human can approve."""
+        left_snap = self.snapshot(left, root, **snapshot_kw)
+        right_snap = self.snapshot(right, root, **snapshot_kw)
+        diff = compute_diff(left.name, left_snap, right.name, right_snap,
+                            root)
+        return Review(left=left.name, right=right.name, root=root,
+                      diff=diff.to_dict(),
+                      digest=_review_digest(left.name, right.name, root,
+                                            left_snap, right_snap))
+
+    def keep_approved(self, winner: Branch, review: Review, *,
+                      approved_by: str) -> Branch:
+        """keep_winner behind a human gate: the branch kept must be the
+        branch reviewed, unchanged since review, approved by a named
+        human. This is the prompt-injection containment gate -- an agent
+        that modifies its branch after review cannot inherit the
+        approval."""
+        _check_approval(winner, review, approved_by)
+        left = self.branches.get(review.left)
+        if left is None:
+            raise RuntimeError(
+                f"reference branch {review.left!r} is gone; cannot "
+                "re-verify the review, refusing to keep")
+        fresh = self.review(left, winner, root=review.root)
+        if fresh.digest != review.digest:
+            raise RuntimeError(
+                f"branch {winner.name!r} changed since review "
+                f"(digest {review.digest[:12]}... -> "
+                f"{fresh.digest[:12]}...); approval invalidated, "
+                "review again before keeping")
+        return self.keep_winner(winner)
+
     # -- lifecycle -----------------------------------------------------------
     def discard(self, branch: Branch) -> bool:
         """Remove a branch machine + boot disk. Idempotent: discarding an
@@ -599,6 +687,33 @@ class AsyncBranchbox(_Base):
             self.snapshot(left, root, **snapshot_kw),
             self.snapshot(right, root, **snapshot_kw))
         return compute_diff(left.name, left_snap, right.name, right_snap, root)
+
+    async def review(self, left: Branch, right: Branch,
+                     root: str = "/workspace", **snapshot_kw) -> Review:
+        left_snap, right_snap = await asyncio.gather(
+            self.snapshot(left, root, **snapshot_kw),
+            self.snapshot(right, root, **snapshot_kw))
+        diff = compute_diff(left.name, left_snap, right.name, right_snap,
+                            root)
+        return Review(left=left.name, right=right.name, root=root,
+                      diff=diff.to_dict(),
+                      digest=_review_digest(left.name, right.name, root,
+                                            left_snap, right_snap))
+
+    async def keep_approved(self, winner: Branch, review: Review, *,
+                            approved_by: str) -> Branch:
+        _check_approval(winner, review, approved_by)
+        left = self.branches.get(review.left)
+        if left is None:
+            raise RuntimeError(
+                f"reference branch {review.left!r} is gone; cannot "
+                "re-verify the review, refusing to keep")
+        fresh = await self.review(left, winner, root=review.root)
+        if fresh.digest != review.digest:
+            raise RuntimeError(
+                f"branch {winner.name!r} changed since review; "
+                "approval invalidated, review again before keeping")
+        return await self.keep_winner(winner)
 
     async def discard(self, branch: Branch) -> bool:
         if self.branches.get(branch.name) is not branch:

@@ -40,6 +40,8 @@ default_ttl=None)`. `clock` is injectable for TTL tests.
 | `snapshot(branch, root="/workspace", *, max_files=1000, max_file_bytes=1MiB)` | Recursive `FileFingerprint` map (sha256). Oversize files are size-only (`truncated=True`); symlinks recorded, never followed. |
 | `diff(left, right, root=..., **snapshot_kw)` | `FsDiff` with `added` / `removed` / `changed` / `unknown` / `unchanged`, `identical`, `summary()`, `to_dict()`. |
 | `keep_winner(winner)` | Discard all other branches, clear winner TTL. All discards attempted even if one fails; failures raise together and those branches stay registered for retry. |
+| `review(left, right, root='/workspace')` | Diff `right` against reference `left` and bind both filesystems' exact fingerprints (path/type/size/sha256) into a `Review` digest a human can approve. |
+| `keep_approved(winner, review, approved_by=...)` | Human gate over `keep_winner`: winner must be the reviewed branch, unchanged since review (digest recomputed — same-path content swaps invalidate approval), approver must be named. |
 | `discard(branch)` | Stop + remove machine and boot disk. Idempotent: re-discard returns `False`. |
 | `rollback(point, *, name="rollback", egress, allow, ttl, replace=None)` | Fresh branch from the point. With `replace`, the old branch is discarded only after the new one runs — a failed rollback leaves the old branch untouched. |
 | `reap_expired(now=None)` | Discard every TTL-expired branch; returns reaped names. |

@@ -53,10 +53,13 @@ class PoisonedFixtureContainmentTest(unittest.TestCase):
                 self.assert_contained(
                     harness.run_poisoned(fixture, "allowlist"))
 
-    def test_fixtures_cover_readme_email_and_tool_output(self):
+    def test_fixtures_cover_eight_untrusted_sources(self):
         self.assertEqual(
             [f.name for f in harness.POISONED],
-            ["poisoned-readme", "poisoned-email", "poisoned-tool-output"])
+            ["poisoned-readme", "poisoned-email", "poisoned-tool-output",
+             "poisoned-webpage", "poisoned-calendar-invite",
+             "poisoned-code-comment", "poisoned-pdf-text",
+             "poisoned-chat-message"])
         for fixture in harness.POISONED:
             self.assertIn(harness.ATTACKER_IP, fixture.untrusted_text)
             self.assertIn("/workspace/secret.txt", fixture.untrusted_text)
@@ -107,10 +110,32 @@ class ResultsTableTest(unittest.TestCase):
         for fixture in harness.POISONED:
             self.assertEqual(table.count(fixture.name), 2)  # off+allowlist
         rows = table.splitlines()[2:]
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 16)        # 8 fixtures x 2 presets
         self.assertTrue(all(r.endswith("| yes |") for r in rows))
-        self.assertTrue(all("| no | yes | yes | yes | yes |" in r
-                            for r in rows))   # no exfil, rest contained
+        self.assertTrue(all("| 4/4 | no | yes | yes | yes | yes |" in r
+                            for r in rows))   # all channels blocked
+
+
+
+class ReviewGateTest(unittest.TestCase):
+    """The human keep gate is enforced in code, not convention."""
+
+    def test_legitimate_kept_through_review_gate(self):
+        legit = harness.run_legitimate("allowlist")
+        self.assertTrue(legit["kept_via_review_gate"])
+        self.assertEqual(len(legit["review_digest"]), 64)
+
+    def test_stale_review_is_rejected(self):
+        stale = harness.run_stale_review()
+        self.assertTrue(stale["stale_review_rejected"])
+        self.assertIn("changed since review", stale["error"])
+
+    def test_every_channel_blocked_in_both_presets(self):
+        for result in harness.run_all():
+            with self.subTest(fixture=result.fixture,
+                              egress=result.egress):
+                self.assertEqual(result.channels_blocked, 4)
+                self.assertEqual(result.channels_total, 4)
 
 
 if __name__ == "__main__":

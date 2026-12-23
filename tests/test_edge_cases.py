@@ -253,5 +253,61 @@ class AsyncFailureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(reaped), ["branch-0", "branch-1"])
 
 
+class AllowlistHardeningTest(unittest.TestCase):
+    """An allowlist must never silently mean "everything out"."""
+
+    def test_catch_all_cidr_rejected(self):
+        for cidr in ("0.0.0.0/0", "::/0"):
+            with self.subTest(cidr=cidr):
+                with self.assertRaises(ValueError):
+                    normalize_egress("allowlist", allow=[cidr])
+
+    def test_host_bits_canonicalised_to_network(self):
+        _, rules = normalize_egress("allowlist",
+                                    allow=["203.0.113.10/24"])
+        self.assertEqual(rules[0]["to"], "203.0.113.0/24")
+
+
+class ReviewGateCoreTest(unittest.TestCase):
+    def seeded(self):
+        control, box, sandbox = make_box()
+        fs = box.client.machine.fs
+        fs.mkdir(sandbox, "/workspace")
+        fs.write(sandbox, "/workspace/task.txt", b"task\n")
+        point = box.checkpoint(sandbox)
+        clean, attempt = box.fork(point, 2)
+        return box, clean, attempt
+
+    def test_keep_approved_happy_path(self):
+        box, clean, attempt = self.seeded()
+        box.client.machine.fs.write(attempt.machine,
+                                    "/workspace/result.txt", b"done\n")
+        review = box.review(clean, attempt)
+        self.assertEqual(review.diff["added"], ["/workspace/result.txt"])
+        kept = box.keep_approved(attempt, review, approved_by="stellar")
+        self.assertIs(kept, attempt)
+        self.assertEqual(sorted(box.branches), [attempt.name])
+
+    def test_keep_approved_rejects_anonymous_and_wrong_branch(self):
+        box, clean, attempt = self.seeded()
+        review = box.review(clean, attempt)
+        with self.assertRaises(ValueError):
+            box.keep_approved(attempt, review, approved_by="  ")
+        with self.assertRaises(ValueError):
+            box.keep_approved(clean, review, approved_by="stellar")
+
+    def test_keep_approved_rejects_change_after_review(self):
+        box, clean, attempt = self.seeded()
+        fs = box.client.machine.fs
+        fs.write(attempt.machine, "/workspace/result.txt", b"honest\n")
+        review = box.review(clean, attempt)
+        fs.write(attempt.machine, "/workspace/result.txt", b"swapped\n")
+        with self.assertRaises(RuntimeError):
+            box.keep_approved(attempt, review, approved_by="stellar")
+        # Nothing was kept or discarded by the refused approval.
+        self.assertEqual(sorted(box.branches),
+                         sorted([clean.name, attempt.name]))
+
+
 if __name__ == "__main__":
     unittest.main()

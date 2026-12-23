@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from branchbox import Branchbox
+from branchbox import AsyncBranchbox, Branchbox
 from virtax import aconnect, connect
 from virtax.testing import AsyncFakeTransport, InMemoryControl
 
@@ -48,6 +48,21 @@ class AsyncTest(unittest.IsolatedAsyncioTestCase):
         clone = await client.machine.create(
             from_=await client.image.point(point), wait=True, timeout=5)
         self.assertNotEqual(clone.id, machine.id)
+        await client.close()
+
+    async def test_async_review_gate(self):
+        client = aconnect(transport=AsyncFakeTransport(InMemoryControl()))
+        box = AsyncBranchbox(client)
+        sandbox = await box.sandbox("docker.io/library/alpine:3.20")
+        fs = client.machine.fs
+        await fs.mkdir(sandbox, "/workspace")
+        await fs.write(sandbox, "/workspace/task.txt", b"task\n")
+        clean, attempt = await box.fork(await box.checkpoint(sandbox), 2)
+        await fs.write(attempt.machine, "/workspace/result.txt", b"done\n")
+        review = await box.review(clean, attempt)
+        kept = await box.keep_approved(attempt, review,
+                                       approved_by="stellar")
+        self.assertIs(kept, attempt)
         await client.close()
 
 
