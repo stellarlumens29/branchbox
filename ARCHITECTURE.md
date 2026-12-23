@@ -92,7 +92,7 @@ interfaces (overloads deduped, property-style methods included) gives
 - **RPCs: 155/155** have InMemoryControl fake handlers (was 145/155:
   License 3, Machine Console/Moving, Inside Join/Tunnel/Call/
   Environment/Services now covered).
-- Tests: **122 passing** (`PYTHONPATH=src python3 -m unittest discover
+- Tests: **129 passing** (`PYTHONPATH=src python3 -m unittest discover
   -s tests`), including 35 gap tests in tests/test_gaps.py. No
   protobuf/grpcio needed for the suite.
 
@@ -127,15 +127,28 @@ What landed in gap closure (22 Dec):
   Arrival). Waits judge over watch() event states first, polling
   fallback when the stream ends; timeout is a Python-side bound.
 
-Still not implemented / not proven:
-- Guest/host service **runtimes** (TS serveGuestService /
-  hostServiceRuntime) and the TS signIn() convenience wrapper
-  (pair/paired RPC helpers exist).
-- Real-cluster verification of this SDK surface: everything above is
-  fake-tested. The free-server gate passed separately (GitHub Actions
-  single-node virtax, machine/point/fork proven 22 Dec), but descriptor
-  generation + dynamic-protobuf transport + leader following have not
-  yet run against that cluster from this code.
+Implemented since, with proof level stated:
+- `sign_in()` / `asign_in()` (TS signIn) and guest/host service
+  **runtimes** (`serve_guest_service`, `host_service_runtime` in
+  virtax/runtime.py): unit-tested, including real unix-socket gRPC
+  round trips against the bundled descriptor (Guest Configure/Hook +
+  raw method; Hosted WhoIs/Call). NOT yet exercised inside a live
+  guest/host service slot on a real cluster.
+- Descriptor set bundled in wheel/sdist (Apache-2.0 protos, NOTICE
+  attribution, upstream commit recorded); clean-venv wheel install +
+  client construction verified 23 Dec 2026. Not yet on PyPI.
+- Real-cluster verification: sandbox/checkpoint/fork/diff/meter/
+  keep/rollback plus the prompt-injection subset (4 fixtures ×
+  off/allowlist, 8/8 contained, 32/32 channels blocked) on a free
+  GitHub Actions single-node virtax 0.1.16: https://github.com/stellarlumens29/branchbox/actions/runs/51244923898
+  Benchmarks from that run: checkpoint 0.189 s, fork-2 mean 0.180 s
+  (0.162-0.189, n=8). Positive egress control NOT established there:
+  no outside NAT in that cluster (egress=open reaches nothing
+  outside; same-network traffic is not egress-filtered; gateway DNS
+  answers even egress-off) -- all measured, see
+  examples/prompt_injection_real.py docstring.
+
+Still not proven:
 - Events watch refollow and until() remain hybrid: until() polls;
   arrival waits fall back to polling when the events stream ends.
 - InMemoryControl simplifications: phases flip instantly, move settles
@@ -145,9 +158,10 @@ Still not implemented / not proven:
 
 ## Remaining work, prioritised
 
-1. **Real-cluster SDK proof:** generate descriptor.bin from full proto
-   roots, run examples + a license/watch/spawn smoke against the
-   gate-proven single-node cluster; fix dynamic-protobuf mismatches.
-2. Guest/host service runtimes + signIn wrapper, if time after (1).
-3. README/examples polish, demo video <=3min on real cluster, register
-   + hand in early (re-hand-in allowed).
+1. Positive egress control + guest/host runtimes inside live service
+   slots, on a cluster with outside NAT (the free CI cluster has
+   none); a live-LLM injection run for susceptibility numbers.
+2. Publish to PyPI (name `branchbox` was free 22 Dec 2026) once the
+   maintainer approves the outward publish.
+3. License/watch/spawn smoke against a real cluster; until() push
+   instead of poll.

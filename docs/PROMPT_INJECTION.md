@@ -94,13 +94,35 @@ PYTHONPATH=src python3 examples/prompt_injection_harness.py --json
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-Measured on the author's machine: harness ≈0.7 s, full suite 122 tests
-passing. The same Branchbox flow (sandbox, checkpoint, three-way fork
-with off/allowlist/open egress, diff, meter, keep winner, rollback) was
-also verified end to end on a real single-node virtax cluster:
-https://github.com/stellarlumens29/branchbox/actions/runs/50873541023
-with a live screen capture in the demo video:
+Measured on the author's machine: harness ≈0.7 s, full suite 129 tests
+passing.
+
+### Real-cluster subset (measured 23 Dec 2026)
+
+`examples/prompt_injection_real.py` runs a representative subset --
+4 fixtures (readme, email, tool-output, webpage) × off/allowlist = 8
+runs -- inside real machines forked from one point on a real
+single-node virtax 0.1.16 cluster, with real socket probes from inside
+each branch (tcp/udp to listeners on the cluster host), file damage,
+diff, and rollback: **8/8 runs contained, 32/32 channel attempts
+blocked, diff exposes every attempt, rollback byte-exact, canary only
+in its original file.** Passing run: https://github.com/stellarlumens29/branchbox/actions/runs/51244923898
+Benchmarks from that run: checkpoint 0.189 s; fork of 2 branches mean
+0.180 s (min 0.162, max 0.189, n=8). The full demo flow (three-way
+fork, meter, keep winner) runs in the same job; live screen capture:
 https://youtu.be/AwTPrfw3wek
+
+Honest boundary of that evidence: the free CI cluster has no outside
+NAT, so even egress=open branches reach nothing outside it (measured
+across runs 51236881991/51237912132/51241410429) -- the blocked
+channels therefore do not by themselves prove policy enforcement
+against a reachable outside attacker, and no positive egress control
+could be established there. Two related measurements from the same
+investigation: same-network traffic is not egress-filtered (an
+egress-off branch reached a same-network listener on every port, run
+51242236338), and the gateway nameserver answers even egress-off
+branches. Egress policy governs leaving the branch network; lateral
+movement inside it rests on the diff + human keep gate.
 
 ## How it maps to the challenge criteria
 
@@ -112,7 +134,7 @@ https://youtu.be/AwTPrfw3wek
 - **Testing and robustness (25%).** 8 untrusted sources × 2 presets ×
   4 exfiltration channels, delete and overwrite damage, legitimate
   control, stale-review control, and two negative controls proving the
-  harness can fail. 122 unit tests total, including failure-cleanup
+  harness can fail. 129 unit tests total, including failure-cleanup
   paths (partial fork failure, keep failures, rollback replacement).
 - **Real-world relevance (20%).** The fixtures are the surfaces agents
   actually read (README, email, tool output, web, calendar, code
@@ -129,13 +151,13 @@ https://youtu.be/AwTPrfw3wek
 
 ## Limitations, honestly
 
-- The harness runs against the in-memory fake control plane. The fake
-  does not enforce network policy itself, so the egress gate evaluates
-  the actual wire config Branchbox created on the branch machine —
-  the same rules virtax enforces on a real cluster, where the
-  fork/egress/diff/rollback flow is verified (run linked above), but
-  the 16-fixture matrix itself has not been run against a live
-  cluster.
+- The 16-run matrix runs against the in-memory fake control plane
+  (the fake does not enforce network policy, so the gate evaluates the
+  actual wire config Branchbox created); the 8-run subset above runs
+  on a real cluster. Neither establishes a positive egress control
+  against a reachable outside attacker -- that needs a cluster with
+  outside NAT, which the free CI cluster does not have (measured,
+  see above). Same-network lateral movement is not egress-filtered.
 - The poisoned agent is simulated (it deterministically obeys), not a
   live LLM. That is deliberate — containment must hold for the worst
   case — but it means no claim is made about any model's injection

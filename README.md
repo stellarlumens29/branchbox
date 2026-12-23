@@ -130,7 +130,13 @@ judge-facing write-up with threat model and limitations:
 One SDK call is one control-API gRPC call, dict-shaped at the wire layer
 exactly like the TypeScript SDK's internal Wire. Messages are built
 dynamically from a protobuf descriptor set generated from the virtax proto
-files, so the SDK tracks the API instead of a stale codegen snapshot:
+files, so the SDK tracks the API instead of a stale codegen snapshot. The
+descriptor set is bundled in the package (`src/virtax/descriptor.bin`,
+generated from the Apache-2.0 virtax .proto files; see NOTICE), so
+installing the wheel/sdist needs no manual generate step -- verified
+23 Dec 2026 by building the wheel, installing it into a clean venv, and
+constructing a client (descriptor pool loads, including the guest/host
+runtime services). Regenerate per virtax release with:
 
 ```sh
 pip install grpcio-tools
@@ -140,20 +146,32 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 122 unit
+  and async, 155/155 control RPCs with in-memory fake handlers, 129 unit
   tests (see ARCHITECTURE.md for the exact inventory,
   docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the
   `branchbox-real-demo` workflow installs virtax single-node on a free
-  GitHub Actions runner (kernel 7.0, /dev/kvm), generates the descriptor
-  from the official protos, and runs `examples/branchbox_demo.py --real`
-  end to end — sandbox, checkpoint, fork 3 branches with different egress
-  presets, run, diff, meter, keep winner, rollback. Passing run:
-  https://github.com/stellarlumens29/branchbox/actions/runs/50873541023
-- Not yet: guest/host service runtimes (serveGuestService /
-  hostServiceRuntime) and the `signIn()` wrapper; pair/paired RPC helpers
-  exist. Descriptor generation is a documented build step, not yet bundled
-  into a published wheel.
+  GitHub Actions runner (kernel 7.0, /dev/kvm) and runs
+  `examples/branchbox_demo.py --real` end to end — sandbox, checkpoint,
+  fork 3 branches with different egress presets, run, diff, meter, keep
+  winner, rollback — plus the real-cluster prompt-injection subset
+  (`examples/prompt_injection_real.py`: 4 fixtures × off/allowlist = 8
+  runs in real machines, real socket probes from inside each branch,
+  8/8 contained, 32/32 channels blocked, diff exposes, rollback
+  byte-exact). Passing run: https://github.com/stellarlumens29/branchbox/actions/runs/51244923898
+  Measured on that run: checkpoint 0.189 s; fork of 2 branches mean
+  0.180 s (min 0.162, max 0.189, n=8).
+- `sign_in()` / `asign_in()` (TS signIn parity) and the guest/host
+  service runtimes (`serve_guest_service`, `host_service_runtime`) are
+  implemented and unit-tested, including a real unix-socket gRPC round
+  trip for Configure/Hook/raw methods and Hosted WhoIs/Call. Not yet
+  proven: those runtimes inside a live guest/host service slot on a
+  real cluster, and a positive egress control on a cluster with
+  outside NAT (the single-node CI cluster has none: even egress=open
+  branches reach nothing outside, measured; same-network traffic is
+  not egress-filtered, also measured — see docs/PROMPT_INJECTION.md).
+- Not yet published to PyPI; install from the repo or a locally built
+  wheel for now.
 
 ## License
 
