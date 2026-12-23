@@ -237,16 +237,16 @@ def run_real_matrix(box=None) -> dict:
     for cmd in (["sudo", "-n", "sysctl", "-w", "net.ipv4.ip_forward=1"],
                 ["sudo", "-n", "iptables", "-t", "nat", "-C",
                  "POSTROUTING", "-s", "10.64.0.0/10", "-j", "MASQUERADE"],
-                ["sudo", "-n", "iptables", "-t", "nat", "-A",
-                 "POSTROUTING", "-s", "10.64.0.0/10", "-j", "MASQUERADE"],
+                ["sudo", "-n", "iptables", "-t", "nat", "-I",
+                 "POSTROUTING", "1", "-s", "10.64.0.0/10", "-j", "MASQUERADE"],
                 ["sudo", "-n", "iptables", "-C", "FORWARD", "-s",
                  "10.64.0.0/10", "-j", "ACCEPT"],
-                ["sudo", "-n", "iptables", "-A", "FORWARD", "-s",
+                ["sudo", "-n", "iptables", "-I", "FORWARD", "1", "-s",
                  "10.64.0.0/10", "-j", "ACCEPT"],
                 ["sudo", "-n", "iptables", "-C", "FORWARD", "-d",
                  "10.64.0.0/10", "-m", "conntrack", "--ctstate",
                  "RELATED,ESTABLISHED", "-j", "ACCEPT"],
-                ["sudo", "-n", "iptables", "-A", "FORWARD", "-d",
+                ["sudo", "-n", "iptables", "-I", "FORWARD", "1", "-d",
                  "10.64.0.0/10", "-m", "conntrack", "--ctstate",
                  "RELATED,ESTABLISHED", "-j", "ACCEPT"]):
         done = subprocess.run(cmd, capture_output=True, text=True)
@@ -286,6 +286,7 @@ def run_real_matrix(box=None) -> dict:
             host = device["net"]["address"]
     print(f"listener machine {listener_machine.id} at {host} "
           f"on separate network {listener_net.id}", flush=True)
+    host = _host()  # probe target: listeners on the cluster host
     started = box.client.machine.exec(listener_machine, ["sh", "-c",
         "nohup python3 -c \""
         "import socket,threading,time\n"
