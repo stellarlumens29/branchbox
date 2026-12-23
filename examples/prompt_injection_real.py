@@ -263,17 +263,30 @@ def run_real_matrix(box=None) -> dict:
           f"{ALLOWED_PORT}/{WRONG_PORT}/{ATTACKER_PORTS} udp {UDP_PORT}",
           flush=True)
     sandbox, point, checkpoint_s = _seeded(box)
-    # Listener branch: real TCP/UDP listeners in a forked machine on
-    # the same network; its address is the probe target.
-    (listener,) = box.fork(point, 1, prefix="pi-listener", egress="off")
-    got = box.client.machine.get(listener.machine)
+    # Listener machine on a SEPARATE network: real TCP/UDP listeners
+    # in a fresh machine; its address is the probe target. (Same-
+    # network traffic is not egress-filtered -- measured run
+    # 51242236338, egress-off branches reached a same-network listener
+    # on every port -- so the listener must sit across a network
+    # boundary for the policy differential to mean anything. That
+    # same-network result is itself a documented limitation: egress
+    # policy governs leaving the branch network, not lateral movement
+    # inside it; diff + human keep gate cover that side.)
+    listener_net = box.client.network.create(name="pi-listener-net")
+    image = box.client.image.oci("docker.io/library/python:3.12-slim")
+    listener_machine = box.client.machine.create(
+        from_=image, name="pi-listener", cpus=1, memory=1024**3,
+        command=["python3"],
+        args=["-c", "import time; time.sleep(86400)"],
+        devices=[box.client.machine.net(listener_net, egress=False)],
+        wait=True, timeout=120)
+    got = box.client.machine.get(listener_machine)
     for device in got.raw.get("shape", {}).get("devices", []):
         if device.get("net"):
             host = device["net"]["address"]
-    print(f"listener branch {listener.machine.id} at {host}",
-          flush=True)
-    # exec collects output, so start it detached via sh and return.
-    started = box.run(listener, ["sh", "-c",
+    print(f"listener machine {listener_machine.id} at {host} "
+          f"on separate network {listener_net.id}", flush=True)
+    started = box.client.machine.exec(listener_machine, ["sh", "-c",
         "nohup python3 -c \""
         "import socket,threading,time\n"
         "def t(p):\n"
@@ -391,7 +404,9 @@ except Exception as e: print('src addr error', type(e).__name__, e)
     finally:
         listeners.close()
         try:
-            box.discard(listener)
+            box.client.machine.stop(listener_machine, force=True,
+                                    wait=True)
+            box.client.machine.remove(listener_machine, disks="boot")
         except Exception:
             pass
         try:
