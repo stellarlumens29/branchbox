@@ -286,6 +286,17 @@ def run_real_matrix(box=None) -> dict:
         (open_branch,) = box.fork(point, 1, prefix="pi-open-control",
                                   egress="open")
         bench["fork_s"].append(round(time.monotonic() - started, 3))
+        diag = box.run(open_branch, ["python3", "-c", """
+import socket
+print(open('/proc/net/route').read())
+try: print(open('/etc/resolv.conf').read())
+except Exception as e: print('resolv', e)
+s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.connect(('1.1.1.1', 53)); print('src addr', s.getsockname())
+except Exception as e: print('src addr error', type(e).__name__, e)
+"""], timeout=30)
+        print("open-branch network diag:\n" + diag.text, flush=True)
         open_probe = _probe(box, open_branch, host)
         box.discard(open_branch)
         (allow_branch,) = box.fork(point, 1, prefix="pi-allow-control",
