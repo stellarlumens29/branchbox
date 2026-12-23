@@ -92,7 +92,7 @@ interfaces (overloads deduped, property-style methods included) gives
 - **RPCs: 155/155** have InMemoryControl fake handlers (was 145/155:
   License 3, Machine Console/Moving, Inside Join/Tunnel/Call/
   Environment/Services now covered).
-- Tests: **121 passing** (`PYTHONPATH=src python3 -m unittest discover
+- Tests: **122 passing** (`PYTHONPATH=src python3 -m unittest discover
   -s tests`), including 35 gap tests in tests/test_gaps.py. No
   protobuf/grpcio needed for the suite.
 

@@ -94,7 +94,7 @@ PYTHONPATH=src python3 examples/prompt_injection_harness.py --json
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-Measured on the author's machine: harness ≈0.7 s, full suite 121 tests
+Measured on the author's machine: harness ≈0.7 s, full suite 122 tests
 passing. The same Branchbox flow (sandbox, checkpoint, three-way fork
 with off/allowlist/open egress, diff, meter, keep winner, rollback) was
 also verified end to end on a real single-node virtax cluster:
@@ -112,7 +112,7 @@ https://youtu.be/AwTPrfw3wek
 - **Testing and robustness (25%).** 8 untrusted sources × 2 presets ×
   4 exfiltration channels, delete and overwrite damage, legitimate
   control, stale-review control, and two negative controls proving the
-  harness can fail. 121 unit tests total, including failure-cleanup
+  harness can fail. 122 unit tests total, including failure-cleanup
   paths (partial fork failure, keep failures, rollback replacement).
 - **Real-world relevance (20%).** The fixtures are the surfaces agents
   actually read (README, email, tool output, web, calendar, code

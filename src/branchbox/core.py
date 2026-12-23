@@ -102,7 +102,25 @@ def normalize_egress(egress="off", allow: Iterable | None = None):
     if isinstance(egress, bool):
         return ("open" if egress else "off"), egress
     if isinstance(egress, (list, tuple)):
-        return "custom", list(egress)
+        rules = list(egress)
+        for rule in rules:
+            # Raw rules pass through for deny rules and shapes the
+            # presets do not cover -- but a raw ALLOW catch-all is the
+            # same open-egress costume the allowlist validator refuses,
+            # so it is refused here too. Deny catch-alls stay legal.
+            if isinstance(rule, dict) \
+                    and rule.get("action", "allow") == "allow":
+                try:
+                    net = ipaddress.ip_network(str(rule.get("to", "")),
+                                               strict=False)
+                except ValueError:
+                    continue        # virtax will reject it downstream
+                if net.prefixlen == 0:
+                    raise ValueError(
+                        f"raw egress rule {rule!r} allows every "
+                        "address; use egress='open' if you really mean "
+                        "everything out")
+        return "custom", rules
     if egress == "off":
         return "off", False
     if egress == "open":

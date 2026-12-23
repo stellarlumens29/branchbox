@@ -262,6 +262,13 @@ class AllowlistHardeningTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     normalize_egress("allowlist", allow=[cidr])
 
+    def test_raw_allow_catch_all_rejected_deny_allowed(self):
+        with self.assertRaises(ValueError):
+            normalize_egress([{"action": "allow", "to": "0.0.0.0/0"}])
+        label, rules = normalize_egress(
+            [{"action": "deny", "to": "0.0.0.0/0"}])
+        self.assertEqual(label, "custom")
+
     def test_host_bits_canonicalised_to_network(self):
         _, rules = normalize_egress("allowlist",
                                     allow=["203.0.113.10/24"])

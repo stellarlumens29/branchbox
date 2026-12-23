@@ -1,6 +1,6 @@
 # Testing
 
-121 unit tests, all against the in-memory fake control plane
+122 unit tests, all against the in-memory fake control plane
 (`virtax.testing.InMemoryControl`) — no cluster, no network, no
 credentials. The suite runs in about half a second.
 
