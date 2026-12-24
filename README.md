@@ -146,7 +146,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 129 unit
+  and async, 155/155 control RPCs with in-memory fake handlers, 137 unit
   tests (see ARCHITECTURE.md for the exact inventory,
   docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the
@@ -166,10 +166,19 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
   implemented and unit-tested, including a real unix-socket gRPC round
   trip for Configure/Hook/raw methods and Hosted WhoIs/Call. Not yet
   proven: those runtimes inside a live guest/host service slot on a
-  real cluster, and a positive egress control on a cluster with
-  outside NAT (the single-node CI cluster has none: even egress=open
-  branches reach nothing outside, measured; same-network traffic is
-  not egress-filtered, also measured — see docs/PROMPT_INJECTION.md).
+  real cluster. Same-network traffic is not egress-filtered
+  (measured — see docs/PROMPT_INJECTION.md).
+- **Positive egress control measured on boxd** (24 Dec 2026,
+  sponsored hackathon credits, 16 vCPU machine): virtax 0.1.19 in a
+  nested Ubuntu VM (kernel 7.0 generic; the boxd host kernel lacks
+  CONFIG_DUMMY/BPF_JIT) — off branch reached nothing, allowlist
+  branch reached only the allowed host, open branch reached
+  everything, positive_control true. That run also caught a real
+  bug: allow rules alone did not close the rest, so the allowlist
+  preset now ends with deny catch-alls. Benchmark on the boxd host:
+  checkpoint mean 0.112 s, fork 1/2/4/8 mean
+  0.134/0.227/0.434/0.883 s (n=3). Full proof:
+  [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md).
 - Not yet published to PyPI; install from the repo or a locally built
   wheel for now.
 

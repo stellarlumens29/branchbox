@@ -129,7 +129,17 @@ def normalize_egress(egress="off", allow: Iterable | None = None):
         entries = list(allow or [])
         if not entries:
             raise ValueError("egress='allowlist' needs allow=[cidr, ...]")
-        return "allowlist", [_validate_allow_entry(e) for e in entries]
+        # Measured on a real virtax cluster (boxd nested VM, 24 Dec
+        # 2026): allow rules alone do NOT close the rest — the
+        # allowlist branch reached non-allowlisted hosts too. The
+        # preset must end with explicit deny catch-alls so only the
+        # named ranges/ports leave the branch.
+        rules = [_validate_allow_entry(e) for e in entries]
+        rules.append({"action": "deny", "to": "0.0.0.0/0",
+                      "ports": [{"from": 1, "to": 65535}]})
+        rules.append({"action": "deny", "to": "::/0",
+                      "ports": [{"from": 1, "to": 65535}]})
+        return "allowlist", rules
     raise ValueError(f"unknown egress preset {egress!r}; "
                      f"use one of {EGRESS_PRESETS}, a bool, or raw rules")
 
