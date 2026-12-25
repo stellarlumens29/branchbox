@@ -179,6 +179,12 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
   checkpoint mean 0.112 s, fork 1/2/4/8 mean
   0.134/0.227/0.434/0.883 s (n=3). Full proof:
   [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md).
+- **Re-verified on virtax 0.1.21** (25 Dec 2026): the nested VM was
+  upgraded 0.1.19 → 0.1.20 → 0.1.21 (rules raise included) and the
+  egress proof passed again with positive control; nested benchmark
+  checkpoint mean 0.314 s, fork 1/2/4/8 mean
+  0.127/0.212/0.656/1.783 s (n=3). Details in
+  [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md).
 - Not yet published to PyPI; install from the repo or a locally built
   wheel for now.
 

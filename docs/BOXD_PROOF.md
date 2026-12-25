@@ -72,6 +72,28 @@ Measured directly on the boxd host (16 vCPU / 32 GiB), n=3 repeats:
 Per-branch fork cost stays ~0.11 s from 2 to 8 branches. Sandbox
 `mch_c2e51cd974995bb8813a`, point `pnt_c60ca477f50195751a2a`.
 
+## Compatibility re-check — virtax 0.1.21 (25 Dec 2026)
+
+virtax moved fast during the hackathon (0.1.20 and 0.1.21 released
+25 Dec, the latter with a cluster rules raise 9 → 10). Branchbox is
+not pinned to the version it was first proven on: the nested Ubuntu
+VM on the same boxd machine was upgraded in place
+0.1.19 → 0.1.20 → 0.1.21 following the release upgrade instructions,
+and both proofs were rerun there.
+
+- Egress proof: **EGRESS PROOF PASSED** on virtax 0.1.21,
+  `positive_control: true` — off blocked on all probes, allowlist
+  reached only the allowed host, open reached everything. Sandbox
+  `mch_ce02c5dd6fa09a5bfa77`, point `pnt_4091c5992486b5bf03f4`,
+  branches off `mch_cff573538d75935d4d10`, allowlist
+  `mch_2df5b6942b43a26a6d28`, open `mch_38b1354cf2b282067247`.
+- Benchmark inside the nested VM on 0.1.21 (n=3; nested numbers,
+  slower than the host benchmark above — the host checkpoint mean
+  0.112 s remains the headline figure): checkpoint mean 0.314 s
+  (samples 0.554/0.202/0.184), fork 1/2/4/8 mean
+  0.127/0.212/0.656/1.783 s. Sandbox
+  `mch_886e2df50425cfb60d44`, point `pnt_723704fdc2046ee09f68`.
+
 ## Reproduce
 
 On a machine running a virtax cluster with outside NAT (API key from
