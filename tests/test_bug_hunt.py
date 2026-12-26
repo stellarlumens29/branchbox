@@ -163,6 +163,35 @@ class ConclusiveTimeout(unittest.TestCase):
         self.assertLess(time.monotonic() - t, 5)
 
 class BugHuntBoxdLessons(unittest.TestCase):
-    def test_absolute_python_and_memory(self):
+    def test_absolute_python_and_proven_memory(self):
         self.assertEqual(mod.PYTHON,"/usr/local/bin/python3")
-        self.assertGreaterEqual(mod.MEMORY_BYTES,4*1024**3)
+        # 1 GiB proven real-cluster sandbox size; 4 GiB x 6 machines
+        # risks nested-VM exhaustion at create.
+        self.assertEqual(mod.MEMORY_BYTES,1024**3)
+    def test_rpc_timeout_cannot_undercut_create_wait(self):
+        # Root cause api-error-sandbox-create: rpc 30s killed the
+        # create watch stream (wait=120s) during image pull/boot.
+        self.assertGreater(mod.DEFAULT_RPC_TIMEOUT, mod.CREATE_WAIT)
+        self.assertGreaterEqual(mod.effective_rpc_timeout(30), 180)
+        self.assertEqual(mod.effective_rpc_timeout(300), 300)
+    def test_failure_summary_carries_sanitized_code(self):
+        class E(Exception):
+            code = "deadline-exceeded"
+        s = mod.failure_summary("api-error-sandbox-create",
+                                E("wait token=abc123 timed out"))
+        self.assertEqual(s["error_code"], "deadline-exceeded")
+        self.assertIn("deadline-exceeded", s["reason"])
+        self.assertNotIn("abc123", s["error_message"])
+        self.assertIn("reason=api-error-sandbox-create-deadline-exceeded",
+                      mod.short_status(s, "x", "r.json"))
+    def test_orphan_cleanup_by_name(self):
+        calls = []
+        class Machine:
+            def list(self, name=None):
+                calls.append(("list", name)); return ["m1", "m2"]
+            def stop(self, m, **kw): calls.append(("stop", m))
+            def remove(self, m, **kw): calls.append(("remove", m))
+        class Client: machine = Machine()
+        class Box: client = Client()
+        self.assertEqual(mod._cleanup_orphan(Box(), "bug-hunt-sandbox-x"), 2)
+        self.assertEqual(calls[0], ("list", "bug-hunt-sandbox-x"))

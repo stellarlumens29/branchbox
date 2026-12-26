@@ -51,7 +51,7 @@ to a result file, and let the terminal see one short line only:
     sh examples/run_bug_hunt_file.sh [env-file] [result.json]
 """
 from __future__ import annotations
-import argparse, hashlib, json, os, socket, sys, time
+import argparse, hashlib, json, os, re, secrets, socket, sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -66,10 +66,19 @@ INCONCLUSIVE_IF_FALSE = ("allowlist-allowed-host", "open-control")
 CASES = CLOSED_CASES + VIOLATION_IF_FALSE + INCONCLUSIVE_IF_FALSE
 
 ALLOWED_IP = "93.184.216.34"  # example.com; allowlist /32 tcp 443
-# virtax init does not resolve bare "python3" (measured boxd 26 Dec);
-# 1 GiB starved service assets. Same fixes as guest/host proof.
+# Absolute python: guest/host proof measured bare "python3" not
+# resolved for service/machine commands on boxd 26 Dec.
 PYTHON = "/usr/local/bin/python3"
-MEMORY_BYTES = 4 * 1024**3
+# 1 GiB is the proven sandbox size (egress/benchmark/injection
+# proofs passed real cluster at 1 GiB); 4 GiB x sandbox+3 forks+
+# rollback+raw fork can exhaust a nested VM and fail create.
+MEMORY_BYTES = 1024**3
+# Machine create wait is 120s (core.sandbox) and its watch stream
+# inherits the per-RPC timeout: rpc_timeout=30 killed sandbox-
+# create at 30s whenever image pull/boot took longer (api-error-
+# sandbox-create, 26 Dec). RPC bound must exceed create wait.
+CREATE_WAIT = 120.0
+DEFAULT_RPC_TIMEOUT = 180.0
 
 _SECRET_KEYS = ("api_key", "apikey", "secret", "token", "password",
                 "credential", "authorization")
@@ -119,7 +128,7 @@ def short_status(summary, digest=None, out=None):
              "positive_control="
              + str(bool(summary.get("positive_control"))).lower()]
     if summary.get("reason"):
-        parts.append("reason=" + str(summary["reason"])[:40])
+        parts.append("reason=" + str(summary["reason"])[:72])
     if digest:
         parts.append("sha256=" + digest)
     if out:
@@ -153,13 +162,55 @@ def preflight(endpoint, timeout=10.0):
         pass
     return ep
 
+def _error_detail(error):
+    """Sanitized (code, message): VirtaxError code wins; credential-
+    shaped tokens stripped; truncated. Without this the result file
+    only said api-error-<stage> and the cause stayed undiagnosable."""
+    if error is None:
+        return None, None
+    code = getattr(error, "code", None)
+    if not isinstance(code, str) or not code:
+        failure = getattr(error, "failure", None)
+        code = getattr(failure, "code", None)
+    code = re.sub(r"[^a-z0-9-]+", "-", str(code).lower()).strip("-")[:48] \
+        if code else None
+    msg = str(error)
+    msg = re.sub(r"(?i)(api[_-]?key|secret|token|password|credential|"
+                 r"authorization|bearer)\s*[:=]?\s*\S+", r"\1=[redacted]", msg)
+    msg = re.sub(r"\s+", " ", msg).strip()[:200] or None
+    return code, msg
+
 def failure_summary(reason, error=None):
     """Conclusive inconclusive summary: never clean, always written."""
     observed = {c: None for c in CASES}
     verdict = classify(observed)
+    code, msg = _error_detail(error)
+    if code and code not in reason:
+        reason = reason + "-" + code
     return {"ids": {}, "probes": {}, "extra": {}, "observed": observed,
-            "reason": reason,
+            "reason": reason, "error_code": code, "error_message": msg,
             "error": (type(error).__name__ if error else None), **verdict}
+
+def effective_rpc_timeout(rpc_timeout):
+    """Never let the per-RPC bound undercut the 120s create wait."""
+    return max(float(rpc_timeout), CREATE_WAIT + 60.0)
+
+def _cleanup_orphan(box, name):
+    """Best-effort remove a machine leaked by a failed create wait:
+    server created it, client never got the object, fixed name then
+    collides on every rerun. Returns count removed."""
+    removed = 0
+    try:
+        for machine in box.client.machine.list(name=name):
+            try: box.client.machine.stop(machine, force=True, wait=True)
+            except Exception: pass
+            try:
+                box.client.machine.remove(machine, disks="boot")
+                removed += 1
+            except Exception: pass
+    except Exception:
+        pass
+    return removed
 
 
 def classify(observed: dict) -> dict:
@@ -327,7 +378,7 @@ print(json.dumps(out))
 """, timeout)
     return bool(probe.get("reached"))
 
-def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
+def run_hunt(box=None, *, timeout=5.0, rpc_timeout=DEFAULT_RPC_TIMEOUT, deadline=600.0,
              image="docker.io/library/python:3.12-slim",
              out=None, quiet=False) -> dict:
     from branchbox import Branchbox
@@ -342,13 +393,15 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
         if endpoint:
             os.environ["VIRTAX_API"] = endpoint
             preflight(endpoint, timeout=min(10.0, rpc_timeout))
-        box = Branchbox(connect(timeout=rpc_timeout), default_ttl=900)
+        box = Branchbox(connect(timeout=effective_rpc_timeout(rpc_timeout)), default_ttl=900)
     script = _probe_script(timeout)
     sandbox = None; branches = []; raw = None; raw_net = None
     probes, ids, extra = {}, {}, {}
     stage = "sandbox-create"
+    run_id = secrets.token_hex(3)
+    sandbox_name = f"bug-hunt-sandbox-{run_id}"
     try:
-        sandbox = box.sandbox(image, name="bug-hunt-sandbox",
+        sandbox = box.sandbox(image, name=sandbox_name,
             command=[PYTHON], args=["-c", _COUNTER_CMD],
             egress="off", cpus=1, memory=MEMORY_BYTES)
         ids["sandbox"] = sandbox.id
@@ -365,10 +418,10 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
                       f"printf %s {marker_token} > /tmp/bb-marker"])
         check_deadline()
         stage = "checkpoint"
-        point = box.checkpoint(sandbox, name="bug-hunt-point")
+        point = box.checkpoint(sandbox, name=f"bug-hunt-point-{run_id}")
         ids["point"] = point.id
         stage = "fork"
-        branches = box.fork(point, 3, prefix="bug-hunt",
+        branches = box.fork(point, 3, prefix=f"bug-hunt-{run_id}",
             egresses=["off", "allowlist", "open"],
             allow=[(f"{ALLOWED_IP}/32", [443])])
         labelled = list(zip(("off", "allowlist", "open"), branches))
@@ -385,7 +438,7 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
         # Rollback after divergence: marker byte-exact, counter alive.
         check_deadline()
         stage = "rollback"
-        rolled = box.rollback(point, name="bug-hunt-rollback")
+        rolled = box.rollback(point, name=f"bug-hunt-rollback-{run_id}")
         branches.append(rolled)
         ids["rollback"] = rolled.machine.id
         # Diverge a branch first, then rollback must restore the
@@ -400,9 +453,9 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
             and checkpoint_n is not None and counter > checkpoint_n)
         # Raw fork WITHOUT stating egress: the #2174 inheritance class.
         stage = "raw-fork"
-        raw_net = box.client.network.create(name="bug-hunt-raw-net")
+        raw_net = box.client.network.create(name=f"bug-hunt-raw-net-{run_id}")
         raw = box.client.machine.create(
-            from_=box.client.image.point(point), name="bug-hunt-raw-fork",
+            from_=box.client.image.point(point), name=f"bug-hunt-raw-fork-{run_id}",
             devices=[box.client.machine.net(raw_net)], wait=True, timeout=120)
         ids["raw-fork"] = raw.id
         result = box.client.machine.exec(raw, [PYTHON, "-c", script])
@@ -414,6 +467,8 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
             "deadline" if isinstance(e, TimeoutError)
             else "api-error-" + stage, e)
         summary["stage"] = stage
+        if sandbox is None:
+            summary["orphans_removed"] = _cleanup_orphan(box, sandbox_name)
         summary["ids"] = ids; summary["probes"] = probes
         digest = write_result_file(summary, out) if out else None
         if quiet:
@@ -474,8 +529,9 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--timeout", type=float, default=5.0)
-    p.add_argument("--rpc-timeout", type=float, default=30.0,
-                   help="per-RPC timeout seconds (was unbounded: hang)")
+    p.add_argument("--rpc-timeout", type=float, default=DEFAULT_RPC_TIMEOUT,
+                   help="per-RPC timeout seconds; raised to >=180 so it cannot "
+                        "undercut the 120s machine-create wait")
     p.add_argument("--deadline", type=float, default=600.0,
                    help="overall deadline seconds; expiry is conclusive "
                         "inconclusive, result file still written")
