@@ -132,6 +132,17 @@ def serve_guest_service(contract, *, args=None, methods=None,
             response_serializer=lambda b: bytes(b))}
         server.add_generic_rpc_handlers(
             (grpc.method_handlers_generic_handler(service, raw),))
+    # Init may hand a socket path whose parent directory does not
+    # exist yet; gRPC bind then fails with a bare cannot-bind and
+    # the service never answers Configure. Create it, and name
+    # the unix-path length limit instead of failing obscurely.
+    if len(socket) > 100:
+        raise fail("invalid", "socket-path-too-long",
+                   f"guest service socket path is {len(socket)} chars; "
+                   "unix sockets cap near 107")
+    parent = Path(socket).parent
+    if str(parent) not in ("", "."):
+        parent.mkdir(parents=True, exist_ok=True)
     Path(socket).unlink(missing_ok=True)
     if server.add_insecure_port(f"unix://{socket}") == 0:
         raise fail("unavailable", "cannot-bind",
@@ -149,7 +160,7 @@ class _HostedTransport:
         self._channel = channel
         self._pool = pool
 
-    def unary(self, service, method, request):
+    def unary(self, service, method, request, timeout=10.0):
         grpc = _grpc()
         in_cls, out_cls = _message_classes(self._pool, service, method)
         call = self._channel.unary_unary(
@@ -157,7 +168,11 @@ class _HostedTransport:
             request_serializer=lambda m: m.SerializeToString(),
             response_deserializer=out_cls.FromString)
         try:
-            return _to_wire(call(_from_wire(in_cls, request)))
+            # Bounded: a worker socket that accepts but never
+            # answers must fail the who_is leg, not hang the HTTP
+            # handler thread (and every probe behind it) forever.
+            return _to_wire(call(_from_wire(in_cls, request),
+                                 timeout=timeout))
         except grpc.RpcError as error:
             raise _grpc_error(error, self._pool) from error
 
@@ -190,12 +205,13 @@ class HostServiceRuntime:
         self._transport = _HostedTransport(
             grpc.insecure_channel(f"unix://{worker}"), self._pool)
 
-    def who_is(self, address: str):
+    def who_is(self, address: str, timeout: float = 10.0):
         """The machine on this worker with that address, or None when
         none has it (TS whoIs resolves undefined on missing)."""
         try:
             wire = self._transport.unary("Hosted", "WhoIs",
-                                         {"address": address})
+                                         {"address": address},
+                                         timeout=timeout)
         except Exception as error:
             if getattr(getattr(error, "failure", None), "cls", None) \
                     == "missing":

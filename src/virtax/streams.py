@@ -56,6 +56,32 @@ class _QueueIterable:
                 return
             yield item
 
+    def collect(self, timeout=None):
+        """All items until _END, bounded by timeout seconds total.
+        Raises fail(unavailable, timed-out) instead of hanging
+        forever when the far side never answers -- a guest service
+        still starting must be retryable, not a 180s stall."""
+        import time as _time
+        deadline = None if timeout is None else _time.monotonic() + timeout
+        out = []
+        while True:
+            wait = None
+            if deadline is not None:
+                wait = deadline - _time.monotonic()
+                if wait <= 0:
+                    raise fail("unavailable", "timed-out",
+                               "no answer within the call timeout")
+            try:
+                item = self._q.get(timeout=wait)
+            except queue.Empty:
+                raise fail("unavailable", "timed-out",
+                           "no answer within the call timeout") from None
+            if item is _END:
+                if self._error is not None:
+                    raise self._error
+                return out
+            out.append(item)
+
 
 class _SyncCall:
     """One bidi call on a thread: request queue in, answer dicts out."""
@@ -230,11 +256,22 @@ class GuestChannel:
         return {"start": {"machine": self.machine, "service": self.service,
                           "method": method}}
 
-    def unary(self, method, request: bytes) -> bytes:
+    def unary(self, method, request: bytes, timeout=None) -> bytes:
+        if timeout is not None and (isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+                or timeout != timeout or timeout in (float("inf"),)
+                or timeout <= 0):
+            raise fail("invalid", "bad-timeout",
+                       "timeout must be a finite number > 0 or None")
         call = _SyncCall(self._t, "Inside", "Call", [self._start(method)])
         call.send({"chunk": {"bytes": _bytes(request)}})
         call.end()
-        return b"".join(_chunk_bytes(a) for a in call.answers)
+        try:
+            answers = call.answers.collect(timeout)
+        except BaseException:
+            call.close()
+            raise
+        return b"".join(_chunk_bytes(a) for a in answers)
 
     def stream(self, method) -> GuestStream:
         return GuestStream(_SyncCall(self._t, "Inside", "Call",

@@ -180,6 +180,10 @@ class MachineConvenienceTest(unittest.TestCase):
     def test_service_channel(self):
         channel = self.client.machine.service(self.machine, "metrics")
         self.assertEqual(channel.unary("get", b"req"), b"req")
+        self.assertEqual(
+            channel.unary("get", b"req", timeout=5), b"req")
+        with self.assertRaises(VirtaxError):
+            channel.unary("get", b"req", timeout=0)
         stream = channel.stream("watch")
         stream.send(b"a")
         self.assertEqual(next(stream.answers), b"a")

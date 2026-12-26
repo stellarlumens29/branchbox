@@ -68,7 +68,8 @@ echo "exit=$?"
    `BRANCHBOX_PROOF_TIMEOUT` (overall seconds, default 420),
    `BRANCHBOX_PROOF_RPC_TIMEOUT` (per-RPC seconds, default 30),
    `BRANCHBOX_PROOF_READY_TIMEOUT` (guest/host readiness window
-   seconds, default 60).
+   seconds, default 120 — cold guest-service image pull plus
+   python startup).
 
 ## What a pass means
 
@@ -156,3 +157,21 @@ cannot block probes), guest event log retains config keys only
 (never values), and the client RPC timeout is floored at 180s so
 it cannot cut the machine-create watch stream mid-boot — the
 exact failure class measured in the bug-hunt runs.
+
+Worker-init diagnosis (26 Dec 2026, guest_echo/host_probe still
+false on the last live run): the proof Dockerfile's build check
+imported `virtax` from a src layout with no PYTHONPATH, so the
+image as committed could not build at all — fixed with
+`ENV PYTHONPATH=/opt/branchbox/src`, pinned grpcio/protobuf, and
+a build check that also loads the proof script in guest/host
+shape. The host service now retries binding its listen address
+(the worker may start it before 10.64.0.10 is assigned, dying
+EADDRNOTAVAIL) and falls back to 0.0.0.0 on the same port;
+privileged-port PermissionError is diagnosed, not retried.
+`who_is` and each echo attempt are time-bounded (10s / 15s) so a
+still-starting service retries inside the readiness window
+instead of hanging it, the in-machine probe prints a JSON error
+envelope (connection refused / timed out verbatim), a failed leg
+captures the machine log tail before cleanup deletes it, and the
+guest runtime creates its socket parent directory. Live re-run
+with a freshly built proof image is still required.

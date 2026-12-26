@@ -28,7 +28,7 @@ IP:port, default 10.64.0.10), BRANCHBOX_PROOF_IMAGE,
 BRANCHBOX_PROOF_TIMEOUT (overall seconds, default 420),
 BRANCHBOX_PROOF_RPC_TIMEOUT (per-RPC seconds, default 30),
 BRANCHBOX_PROOF_READY_TIMEOUT (guest/host readiness window seconds,
-default 60). Cluster config: see docs/GUEST_HOST_PROOF.md.
+default 120 -- cold guest-service image pull + python startup). Cluster config: see docs/GUEST_HOST_PROOF.md.
 """
 from __future__ import annotations
 
@@ -171,7 +171,7 @@ def proof_settings(env=None) -> dict:
         or "docker.io/library/python:3.12-slim",
         "overall_timeout": seconds("BRANCHBOX_PROOF_TIMEOUT", 420),
         "rpc_timeout": seconds("BRANCHBOX_PROOF_RPC_TIMEOUT", 30),
-        "ready_timeout": seconds("BRANCHBOX_PROOF_READY_TIMEOUT", 60),
+        "ready_timeout": seconds("BRANCHBOX_PROOF_READY_TIMEOUT", 120),
     }
 
 
@@ -214,15 +214,23 @@ def probe_script(host_ip: str, host_port: int, timeout: float) -> str:
         raise ValueError(f"bad probe timeout {timeout!r}")
     if not 1 <= int(host_port) <= 65535:
         raise ValueError(f"bad host port {host_port!r}")
+    # Errors print a JSON envelope {self, error} and exit 0: the
+    # verifier detail then says connection-refused / timed-out /
+    # HTTP 500 verbatim instead of a bare "probe exited 1".
     return (
-        "import json,socket,urllib.request;"
+        "import json,socket,urllib.request,urllib.error;"
         "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);"
         f"s.connect(({ip!r},{int(host_port)}));"
         "me=s.getsockname()[0];s.close();"
-        f"body=urllib.request.urlopen("
-        f"'http://{ip}:{int(host_port)}/whois?address='+me,"
-        f"timeout={float(timeout)!r}).read().decode();"
-        "print(json.dumps({'self':me,'whois':json.loads(body)}))"
+        "out={'self':me};"
+        "exec(\"try:\\n"
+        f" body=urllib.request.urlopen('http://{ip}:{int(host_port)}"
+        "/whois?address='+me,"
+        f"timeout={float(timeout)!r}).read().decode()\\n"
+        " out['whois']=json.loads(body)\\n"
+        "except Exception as e:\\n"
+        " out['error']=type(e).__name__+': '+str(e)[:300]\\n\");"
+        "print(json.dumps(out))"
     )
 
 
@@ -302,6 +310,38 @@ def run_guest(argv):
     return 0
 
 
+def bind_host_server(server_cls, handler, host, port, *,
+                     attempts=15, pause=2.0, sleep=time.sleep):
+    """Bind the host-service HTTP server, surviving worker-init
+    races: the service address (10.64.0.10) may not be assigned to
+    an interface yet when the worker starts this process, so an
+    immediate bind dies EADDRNOTAVAIL and every probe is refused.
+    Retry the exact address, then fall back to 0.0.0.0 on the same
+    port (routing still delivers only via the service address).
+    PermissionError (privileged port, non-root) is not retried --
+    it will not heal -- and is re-raised with that diagnosis.
+    Returns (server, bound_host)."""
+    last = None
+    for attempt in range(attempts):
+        try:
+            return server_cls((host, port), handler), host
+        except PermissionError as error:
+            raise PermissionError(
+                f"cannot bind {host}:{port}: {error} -- privileged "
+                "port needs root or CAP_NET_BIND_SERVICE in the "
+                "host service image") from error
+        except OSError as error:
+            last = error
+            if attempt + 1 < attempts:
+                sleep(pause)
+    if host not in ("0.0.0.0", "::", ""):
+        try:
+            return server_cls(("0.0.0.0", port), handler), "0.0.0.0"
+        except OSError:
+            pass
+    raise last
+
+
 def run_host(argv):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -325,8 +365,9 @@ def run_host(argv):
         allow_reuse_address = True
         daemon_threads = True
 
-    server = Server((host, port), Handler)
-    print(json.dumps({"host": "serving", "listen": runtime.listen}),
+    server, bound = bind_host_server(Server, Handler, host, port)
+    print(json.dumps({"host": "serving", "listen": runtime.listen,
+                      "bound": f"{bound}:{port}"}),
           flush=True)
     try:
         server.serve_forever()
@@ -505,8 +546,13 @@ def _run_machine_legs(client, settings, result, deadline, *,
     else:
         def echo_attempt():
             try:
+                # Bounded per attempt: an unbounded unary against
+                # a guest service still starting hangs the whole
+                # readiness window in one attempt (transport cap
+                # is 180s), so the retry loop never retries.
                 reply = client.machine.service(
-                    machine_id, GUEST_NAME).unary(METHOD, PING)
+                    machine_id, GUEST_NAME).unary(
+                        METHOD, PING, timeout=15)
             except Exception as error:  # noqa: BLE001 - retry/fail
                 return False, _err(error)
             if not isinstance(reply, (bytes, bytearray)):
@@ -556,6 +602,24 @@ def _run_machine_legs(client, settings, result, deadline, *,
     ok, attempts, detail = _retry_until(
         ready_by, probe_attempt, now=now, sleep=sleep)
     result["host_probe"] = ok
+    if not (result.get("guest_echo") and ok):
+        # Conclusive next run: capture the machine log tail while
+        # the machine still exists (cleanup deletes it). Service
+        # startup lines / tracebacks land there; truncated and
+        # best-effort so diagnostics can never fail the proof.
+        try:
+            lines = []
+            for line in client.machine.logs(machine_id, tail=50):
+                text = getattr(line, "text", line)
+                if isinstance(text, (bytes, bytearray)):
+                    text = bytes(text).decode(errors="replace")
+                lines.append(str(text)[:300])
+                if len(lines) >= 50:
+                    break
+            if lines:
+                result["machine_log_tail"] = lines[-20:]
+        except Exception as error:  # noqa: BLE001 - diagnostics only
+            result["machine_log_error"] = _err(error)
     result["host_attempts"] = attempts
     if not ok:
         result["errors"]["host_probe"] = (

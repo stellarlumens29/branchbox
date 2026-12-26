@@ -277,8 +277,9 @@ class FakeClient:
                 replies = outer.knobs.get("echo_replies", [mod.PONG])
 
                 class Channel:
-                    def unary(self, method, request):
-                        outer.calls.append(("unary", method, request))
+                    def unary(self, method, request, timeout=None):
+                        outer.calls.append(("unary", method, request,
+                                            timeout))
                         reply = replies.pop(0) if len(replies) > 1 \
                             else replies[0]
                         if isinstance(reply, Exception):
@@ -286,6 +287,11 @@ class FakeClient:
                         return reply
 
                 return Channel()
+
+            def logs(self, machine, tail=None):
+                outer.calls.append(("machine.logs", machine, tail))
+                return [SimpleNamespace(text="guest serving"),
+                        SimpleNamespace(text="host serving")]
 
             def exec(self, machine, command, timeout=None):
                 outer.calls.append(("machine.exec", machine, command,
@@ -367,8 +373,11 @@ class ClientVerifierTests(unittest.TestCase):
         self.assertEqual(
             client.called("machine.add_service")[0][3],
             {"proof": True})
-        self.assertEqual(client.called("unary")[0][1:], (mod.METHOD,
-                                                         mod.PING))
+        self.assertEqual(client.called("unary")[0][1:3], (mod.METHOD,
+                                                          mod.PING))
+        # Bounded per attempt so a still-starting guest retries
+        # inside the readiness window instead of hanging it.
+        self.assertEqual(client.called("unary")[0][3], 15)
         script = client.called("machine.exec")[0][2][2]
         self.assertIn("10.64.0.10", script)
         self.assertTrue(client.called("machine.stop"))
@@ -553,3 +562,81 @@ class BoxdRegressionTests(unittest.TestCase):
         code, result = run_verifier(client)
         self.assertEqual(code, 1)
         self.assertFalse(result["cleanup"])
+
+
+class WorkerInitDiagnosisTests(unittest.TestCase):
+    """Guest echo / host probe worker-init fixes: bind race,
+    probe error envelope, diagnostics, Dockerfile PYTHONPATH."""
+
+    def test_bind_retries_then_succeeds(self):
+        made = []
+
+        class Flaky:
+            def __init__(self, addr, handler):
+                made.append(addr)
+                if len(made) < 3:
+                    raise OSError(99, "Cannot assign requested address")
+        server, bound = mod.bind_host_server(
+            Flaky, object(), "10.64.0.10", 80,
+            attempts=5, pause=0, sleep=lambda _: None)
+        self.assertEqual(bound, "10.64.0.10")
+        self.assertEqual(len(made), 3)
+
+    def test_bind_falls_back_to_wildcard(self):
+        class Picky:
+            def __init__(self, addr, handler):
+                if addr[0] != "0.0.0.0":
+                    raise OSError(99, "Cannot assign requested address")
+        server, bound = mod.bind_host_server(
+            Picky, object(), "10.64.0.10", 80,
+            attempts=2, pause=0, sleep=lambda _: None)
+        self.assertEqual(bound, "0.0.0.0")
+
+    def test_bind_permission_error_diagnosed_not_retried(self):
+        calls = []
+
+        class Denied:
+            def __init__(self, addr, handler):
+                calls.append(addr)
+                raise PermissionError(13, "Permission denied")
+        with self.assertRaises(PermissionError) as ctx:
+            mod.bind_host_server(Denied, object(), "10.64.0.10", 80,
+                                 attempts=5, pause=0,
+                                 sleep=lambda _: None)
+        self.assertIn("CAP_NET_BIND_SERVICE", str(ctx.exception))
+        self.assertEqual(len(calls), 1)
+
+    def test_probe_error_envelope_fails_closed(self):
+        text = json.dumps({"self": "10.64.0.2",
+                           "error": "URLError: Connection refused"})
+        self.assertIsNone(mod.parse_probe_reply(
+            text, expected_machine=MACHINE))
+        script = mod.probe_script("10.64.0.10", 80, 10)
+        self.assertIn("error", script)
+
+    def test_failed_leg_captures_log_tail(self):
+        client = FakeClient(echo_replies=[b"branchbox-pong:other"])
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["machine_log_tail"],
+                         ["guest serving", "host serving"])
+
+    def test_dockerfile_pythonpath_and_pinned_deps(self):
+        dockerfile = (pathlib.Path(__file__).parent.parent /
+                      "examples" / "Dockerfile.guest-host-proof"
+                      ).read_text()
+        self.assertIn("ENV PYTHONPATH=/opt/branchbox/src", dockerfile)
+        self.assertIn("grpcio>=1.60", dockerfile)
+        self.assertIn("protobuf>=4.25", dockerfile)
+
+
+class QueueCollectTimeoutTests(unittest.TestCase):
+    def test_collect_times_out_instead_of_hanging(self):
+        import sys
+        sys.path.insert(0, str(pathlib.Path(__file__).parent.parent
+                               / "src"))
+        from virtax.errors import VirtaxError
+        from virtax.streams import _QueueIterable
+        with self.assertRaises(VirtaxError) as ctx:
+            _QueueIterable().collect(timeout=0.05)
+        self.assertEqual(ctx.exception.failure.code, "timed-out")
