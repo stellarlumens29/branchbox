@@ -20,13 +20,16 @@ operator-run verifier.
 
 ```sh
 docker build -f examples/Dockerfile.guest-host-proof \
-  -t <registry>/branchbox-proof:3 .
-docker push <registry>/branchbox-proof:3
+  -t <registry>/branchbox-proof:4 .
+docker push <registry>/branchbox-proof:4
 ```
 
    The image carries the repo at `/opt/branchbox` (layout
    preserved: `examples/` next to `src/`) plus `grpcio` and
-   `protobuf`, and fails its own build if the SDK cannot import.
+   `protobuf` vendored at `/opt/branchbox/vendor` (never only in
+   `site-packages`: a slot run reported grpcio missing there),
+   and fails its own build if the SDK cannot import them from
+   the vendor dir with the site module disabled (`python3 -S`).
    Bump the tag on every rebuild: the worker keeps a host service
    it finds matching its configuration, so a same-tag rebuild may
    never restart it. The service command is the image-root
@@ -42,14 +45,14 @@ docker push <registry>/branchbox-proof:3
 ```toml
 [[cluster.guest_services]]
 name = "branchbox-echo"
-image = "<registry>/branchbox-proof:3"
+image = "<registry>/branchbox-proof:4"
 command = ["/branchbox-service", "guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 
 [[cluster.host_services]]
 name = "branchbox-whois"
 at = "10.64.0.10"
-image = "<registry>/branchbox-proof:3"
+image = "<registry>/branchbox-proof:4"
 command = ["/branchbox-service", "host"]
 ```
 
@@ -209,7 +212,7 @@ cannot find exits 127 with the reason on stderr (host log:
 worker). The host bind also no longer falls back to 0.0.0.0:
 the contract is listen at the service address and nowhere else,
 and a wildcard bind would expose `/whois` on worker interfaces.
-Live re-run must rebuild/push tag `:3`, apply it in
+Live re-run must rebuild/push tag `:4`, apply it in
 `cluster.toml`, and restart via `up` before the client leg.
 
 Still-refused diagnosis (27 Dec 2026, launcher tag `:2` run): both
@@ -242,7 +245,30 @@ root and loader actually ran. Tag bumped `:2` -> `:3` on purpose:
 the worker keeps a host service whose image/command/config match
 its configuration, so reusing `:2` could keep the old process and
 files and refuse identically. Live re-run must rebuild/push
-`:3`, apply it in `cluster.toml` for both services and
+`:4`, apply it in `cluster.toml` for both services and
 `BRANCHBOX_PROOF_IMAGE`, restart via `up`, then run the client
 leg; if a leg still refuses, read the startup line in the host
 log before changing anything else.
+
+Missing-grpcio diagnosis (27 Dec 2026): a slot run reported the
+grpcio dependency missing even though the proof image pip-installed
+it into `usr/local/lib/python3.12/site-packages` and the image build
+check imported `grpc` fine inside the container. The slot layout is
+not the container: the launcher, not the image ENV, decides
+PYTHONPATH there, so deps that live only in site-packages are one
+layout surprise away from `ModuleNotFoundError: No module named
+'grpc'` and both legs connection-refused. Fix in tag `:4`: the
+Dockerfile installs `grpcio`/`protobuf` with
+`pip install --target /opt/branchbox/vendor`, next to `src/` and
+`examples/`; `/branchbox-service` puts
+`<root>/opt/branchbox/vendor` on PYTHONPATH explicitly (site-packages
+stays as a belt, never the only copy); the build check imports with
+`python3 -S` (site module disabled) and asserts `grpc.__file__` and
+`google.protobuf.__file__` are under `/opt/branchbox/vendor/`, so an
+image whose deps are not vendored cannot build. The launcher startup
+line now also prints `pythonpath=`, so the host log shows the exact
+search path a refused leg ran with. Tag bumped `:3` -> `:4` on
+purpose (worker keeps a matching host service). Live re-run must
+rebuild/push `:4`, apply it in `cluster.toml` for both services and
+`BRANCHBOX_PROOF_IMAGE`, restart via `up`, then run the client leg;
+until that exits 0 the live slot is still not claimed.

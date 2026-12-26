@@ -632,7 +632,9 @@ class WorkerInitDiagnosisTests(unittest.TestCase):
         dockerfile = (pathlib.Path(__file__).parent.parent /
                       "examples" / "Dockerfile.guest-host-proof"
                       ).read_text()
-        self.assertIn("ENV PYTHONPATH=/opt/branchbox/src", dockerfile)
+        self.assertIn(
+            "ENV PYTHONPATH=/opt/branchbox/src:"
+            "/opt/branchbox/vendor", dockerfile)
         self.assertIn("grpcio>=1.60", dockerfile)
         self.assertIn("protobuf>=4.25", dockerfile)
 
@@ -664,6 +666,7 @@ class ServiceLauncherTests(unittest.TestCase):
         (root / "usr/local/bin").mkdir(parents=True)
         (root / "usr/local/lib/python3.12/site-packages").mkdir(
             parents=True)
+        (root / "opt/branchbox/vendor/grpc").mkdir(parents=True)
         (root / "opt/branchbox/examples/"
          "guest_host_live_slot.py").write_text("# proof\n")
         (root / "opt/branchbox/src/virtax/"
@@ -705,6 +708,7 @@ class ServiceLauncherTests(unittest.TestCase):
                 "guest /run/virtax/services/x.sock", run.stdout)
             self.assertIn("usr/local/lib", run.stdout)
             self.assertIn("site-packages", run.stdout)
+            self.assertIn("opt/branchbox/vendor", run.stdout)
 
     def test_host_shape_resolves_from_own_dir_elsewhere(self):
         import tempfile
@@ -790,4 +794,25 @@ class ServiceLauncherTests(unittest.TestCase):
                       "/branchbox-service", dockerfile)
         self.assertIn("RUN chmod 755 /branchbox-service",
                       dockerfile)
-        self.assertIn("branchbox-proof:3", dockerfile)
+        self.assertIn("branchbox-proof:4", dockerfile)
+
+    def test_grpcio_vendored_not_site_packages_only(self):
+        # Slot run reported grpcio missing although the image
+        # pip-installed it into site-packages: deps must be
+        # vendored under opt/branchbox/vendor, the launcher must
+        # put vendor on PYTHONPATH, and the image build check
+        # must import with -S (no site module) asserting the
+        # vendor paths, so a non-vendored image cannot build.
+        dockerfile = (pathlib.Path(__file__).parent.parent /
+                      "examples" / "Dockerfile.guest-host-proof"
+                      ).read_text()
+        self.assertIn("--target /opt/branchbox/vendor", dockerfile)
+        self.assertIn("python3 -S -c", dockerfile)
+        self.assertIn("grpc.__file__.startswith("
+                      "'/opt/branchbox/vendor/')", dockerfile)
+        self.assertIn("branchbox-proof:4", dockerfile)
+        launcher = (pathlib.Path(__file__).parent.parent /
+                    "examples" / "branchbox-service.sh").read_text()
+        self.assertIn('opt/branchbox/src:$prefix/opt/branchbox/vendor',
+                      launcher)
+        self.assertIn("pythonpath=$PYTHONPATH", launcher)

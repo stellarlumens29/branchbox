@@ -98,7 +98,10 @@ libpath="$prefix/usr/local/lib:$prefix/usr/lib/x86_64-linux-gnu:$prefix/lib/x86_
 
 PYTHONHOME="$prefix/usr/local"
 export PYTHONHOME
-PYTHONPATH="$prefix/opt/branchbox/src"
+# Vendor first-class: grpcio/protobuf live under opt/branchbox/vendor
+# in the proof image (a slot run reported grpcio missing from
+# site-packages), so never rely on site-packages alone.
+PYTHONPATH="$prefix/opt/branchbox/src:$prefix/opt/branchbox/vendor"
 for site in "$prefix"/usr/local/lib/python3.*/site-packages; do
   if [ -d "$site" ]; then
     PYTHONPATH="$PYTHONPATH:$site"
@@ -120,7 +123,7 @@ if [ "${BRANCHBOX_SERVICE_DRY_RUN:-}" = "1" ]; then
   # Slot environments hold PATH/variables only, so this cannot
   # trigger live unless an operator sets it on purpose -- and then
   # the proof fails closed (no listener), never a false pass.
-  echo "branchbox-service dry-run root=$root loader=${loader:-none} python=$python script=$script mode=$mode args=$*"
+  echo "branchbox-service dry-run root=$root loader=${loader:-none} python=$python pythonpath=$PYTHONPATH script=$script mode=$mode args=$*"
   exit 0
 fi
 
@@ -128,7 +131,7 @@ fi
 # /var/lib/virtax/services/host/NAME/log on the worker) so a
 # refused leg is diagnosable from the log alone: which root and
 # loader actually ran, instead of guessing from the client side.
-echo "branchbox-service: mode=$mode root=$root loader=${loader:-direct} python=$python" >&2
+echo "branchbox-service: mode=$mode root=$root loader=${loader:-direct} python=$python pythonpath=$PYTHONPATH" >&2
 
 if [ -n "$loader" ]; then
   exec "$loader" --library-path "$libpath" "$python" "$script" \
