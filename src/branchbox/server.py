@@ -513,10 +513,12 @@ def make_server(box, host="127.0.0.1", port=0, token=None):
                 return self._json(503, {"error": "too many stream clients"})
             try:
                 self._headers(200, "text/event-stream")
-                self.connection.settimeout(None)
+                self.connection.settimeout(10)  # backpressure: drop slow SSE clients instead of blocking a thread forever
 
                 def emit(event):
                     payload = json.dumps(event, sort_keys=True)
+                    if len(payload) > 8192:  # bounded frame, keep valid JSON
+                        payload = json.dumps({"seq": _int(event.get("seq")), "kind": "truncated"}, sort_keys=True)
                     kind = re.sub(r"[^A-Za-z0-9_.-]", "_",
                                   str(event.get("kind", "event")))[:64]
                     frame = (f"id: {_int(event.get('seq'))}\n"
