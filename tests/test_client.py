@@ -144,5 +144,74 @@ class CoreFlowTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "timed-out")
 
 
+class ReadyPollTest(unittest.TestCase):
+    """Cold pull: Disk.Ready is a server-side wait; ready() must
+    poll Disk.Get so a per-RPC timeout cannot cap the pull."""
+    def _client(self, disk_wires, point_wires=None):
+        from virtax.testing import FakeTransport
+        fake = FakeTransport()
+        disks = iter(disk_wires)
+        fake.on("Disk", "Get", lambda r: next(disks))
+        if point_wires is not None:
+            points = iter(point_wires)
+            fake.on("Point", "Get", lambda r: next(points))
+        return connect(transport=fake), fake
+
+    def test_disk_ready_polls_until_ready(self):
+        c, fake = self._client([
+            {"id": "dsk_1", "ready": False, "waiting": "pulling"},
+            {"id": "dsk_1", "ready": False, "waiting": "pulling"},
+            {"id": "dsk_1", "ready": True, "says": {"image": "x"}}])
+        disk = c.disk.ready("dsk_1", timeout=5, poll_interval=0.01)
+        self.assertTrue(disk.ready)
+        self.assertEqual([m for _, m, _ in fake.calls], ["Get"] * 3)
+
+    def test_disk_ready_failed_raises_not_made(self):
+        c, _ = self._client([{"id": "dsk_1", "ready": False,
+                              "failed": "pull denied"}])
+        with self.assertRaises(VirtaxError) as ctx:
+            c.disk.ready("dsk_1", timeout=5, poll_interval=0.01)
+        self.assertEqual(ctx.exception.code, "not-made")
+
+    def test_disk_ready_timeout_names_waiting(self):
+        c, _ = self._client([{"id": "dsk_1", "ready": False,
+                              "waiting": "pulling layers"}] * 50)
+        with self.assertRaises(VirtaxError) as ctx:
+            c.disk.ready("dsk_1", timeout=0.05, poll_interval=0.01)
+        self.assertEqual(ctx.exception.code, "timed-out")
+        self.assertIn("pulling layers", str(ctx.exception))
+
+    def test_point_ready_polls_and_failed(self):
+        c, _ = self._client([], point_wires=[
+            {"id": "pnt_1", "ready": False, "disks": {}},
+            {"id": "pnt_1", "ready": True, "disks": {"boot": "dsk_1"}}])
+        self.assertTrue(c.point.ready(
+            "pnt_1", timeout=5, poll_interval=0.01).ready)
+        c, _ = self._client([], point_wires=[
+            {"id": "pnt_1", "ready": False, "failed": "worker lost"}])
+        with self.assertRaises(VirtaxError) as ctx:
+            c.point.ready("pnt_1", timeout=5, poll_interval=0.01)
+        self.assertEqual(ctx.exception.code, "point-failed")
+
+    def test_watch_deadline_falls_back_to_polling(self):
+        # Watch stream capped by per-RPC timeout during cold boot
+        # must not fail create: _wait_arrival polls to its deadline.
+        from virtax.errors import fail
+        from virtax.models import Machine
+        from virtax.testing import FakeTransport
+        fake = FakeTransport()
+        fake.on("Machine", "Get", lambda r: {
+            "id": "mch_1", "phase": "running", "wanted": "running"})
+        c = connect(transport=fake)
+        def capped(machine, refollow=True, after=None):
+            raise fail("unavailable", "deadline-exceeded", "stream capped")
+            yield
+        c.machine.watch = capped
+        arrived = c.machine._wait_arrival(
+            Machine(id="mch_1"), phase="running", asked="start",
+            timeout=5, poll_interval=0.01)
+        self.assertEqual(arrived.phase, "running")
+
+
 if __name__ == "__main__":
     unittest.main()

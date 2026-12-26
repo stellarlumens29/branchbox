@@ -168,12 +168,18 @@ class BugHuntBoxdLessons(unittest.TestCase):
         # 1 GiB proven real-cluster sandbox size; 4 GiB x 6 machines
         # risks nested-VM exhaustion at create.
         self.assertEqual(mod.MEMORY_BYTES,1024**3)
-    def test_rpc_timeout_cannot_undercut_create_wait(self):
-        # Root cause api-error-sandbox-create: rpc 30s killed the
-        # create watch stream (wait=120s) during image pull/boot.
-        self.assertGreater(mod.DEFAULT_RPC_TIMEOUT, mod.CREATE_WAIT)
+    def test_pull_and_boot_waits_outlive_rpc_cap(self):
+        # Root cause api-error-sandbox-create: cold pull (Disk.Ready
+        # server-side wait) and cold boot (120s) each outlived the
+        # per-RPC cap. Pull now polls, boot wait is 300s, capped
+        # watch stream falls back to polling -- rpc floor stays 180.
+        self.assertEqual(mod.CREATE_WAIT, 300.0)
         self.assertGreaterEqual(mod.effective_rpc_timeout(30), 180)
         self.assertEqual(mod.effective_rpc_timeout(300), 300)
+        src = (pathlib.Path(__file__).parents[1] / "examples"
+               / "bug_hunt_real.py").read_text()
+        self.assertIn('stage = "image-pull"', src)
+        self.assertIn("box.sandbox(ready_image", src)
     def test_failure_summary_carries_sanitized_code(self):
         class E(Exception):
             code = "deadline-exceeded"

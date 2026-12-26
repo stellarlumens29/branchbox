@@ -89,12 +89,29 @@ class Disks:
         disk = Disk.from_wire(wire)
         return self.ready(disk) if wait else disk
 
-    def ready(self, disk):
-        """Disk.Ready: the API itself waits; a failed disk raises not-made."""
-        wire = self._t.unary("Disk", "Ready", {"disk": ref(disk)})
-        if wire.get("failed"):
-            raise fail("unavailable", "not-made", wire["failed"])
-        return Disk.from_wire(wire)
+    def ready(self, disk, *, timeout=None, poll_interval=2.0):
+        """Wait until the disk is ready (image pull / copy finished).
+
+        Polls Disk.Get instead of one Disk.Ready unary: Ready is a
+        server-side wait with no upstream deadline, so a per-RPC
+        transport timeout capped it and a cold image pull died as
+        deadline-exceeded at sandbox-create (boxd, 26 Dec) while the
+        disk kept making server-side. Each poll is a short RPC the
+        transport timeout may bound; timeout=None waits until ready
+        or failed, like TS waitForReady."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            current = self.get(disk)
+            if current.raw.get("failed"):
+                raise fail("unavailable", "not-made",
+                           current.raw["failed"])
+            if current.ready:
+                return current
+            if deadline is not None and time.monotonic() >= deadline:
+                raise fail("unavailable", "timed-out",
+                           f"disk {ref(disk)} not ready "
+                           f"(waiting={current.waiting})")
+            time.sleep(poll_interval)
 
     def create(self, *, size, name=None, labels=None, tags=None, wait=False):
         return self._waited(self._t.unary("Disk", "Create", {
@@ -174,12 +191,22 @@ class Points:
         return Point.from_wire(self._t.unary("Point", "Update", {
             "point": ref(point), **describing(name, labels, tags)}))
 
-    def ready(self, point):
-        wire = self._t.unary("Point", "Ready", {"point": ref(point)})
-        p = Point.from_wire(wire)
-        if p.failed:
-            raise fail("conflict", "point-failed", p.failed, point=p.id)
-        return p
+    def ready(self, point, *, timeout=None, poll_interval=2.0):
+        """Poll Point.Get until ready/failed (see Disks.ready: one
+        Point.Ready unary is a server-side wait a per-RPC timeout
+        must not cap)."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            current = self.get(point)
+            if current.failed:
+                raise fail("conflict", "point-failed", current.failed,
+                           point=current.id)
+            if current.ready:
+                return current
+            if deadline is not None and time.monotonic() >= deadline:
+                raise fail("unavailable", "timed-out",
+                           f"point {ref(point)} not ready")
+            time.sleep(poll_interval)
 
     def pin(self, point, *, on=None):
         return Point.from_wire(self._t.unary(
@@ -197,13 +224,14 @@ class Images:
     def __init__(self, t: Transport, disks: Disks, points: Points):
         self._t, self._disks, self._points = t, disks, points
 
-    def oci(self, from_, **options) -> Image:
-        """OCI reference -> ready disk image; or a disk -> its image."""
+    def oci(self, from_, *, timeout=None, **options) -> Image:
+        """OCI reference -> ready disk image; or a disk -> its image.
+        timeout bounds the pull wait (polling), not one RPC."""
         if isinstance(from_, str) and not from_.startswith("dsk_"):
             made = self._disks.from_image(from_, **options)
-            ready = self._disks.ready(made)
+            ready = self._disks.ready(made, timeout=timeout)
         else:
-            ready = self._disks.ready(from_)
+            ready = self._disks.ready(from_, timeout=timeout)
         says = ready.raw.get("says") or {}
         return Image(kind="oci", disk=ready.id, reference=says.get("image"),
                      digest=says.get("digest"),
@@ -211,18 +239,19 @@ class Images:
                                "args": says.get("args") or [],
                                "env": says.get("env") or {}})
 
-    def efi(self, from_, **options) -> Image:
+    def efi(self, from_, *, timeout=None, **options) -> Image:
         if isinstance(from_, dict) and "url" in from_:
             made = self._disks.from_url(from_["url"], **options)
-            return Image(kind="efi", disk=self._disks.ready(made).id)
+            return Image(kind="efi",
+                         disk=self._disks.ready(made, timeout=timeout).id)
         return Image(kind="efi", disk=ref(from_))
 
-    def point(self, point, *, disk=None) -> Image:
+    def point(self, point, *, disk=None, timeout=None) -> Image:
         """Wait for the point, copy its boot disk (unless given), and answer
         what machine.create(from_=...) takes to carry on from the point."""
-        ready = self._points.ready(point)
+        ready = self._points.ready(point, timeout=timeout)
         boot = ref(disk) if disk is not None else self._disks.ready(
-            self._disks.copy(ready.disks["boot"])).id
+            self._disks.copy(ready.disks["boot"]), timeout=timeout).id
         return Image(kind=ready.kind, disk=boot, point=ready.id)
 
 
@@ -601,7 +630,12 @@ class Machines:
                 if deadline is not None and time.monotonic() >= deadline:
                     timed_out(current)
         except VirtaxError as error:
-            if error.code not in ("not-in-api", "unreachable"):
+            # deadline-exceeded: the transport per-RPC timeout capped
+            # the watch stream before the machine arrived (cold boot
+            # outlived it) -- that is not the machine failing, so fall
+            # through to polling until this wait's own deadline.
+            if error.code not in ("not-in-api", "unreachable",
+                                  "deadline-exceeded", "timed-out"):
                 raise
         # stream ended (or no events surface): poll to the deadline
         while True:
@@ -875,10 +909,10 @@ class Client:
         self.usage = self.usage_reports
         self.license = Licenses(transport)
 
-    def wait_for_ready(self, thing):
+    def wait_for_ready(self, thing, *, timeout=None):
         if isinstance(thing, Disk) or str(ref(thing)).startswith("dsk_"):
-            return self.disk.ready(thing)
-        return self.point.ready(thing)
+            return self.disk.ready(thing, timeout=timeout)
+        return self.point.ready(thing, timeout=timeout)
 
     def close(self):
         self.transport.close()

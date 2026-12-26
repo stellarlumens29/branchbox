@@ -75,11 +75,23 @@ class AsyncNetworks:
 class AsyncDisks:
     def __init__(self, t): self._t = t
 
-    async def ready(self, disk):
-        wire = await self._t.unary("Disk", "Ready", {"disk": ref(disk)})
-        if wire.get("failed"):
-            raise fail("unavailable", "not-made", wire["failed"])
-        return Disk.from_wire(wire)
+    async def ready(self, disk, *, timeout=None, poll_interval=2.0):
+        """Poll Disk.Get until ready/failed (see sync Disks.ready:
+        one Disk.Ready unary is a server-side pull wait a per-RPC
+        timeout must not cap)."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            current = await self.get(disk)
+            if current.raw.get("failed"):
+                raise fail("unavailable", "not-made",
+                           current.raw["failed"])
+            if current.ready:
+                return current
+            if deadline is not None and time.monotonic() >= deadline:
+                raise fail("unavailable", "timed-out",
+                           f"disk {ref(disk)} not ready "
+                           f"(waiting={current.waiting})")
+            await asyncio.sleep(poll_interval)
 
     async def create(self, *, size, name=None, labels=None, tags=None, wait=False):
         disk = Disk.from_wire(await self._t.unary("Disk", "Create", {
@@ -160,12 +172,20 @@ class AsyncPoints:
         ans = await self._t.unary("Point", "List", req)
         return [Point.from_wire(w) for w in ans.get("points") or []]
 
-    async def ready(self, point):
-        p = Point.from_wire(await self._t.unary(
-            "Point", "Ready", {"point": ref(point)}))
-        if p.failed:
-            raise fail("conflict", "point-failed", p.failed, point=p.id)
-        return p
+    async def ready(self, point, *, timeout=None, poll_interval=2.0):
+        """Poll Point.Get until ready/failed (see sync Points.ready)."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            current = await self.get(point)
+            if current.failed:
+                raise fail("conflict", "point-failed", current.failed,
+                           point=current.id)
+            if current.ready:
+                return current
+            if deadline is not None and time.monotonic() >= deadline:
+                raise fail("unavailable", "timed-out",
+                           f"point {ref(point)} not ready")
+            await asyncio.sleep(poll_interval)
 
     async def update(self, point, *, name=None, labels=None, tags=None):
         return Point.from_wire(await self._t.unary("Point", "Update", {
@@ -187,12 +207,13 @@ class AsyncImages:
     def __init__(self, disks, points):
         self._disks, self._points = disks, points
 
-    async def oci(self, from_, **options) -> Image:
+    async def oci(self, from_, *, timeout=None, **options) -> Image:
         if isinstance(from_, str) and not from_.startswith("dsk_"):
             ready = await self._disks.ready(
-                await self._disks.from_image(from_, **options))
+                await self._disks.from_image(from_, **options),
+                timeout=timeout)
         else:
-            ready = await self._disks.ready(from_)
+            ready = await self._disks.ready(from_, timeout=timeout)
         says = ready.raw.get("says") or {}
         return Image(kind="oci", disk=ready.id, reference=says.get("image"),
                      digest=says.get("digest"),
@@ -200,17 +221,19 @@ class AsyncImages:
                                "args": says.get("args") or [],
                                "env": says.get("env") or {}})
 
-    async def efi(self, from_, **options) -> Image:
+    async def efi(self, from_, *, timeout=None, **options) -> Image:
         if isinstance(from_, dict) and "url" in from_:
             made = await self._disks.from_url(from_["url"], **options)
-            return Image(kind="efi", disk=(await self._disks.ready(made)).id)
+            return Image(kind="efi", disk=(
+                await self._disks.ready(made, timeout=timeout)).id)
         return Image(kind="efi", disk=ref(from_))
 
-    async def point(self, point, *, disk=None) -> Image:
-        ready = await self._points.ready(point)
+    async def point(self, point, *, disk=None, timeout=None) -> Image:
+        ready = await self._points.ready(point, timeout=timeout)
         boot = ref(disk) if disk is not None else (
             await self._disks.ready(
-                await self._disks.copy(ready.disks["boot"]))).id
+                await self._disks.copy(ready.disks["boot"]),
+                timeout=timeout)).id
         return Image(kind=ready.kind, disk=boot, point=ready.id)
 
 
@@ -592,7 +615,10 @@ class AsyncMachines:
                 if deadline is not None and time.monotonic() >= deadline:
                     timed_out(current)
         except VirtaxError as error:
-            if error.code not in ("not-in-api", "unreachable"):
+            # Watch stream capped by per-RPC timeout during cold
+            # boot is not machine failure: poll to own deadline.
+            if error.code not in ("not-in-api", "unreachable",
+                                  "deadline-exceeded", "timed-out"):
                 raise
         while True:
             current = await self.get(machine)
@@ -861,10 +887,10 @@ class AsyncClient:
         self.usage = self.usage_reports
         self.license = AsyncLicenses(transport)
 
-    async def wait_for_ready(self, thing):
+    async def wait_for_ready(self, thing, *, timeout=None):
         if isinstance(thing, Disk) or str(ref(thing)).startswith("dsk_"):
-            return await self.disk.ready(thing)
-        return await self.point.ready(thing)
+            return await self.disk.ready(thing, timeout=timeout)
+        return await self.point.ready(thing, timeout=timeout)
 
     async def close(self):
         await self.transport.close()

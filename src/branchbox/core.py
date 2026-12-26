@@ -408,9 +408,20 @@ def _validate_fork(count, ttl, prefix):
             or not prefix[0].isalnum():
         raise ValueError(f"bad branch prefix: {prefix!r}")
 
+CREATE_TIMEOUT = 300.0  # cold image boot in nested VM outlived 120s
+
+def _validate_create_timeout(value):
+    if isinstance(value,bool) or not isinstance(value,(int,float)) \
+            or value != value or value in (float("inf"),) or value <= 0:
+        raise ValueError("create_timeout must be a finite number > 0")
+    return float(value)
+
 def _validate_sandbox(image_ref, cpus, memory, command, args):
-    if not isinstance(image_ref,str) or not image_ref.strip():
-        raise ValueError("image_ref must be a non-empty string")
+    # str OCI ref, or a ready Image (pre-pulled: sandbox-create then
+    # cannot die inside the pull, and no second disk is made).
+    if not (isinstance(image_ref,str) and image_ref.strip()) \
+            and not hasattr(image_ref,"disk"):
+        raise ValueError("image_ref must be a non-empty string or Image")
     if isinstance(cpus,bool) or not isinstance(cpus,int) or not 1<=cpus<=256:
         raise ValueError("cpus must be an int in 1..256")
     if isinstance(memory,bool) or not isinstance(memory,int) or not 1<=memory<=1024**4:
@@ -767,21 +778,25 @@ class Branchbox(_Base):
                 self.network = self.client.network.create(name=name)
             return self.network
 
-    def sandbox(self, image_ref: str, *, name: str = "sandbox",
+    def sandbox(self, image_ref, *, name: str = "sandbox",
                 cpus: int = 2, memory: int = GiB(2), egress="off",
-                allow=None, command=None, args=None, isolate: bool = True) -> Machine:
-        """Fresh OCI sandbox on its own network, egress off by default."""
+                allow=None, command=None, args=None, isolate: bool = True,
+                create_timeout: float = CREATE_TIMEOUT) -> Machine:
+        """Fresh OCI sandbox on its own network, egress off by default.
+        image_ref may be a ready Image from a pre-pull."""
         _validate_sandbox(image_ref, cpus, memory, command, args)
+        create_timeout = _validate_create_timeout(create_timeout)
         label, value = normalize_egress(egress, allow)
         network = (self.client.network.create(name=f"branchbox-{name}-{secrets.token_hex(3)}")
                    if isolate else self.ensure_network())
         try:
-            image = self.client.image.oci(image_ref)
+            image = image_ref if hasattr(image_ref, "disk") \
+                else self.client.image.oci(image_ref)
             machine = self.client.machine.create(
                 from_=image, name=name, cpus=cpus, memory=memory,
                 command=command, args=args,
                 devices=[self.client.machine.net(network, egress=value)],
-                wait=True, timeout=120)
+                wait=True, timeout=create_timeout)
         except BaseException:
             if isolate:
                 try: self.client.network.remove(network)
@@ -841,13 +856,15 @@ class Branchbox(_Base):
              egresses: Sequence | None = None,
              acknowledge_data_disks: bool = False,
              pin_point: bool = False,
-             parent: str | None = None, isolate: bool = True) -> list[Branch]:
+             parent: str | None = None, isolate: bool = True,
+             create_timeout: float = CREATE_TIMEOUT) -> list[Branch]:
         """N machines carrying on from one point, each with its own copied
         boot disk (image.point) and its own net. ``egresses`` optionally
         gives a per-branch preset list (same length as count); ``allow``
         feeds any allowlist preset. Partial failure discards the branches
         already made, so a failed fork leaks nothing."""
         _validate_fork(count, ttl, prefix)
+        create_timeout = _validate_create_timeout(create_timeout)
         if egresses is not None:
             egresses=list(egresses)
             if len(egresses) != count:
@@ -882,7 +899,7 @@ class Branchbox(_Base):
                     machine = self.client.machine.create(
                         from_=image, name=name,
                         devices=[self.client.machine.net(network, egress=value)],
-                        wait=True, timeout=120)
+                        wait=True, timeout=create_timeout)
                 except BaseException:
                     if shared is None:
                         try: self.client.network.remove(network)
@@ -1258,21 +1275,24 @@ class AsyncBranchbox(_Base):
                 self.network = await self.client.network.create(name=name)
             return self.network
 
-    async def sandbox(self, image_ref: str, *, name: str = "sandbox",
+    async def sandbox(self, image_ref, *, name: str = "sandbox",
                       cpus: int = 2, memory: int = GiB(2), egress="off",
-                      allow=None, command=None, args=None, isolate: bool = True) -> Machine:
+                      allow=None, command=None, args=None, isolate: bool = True,
+                      create_timeout: float = CREATE_TIMEOUT) -> Machine:
         _validate_sandbox(image_ref, cpus, memory, command, args)
+        create_timeout = _validate_create_timeout(create_timeout)
         label, value = normalize_egress(egress, allow)
         network = (await self.client.network.create(
             name=f"branchbox-{name}-{secrets.token_hex(3)}")
             if isolate else await self.ensure_network())
         try:
-            image = await self.client.image.oci(image_ref)
+            image = image_ref if hasattr(image_ref, "disk") \
+                else await self.client.image.oci(image_ref)
             machine = await self.client.machine.create(
                 from_=image, name=name, cpus=cpus, memory=memory,
                 command=command, args=args,
                 devices=[self.client.machine.net(network, egress=value)],
-                wait=True, timeout=120)
+                wait=True, timeout=create_timeout)
         except BaseException:
             if isolate:
                 try: await self.client.network.remove(network)
@@ -1329,10 +1349,12 @@ class AsyncBranchbox(_Base):
                    egresses: Sequence | None = None,
                    acknowledge_data_disks: bool = False,
                    pin_point: bool = False,
-                   parent: str | None = None, isolate: bool = True) -> list[Branch]:
+                   parent: str | None = None, isolate: bool = True,
+                   create_timeout: float = CREATE_TIMEOUT) -> list[Branch]:
         """Concurrent fork: all branch machines are created in parallel.
         Partial failure discards the branches that did come up."""
         _validate_fork(count, ttl, prefix)
+        create_timeout = _validate_create_timeout(create_timeout)
         if egresses is not None:
             egresses=list(egresses)
             if len(egresses) != count:
@@ -1363,7 +1385,7 @@ class AsyncBranchbox(_Base):
                 machine = await self.client.machine.create(
                     from_=image, name=name,
                     devices=[self.client.machine.net(network, egress=value)],
-                    wait=True, timeout=120)
+                    wait=True, timeout=create_timeout)
             except BaseException:
                 if shared is None:
                     try: await self.client.network.remove(network)

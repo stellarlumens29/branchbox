@@ -105,3 +105,19 @@ goes to `bug-hunt-result.json.log`, also never printed. Same
 flags work directly: `bug_hunt_real.py --out result.json --quiet`.
 
 26 Dec api-error-sandbox-create diagnosis: the per-RPC timeout was 30s, but machine create waits up to 120s and its watch stream inherits the RPC timeout -- image pull/boot over 30s killed sandbox-create client-side, the server-side machine leaked under the fixed name `bug-hunt-sandbox`, and every rerun could collide with the orphan. The result file also dropped the VirtaxError code/message, so the cause was undiagnosable from the short line. Fixed: RPC timeout defaults to 180s and is raised to at least 180s (never undercuts the create wait), per-run unique machine/point/network names, best-effort orphan cleanup by name on create failure, sanitized `error_code`/`error_message` in the result file and code appended to `reason=api-error-<stage>-<code>`, absolute `/usr/local/bin/python3` in-machine, and sandbox memory back to the proven 1 GiB (egress/benchmark/injection proofs; 4 GiB across sandbox+forks+rollback+raw risks nested-VM exhaustion).
+
+
+26 Dec follow-up (sandbox create timed out on image pull/boot): three
+nested bounds were conflated in stage `sandbox-create` -- the image pull
+(`Disk.Ready`, a server-side wait with no upstream deadline, capped by
+the per-RPC transport timeout), the 120s machine boot wait, and the
+watch stream (also per-RPC capped). A cold pull/boot in the nested VM
+outlived each in turn, so raising one number only moved the failure.
+Fixed at the layer that owns each wait: `disk.ready`/`point.ready` poll
+`Get` (each poll a short RPC; `timeout=None` waits until ready/failed
+like TS `waitForReady`), bug hunt pre-pulls as its own `image-pull`
+stage and passes the ready `Image` into `sandbox()` (no second disk),
+boot wait is 300s (`create_timeout` on sandbox/fork, sync+async), and a
+watch stream capped by the RPC timeout falls back to polling until the
+wait's own deadline instead of failing create. Overall hunt deadline
+600s -> 1200s so a cold pull fits inside it conclusively.

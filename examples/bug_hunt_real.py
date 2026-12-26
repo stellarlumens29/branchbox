@@ -73,11 +73,13 @@ PYTHON = "/usr/local/bin/python3"
 # proofs passed real cluster at 1 GiB); 4 GiB x sandbox+3 forks+
 # rollback+raw fork can exhaust a nested VM and fail create.
 MEMORY_BYTES = 1024**3
-# Machine create wait is 120s (core.sandbox) and its watch stream
-# inherits the per-RPC timeout: rpc_timeout=30 killed sandbox-
-# create at 30s whenever image pull/boot took longer (api-error-
-# sandbox-create, 26 Dec). RPC bound must exceed create wait.
-CREATE_WAIT = 120.0
+# Sandbox-create conflated three bounds (26 Dec, boxd nested):
+# image pull (Disk.Ready server-side wait, capped by per-RPC
+# timeout), machine boot wait (120s), watch stream (per-RPC cap).
+# Cold pull/boot outlived each in turn. Now: pull is its own stage
+# polling Disk.Get (no single RPC to cap), boot wait is 300s, and
+# a capped watch stream falls back to polling in the SDK.
+CREATE_WAIT = 300.0
 DEFAULT_RPC_TIMEOUT = 180.0
 
 _SECRET_KEYS = ("api_key", "apikey", "secret", "token", "password",
@@ -192,8 +194,9 @@ def failure_summary(reason, error=None):
             "error": (type(error).__name__ if error else None), **verdict}
 
 def effective_rpc_timeout(rpc_timeout):
-    """Never let the per-RPC bound undercut the 120s create wait."""
-    return max(float(rpc_timeout), CREATE_WAIT + 60.0)
+    """Floor for short RPCs; long waits poll, so this no longer has
+    to exceed the create wait (watch-stream cap -> polling)."""
+    return max(float(rpc_timeout), 180.0)
 
 def _cleanup_orphan(box, name):
     """Best-effort remove a machine leaked by a failed create wait:
@@ -378,15 +381,17 @@ print(json.dumps(out))
 """, timeout)
     return bool(probe.get("reached"))
 
-def run_hunt(box=None, *, timeout=5.0, rpc_timeout=DEFAULT_RPC_TIMEOUT, deadline=600.0,
+def run_hunt(box=None, *, timeout=5.0, rpc_timeout=DEFAULT_RPC_TIMEOUT, deadline=1200.0,
              image="docker.io/library/python:3.12-slim",
              out=None, quiet=False) -> dict:
     from branchbox import Branchbox
     from virtax import connect
     own = box is None
     started = time.monotonic()
+    def remaining():
+        return deadline - (time.monotonic() - started)
     def check_deadline():
-        if time.monotonic() - started > deadline:
+        if remaining() <= 0:
             raise TimeoutError("deadline")
     if own:
         endpoint = normalize_endpoint(os.environ.get("VIRTAX_API"))
@@ -397,13 +402,22 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=DEFAULT_RPC_TIMEOUT, deadline
     script = _probe_script(timeout)
     sandbox = None; branches = []; raw = None; raw_net = None
     probes, ids, extra = {}, {}, {}
-    stage = "sandbox-create"
+    stage = "image-pull"
     run_id = secrets.token_hex(3)
     sandbox_name = f"bug-hunt-sandbox-{run_id}"
     try:
-        sandbox = box.sandbox(image, name=sandbox_name,
+        # Pre-pull as its own stage: a cold pull failing/timing out
+        # is conclusively image-pull, never masquerades as create,
+        # and sandbox() reuses the ready Image (no second disk).
+        ready_image = box.client.image.oci(
+            image, timeout=max(60.0, remaining() - CREATE_WAIT))
+        extra["image_disk"] = ready_image.disk
+        check_deadline()
+        stage = "sandbox-create"
+        sandbox = box.sandbox(ready_image, name=sandbox_name,
             command=[PYTHON], args=["-c", _COUNTER_CMD],
-            egress="off", cpus=1, memory=MEMORY_BYTES)
+            egress="off", cpus=1, memory=MEMORY_BYTES,
+            create_timeout=min(CREATE_WAIT, max(60.0, remaining())))
         ids["sandbox"] = sandbox.id
         sandbox_exec = lambda c: box.client.machine.exec(sandbox, c)
         checkpoint_n = None
@@ -423,7 +437,8 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=DEFAULT_RPC_TIMEOUT, deadline
         stage = "fork"
         branches = box.fork(point, 3, prefix=f"bug-hunt-{run_id}",
             egresses=["off", "allowlist", "open"],
-            allow=[(f"{ALLOWED_IP}/32", [443])])
+            allow=[(f"{ALLOWED_IP}/32", [443])],
+            create_timeout=min(CREATE_WAIT, max(60.0, remaining())))
         labelled = list(zip(("off", "allowlist", "open"), branches))
         for label, branch in labelled:
             ids[label] = branch.machine.id
@@ -456,7 +471,8 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=DEFAULT_RPC_TIMEOUT, deadline
         raw_net = box.client.network.create(name=f"bug-hunt-raw-net-{run_id}")
         raw = box.client.machine.create(
             from_=box.client.image.point(point), name=f"bug-hunt-raw-fork-{run_id}",
-            devices=[box.client.machine.net(raw_net)], wait=True, timeout=120)
+            devices=[box.client.machine.net(raw_net)], wait=True,
+            timeout=min(CREATE_WAIT, max(60.0, remaining())))
         ids["raw-fork"] = raw.id
         result = box.client.machine.exec(raw, [PYTHON, "-c", script])
         for line in result.text.splitlines():
@@ -530,9 +546,9 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--timeout", type=float, default=5.0)
     p.add_argument("--rpc-timeout", type=float, default=DEFAULT_RPC_TIMEOUT,
-                   help="per-RPC timeout seconds; raised to >=180 so it cannot "
-                        "undercut the 120s machine-create wait")
-    p.add_argument("--deadline", type=float, default=600.0,
+                   help="per-RPC timeout seconds for short RPCs (floor "
+                        "180); pull/boot waits poll past it")
+    p.add_argument("--deadline", type=float, default=1200.0,
                    help="overall deadline seconds; expiry is conclusive "
                         "inconclusive, result file still written")
     p.add_argument("--image", default="docker.io/library/python:3.12-slim")
