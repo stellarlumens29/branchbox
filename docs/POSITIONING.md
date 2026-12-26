@@ -11,7 +11,7 @@ labelled as a gap, not dressed up.
 | vxpg (branchable, scale-to-zero PostgreSQL) | A real product shape on virtax points: branch a database, hibernate it to zero, pin points for warm starts. Claimed end-to-end. | Product focus: one workload, done end to end, with the pin/hibernate primitives used as the core loop. |
 | Patched virtax-vmm entry | Work inside the hypervisor itself. | Platform depth: changes the layer everyone else builds on. |
 | virtax source changes (OoJae) | Upstream-level fixes/features. | Direct upstream value; reviewers can merge it. |
-| Same-name transactional sandbox (gyubinh001/branchbox, 26 Dec) | Transactional `run` with rewind, fork/snapshot/sleep/wake, HTTP API + dashboard + Prometheus metrics, 16 tests, on the official Python SDK. | Product surface: dashboard/metrics/HTTP API we do not ship; sleep/wake as first-class CLI. |
+| Same-name transactional sandbox (gyubinh001/branchbox, 26 Dec) | Transactional `run` with rewind, fork/snapshot/sleep/wake, HTTP API + dashboard + Prometheus metrics, 16 tests, on the official Python SDK. | Sleep/wake as first-class CLI; dashboard/metrics/HTTP API now shipped read-only in branchbox.server. |
 | Official virtax Python SDK (PyPI, from 0.1.19) | The SDK gap Branchbox originally filled is now filled officially. | Canonical, versioned with the cluster, maintained upstream. |
 | **Branchbox (this repo)** | Forkable AI-agent sandboxes: checkpoint a running sandbox, fork parallel attempts with per-branch egress, diff, human review gate, keep/rollback — plus a full Python SDK surface (177/177 methods sync+async) built before the official one landed. | Agent-workflow layer: containment + review, not a single workload and not the hypervisor. |
 

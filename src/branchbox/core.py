@@ -506,8 +506,12 @@ class _Base:
                 "timeline_digest": chain}
     @staticmethod
     def verify_attestation(bundle: dict) -> bool:
+        if not isinstance(bundle, dict): return False
+        timeline=bundle.get("timeline", [])
+        if not isinstance(timeline, list): return False
         chain="0"*64
-        for step in bundle.get("timeline", []):
+        for step in timeline:
+            if not isinstance(step, dict): return False
             raw={k:v for k,v in step.items() if k!="chain"}
             payload=json.dumps({"prev":chain,"step":raw},sort_keys=True,separators=(",",":"))
             chain=hashlib.sha256(payload.encode()).hexdigest()
@@ -562,11 +566,12 @@ class Branchbox(_Base):
 
     def sandbox(self, image_ref: str, *, name: str = "sandbox",
                 cpus: int = 2, memory: int = GiB(2), egress="off",
-                allow=None, command=None, args=None) -> Machine:
+                allow=None, command=None, args=None, isolate: bool = True) -> Machine:
         """Fresh OCI sandbox on its own network, egress off by default."""
         _validate_sandbox(image_ref, cpus, memory, command, args)
         label, value = normalize_egress(egress, allow)
-        network = self.ensure_network()
+        network = (self.client.network.create(name=f"branchbox-{name}-{secrets.token_hex(3)}")
+                   if isolate else self.ensure_network())
         image = self.client.image.oci(image_ref)
         return self.client.machine.create(
             from_=image, name=name, cpus=cpus, memory=memory,
@@ -609,7 +614,7 @@ class Branchbox(_Base):
              egresses: Sequence | None = None,
              acknowledge_data_disks: bool = False,
              pin_point: bool = False,
-             parent: str | None = None) -> list[Branch]:
+             parent: str | None = None, isolate: bool = True) -> list[Branch]:
         """N machines carrying on from one point, each with its own copied
         boot disk (image.point) and its own net. ``egresses`` optionally
         gives a per-branch preset list (same length as count); ``allow``
@@ -627,7 +632,7 @@ class Branchbox(_Base):
                    for e in (egresses or [egress] * count)]
         if pin_point:
             self.client.point.pin(point)
-        network = self.ensure_network()
+        shared = None if isolate else self.ensure_network()
         names = []
         for i in range(count):
             wanted = f"{prefix}-{i}"
@@ -641,6 +646,11 @@ class Branchbox(_Base):
         try:
             for name, (label, value) in zip(names, presets):
                 image = self.client.image.point(point)
+                # Same-network traffic is not egress-filtered (measured
+                # real cluster): each branch gets its OWN network by
+                # default so branches cannot reach each other laterally.
+                network = shared or self.client.network.create(
+                    name=f"branchbox-{name}-{secrets.token_hex(3)}")
                 machine = self.client.machine.create(
                     from_=image, name=name,
                     devices=[self.client.machine.net(network, egress=value)],
@@ -981,10 +991,12 @@ class AsyncBranchbox(_Base):
 
     async def sandbox(self, image_ref: str, *, name: str = "sandbox",
                       cpus: int = 2, memory: int = GiB(2), egress="off",
-                      allow=None, command=None, args=None) -> Machine:
+                      allow=None, command=None, args=None, isolate: bool = True) -> Machine:
         _validate_sandbox(image_ref, cpus, memory, command, args)
         label, value = normalize_egress(egress, allow)
-        network = await self.ensure_network()
+        network = (await self.client.network.create(
+            name=f"branchbox-{name}-{secrets.token_hex(3)}")
+            if isolate else await self.ensure_network())
         image = await self.client.image.oci(image_ref)
         return await self.client.machine.create(
             from_=image, name=name, cpus=cpus, memory=memory,
@@ -1027,7 +1039,7 @@ class AsyncBranchbox(_Base):
                    egresses: Sequence | None = None,
                    acknowledge_data_disks: bool = False,
                    pin_point: bool = False,
-                   parent: str | None = None) -> list[Branch]:
+                   parent: str | None = None, isolate: bool = True) -> list[Branch]:
         """Concurrent fork: all branch machines are created in parallel.
         Partial failure discards the branches that did come up."""
         _validate_fork(count, ttl, prefix)
@@ -1042,7 +1054,7 @@ class AsyncBranchbox(_Base):
                    for e in (egresses or [egress] * count)]
         if pin_point:
             await self.client.point.pin(point)
-        network = await self.ensure_network()
+        shared = None if isolate else await self.ensure_network()
         names = []
         for i in range(count):
             wanted = f"{prefix}-{i}"
@@ -1055,6 +1067,8 @@ class AsyncBranchbox(_Base):
         created: list[Branch] = []
         async def make(name, label, value):
             image = await self.client.image.point(point)
+            network = shared or await self.client.network.create(
+                name=f"branchbox-{name}-{secrets.token_hex(3)}")
             machine = await self.client.machine.create(
                 from_=image, name=name,
                 devices=[self.client.machine.net(network, egress=value)],
