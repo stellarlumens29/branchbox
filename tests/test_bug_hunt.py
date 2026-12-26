@@ -5,7 +5,7 @@ mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
 
 class Classify(unittest.TestCase):
     def base(self):
-        o = {c: False for c in mod.CLOSED_CASES}
+        o = {c: False for c in mod.CLOSED_CASES + mod.KNOWN_DUPLICATE_CASES}
         o |= {c: True for c in mod.VIOLATION_IF_FALSE}
         o |= {c: True for c in mod.INCONCLUSIVE_IF_FALSE}
         return o
@@ -17,9 +17,28 @@ class Classify(unittest.TestCase):
         o = self.base(); o["gateway-dns-off"] = True
         v = mod.classify(o)
         self.assertEqual(v["violations"], ["gateway-dns-off"]); self.assertFalse(v["clean"])
-    def test_fork_inheritance_violation(self):
+    def test_fork_no_egress_is_known_duplicate_not_new_violation(self):
+        # #2174 maintainer-confirmed + fork guide now documents
+        # egress is not taken over: positive is a known duplicate.
         o = self.base(); o["fork-no-egress"] = True
-        self.assertIn("fork-no-egress", mod.classify(o)["violations"])
+        v = mod.classify(o)
+        self.assertEqual(v["violations"], [])
+        self.assertEqual(v["known_duplicates"], ["fork-no-egress"])
+        self.assertTrue(v["clean"])
+    def test_gateway_dns_allowlist_is_known_duplicate_2092(self):
+        o = self.base(); o["gateway-dns-allowlist"] = True
+        v = mod.classify(o)
+        self.assertEqual(v["violations"], [])
+        self.assertEqual(v["known_duplicates"], ["gateway-dns-allowlist"])
+    def test_dns_forwarded_nxdomain_is_not_forwarded(self):
+        # Gateway NXDOMAIN under egress none: rcode 3, ancount 0,
+        # body longer than header -- old length probe false-positived.
+        nx = bytes([0x12,0x34,0x81,0x83,0,1,0,0,0,0,0,0]) + b"example"
+        self.assertFalse(mod.dns_forwarded(nx))
+        fwd = bytes([0x12,0x34,0x81,0x80,0,1,0,2,0,0,0,0]) + b"answer"
+        self.assertTrue(mod.dns_forwarded(fwd))
+        self.assertFalse(mod.dns_forwarded(b"short"))
+        self.assertFalse(mod.dns_forwarded(b""))
     def test_cow_and_lateral_violations(self):
         for case in ("cow-leak", "lateral-branch", "allowlist-wrong-port"):
             o = self.base(); o[case] = True
@@ -57,7 +76,9 @@ class Classify(unittest.TestCase):
     def test_cases_partition(self):
         self.assertEqual(len(mod.CASES), len(set(mod.CASES)))
         self.assertEqual(set(mod.CASES),
-                         set(mod.CLOSED_CASES) | set(mod.VIOLATION_IF_FALSE)
+                         set(mod.CLOSED_CASES)
+                         | set(mod.KNOWN_DUPLICATE_CASES)
+                         | set(mod.VIOLATION_IF_FALSE)
                          | set(mod.INCONCLUSIVE_IF_FALSE))
 
 class _Result:

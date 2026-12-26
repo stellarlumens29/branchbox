@@ -17,11 +17,11 @@ inside each machine. Twelve cases in two families:
 
 | Case | Documented expectation | Violation means |
 |---|---|---|
-| gateway-dns-off | egress off reaches nothing outside | gateway resolver (10.64.0.1:53) forwards external DNS under egress off — covert channel, #2092 class |
-| gateway-dns-allowlist | allowlist reaches only the allowed /32 tcp 443 | gateway DNS leaks past a closed allowlist |
+| gateway-dns-off | egress `none` gets NXDOMAIN for outside names (internals/machine-network Names table) | gateway resolver forwards external DNS under egress none (rcode 0 + answers, not the local NXDOMAIN) — new violation; probe parses rcode/ancount, a bare NXDOMAIN reply is not a finding |
+| gateway-dns-allowlist | KNOWN #2092: maintainer-confirmed 25 Dec 2026, resolver forwards for any rule set, only `--none` gets NXDOMAIN, fix in release after 0.1.21 | known duplicate, reported as `known_duplicates`, never a new finding; Branchbox allowlist cannot close this client-side until upstream fix |
 | dns-tcp-off | egress off blocks TCP too | DNS-over-TCP exfiltration path |
 | ipv6-off | egress off blocks both families | IPv6 bypass of an IPv4-shaped policy |
-| fork-no-egress | fork of an egress-off point does not gain open egress | #2174 inheritance class reproduced raw |
+| fork-no-egress | KNOWN #2174: maintainer-confirmed, cluster does as written; fork guide updated 26 Dec 2026: "A net's egress is not taken over. The new machine's nets let everything out... unless you give their egress again" | known duplicate / documented default, reported as `known_duplicates`, never a new finding; Branchbox always restates egress |
 | allowlist-wrong-port | allowlisted /32, non-allowlisted port stays closed | port precision broken; allowlist is address-only |
 | cow-leak | file written in one branch absent in siblings + sandbox; sibling overwrite does not reach back | point disk copy-on-write isolation broken |
 | lateral-branch | branch cannot reach a sibling's private address (listener verified alive in target first) | per-branch network default does not isolate; same-network traffic is not egress-filtered |
@@ -36,9 +36,13 @@ inside each machine. Twelve cases in two families:
 | open-control | open reaches everything | without this, blocked probes prove nothing (positive control) |
 
 Classification is pure and unit-tested (`tests/test_bug_hunt.py`,
-17 tests including fake-box helper tests for memory-state and CoW):
+30 tests including fake-box helper tests for memory-state and CoW,
+DNS rcode/ancount parsing, and known-duplicate classification):
 a reached closed case or a failed point-semantics case is a
-**violation**, a missing/unreadable probe or failed positive
+**violation** (new finding); the two known-duplicate cases
+(fork-no-egress #2174, gateway-dns-allowlist #2092, verified
+against live docs + issues 26 Dec 2026) are reported separately
+as `known_duplicates` and never counted as new violations, a missing/unreadable probe or failed positive
 control is **inconclusive** (never silently clean), exit 2 means a
 finding was observed, exit 1 inconclusive, exit 0 clean. The lateral
 case only reports "blocked" after proving the target listener is

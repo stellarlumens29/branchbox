@@ -201,3 +201,38 @@ not travel with the type at the point of use.
   default-allow footgun with a measured fail-open consequence,
   not a bug report and not a claimed vulnerability in the packet
   path — with the catch-alls present, filtering held exactly.
+
+
+## Known-duplicate verification (26 Dec 2026) — do not file fork/gateway as new
+
+Checked live against docs + upstream issues before any filing:
+
+- **fork-no-egress = duplicate of #2174, documented default.**
+  Maintainer confirmed the cluster does as written; fork guide
+  updated 26 Dec 2026 states egress is not taken over and new
+  nets let everything out unless egress is given again. Filing
+  this as a new bug would be a duplicate and refuted by the guide.
+- **gateway-dns-allowlist = duplicate of #2092, fix scheduled.**
+  Maintainer confirmed resolver forwards for any rule set (only
+  `--none` gets NXDOMAIN), since 0.1.11, fix in release after
+  0.1.21. Gateway reply under egress-none is documented NXDOMAIN;
+  only rcode 0 + answer records count as forwarding.
+
+Ready-to-paste **comment** drafts (only if a live Branchbox run
+reproduces on a stated version; fill ids, do not post without
+maintainer go-ahead — status: NOT POSTED):
+
+> Reproducing #2092 from Branchbox's bug-hunt suite on virtax
+> <version>, single-node nested VM: allowlist branch (one /32
+> tcp 443 + deny 0.0.0.0/0 + deny ::/0) gateway DNS query for
+> example.com returned rcode=<n> ancount=<n> (forwarded), while
+> egress-none branch returned NXDOMAIN ancount=0 and direct
+> public-resolver DNS was blocked. Machine/point ids: <ids>.
+> Happy to share the probe script; no new claim beyond #2092.
+
+> Confirming #2174 behaviour from Branchbox (which restates
+> egress on every fork for exactly this reason) on virtax
+> <version>: raw fork without stated egress reached outside
+> (<probe>), fork with egress restated as none did not.
+> Machine/point ids: <ids>. Not a new report — evidence for the
+> default-change decision only.

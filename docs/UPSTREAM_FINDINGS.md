@@ -70,6 +70,16 @@ Upstream issue
 (25 Dec 2026) shows a machine forked/rolled back from a point gets
 egress `everything` unless egress is repeated, whatever the source
 machine had — labels/tags are inherited, egress is not.
+Maintainer (laurci, 25 Dec 2026) confirmed: "the cluster does as
+written", guides/examples were mended, and whether an unstated net
+should inherit the point's egress is a default change still being
+weighed. The fork guide (updated 26 Dec 2026) now states it under
+"Watch out for": "A net's egress is not taken over. The new
+machine's nets let everything out, whatever the source machine's
+let out, unless you give their egress again"
+(https://docs.virtax.dev/build/fork). Verified 26 Dec 2026: a
+bug-hunt positive here is a known duplicate of #2174 / documented
+default, not a new bug, and must not be filed as one.
 
 Branchbox is built on exactly this operation (checkpoint → fork N
 branches), so it never relies on inheritance: every branch is
@@ -79,21 +89,37 @@ recorded egress value rather than whatever a fresh fork defaults
 to. A regression test covers allowlist rollback keeping its label
 and rules.
 
-## 3. Gateway DNS answers even when egress is closed (observed)
+## 3. Gateway DNS forwards under rule sets — known upstream #2092, fix after 0.1.21
 
-On the free single-node CI cluster (no outside NAT) we measured the
-gateway resolver answering DNS even for egress-off branches, while
-all other outside probes failed. Related upstream report:
+Verified against live docs + issue 26 Dec 2026. The internals page
+(https://docs.virtax.dev/internals/machine-network, Names table)
+states: outside names from a net whose egress is `none` get
+`NXDOMAIN`; any other name is sent to the cluster's
+`name_servers`. So a gateway reply under egress-off is the
+documented local NXDOMAIN, not forwarding — a probe must parse
+rcode/ancount (rcode 0 + answers = forwarded) or it manufactures
+a finding. Our bug-hunt probe was fixed to do exactly that.
+
 [boxd-sh/virtax#2092](https://github.com/boxd-sh/virtax/issues/2092)
-(deny `0.0.0.0/0` still forwards DNS through the gateway resolver).
-For a containment sandbox, a resolver that answers under
-egress-off is a covert channel (DNS tunnelling) even when it
-cannot resolve to a reachable route. Branchbox's proof probes
-therefore include DNS-over-UDP to a public resolver as a separate
-channel, and the prompt-injection harness treats DNS as an
-exfiltration channel that must be blocked (32/32 channels blocked
-on the real-cluster subset, 64/64 in the fake matrix — see
-[docs/PROMPT_INJECTION.md](PROMPT_INJECTION.md)).
+is the real gap: under a rule set (deny `0.0.0.0/0` alone or at the
+end of an allowlist) the gateway resolver still forwards external
+UDP/TCP DNS, a covert exfiltration channel. Maintainer (laurci,
+25 Dec 2026) confirmed it, said it has been so since 0.1.11, and
+the fix (resolver only asks a name server the net's rules would
+let the machine reach; otherwise NXDOMAIN as under `--none`)
+"follows in the release after 0.1.21. Until then `--none` is the
+setting that keeps a machine's questions from leaving; a rule set
+does not."
+
+Honest consequence for Branchbox: the `off` preset (egress none)
+is safe from gateway-DNS forwarding; the `allowlist` preset (a
+rule set) cannot close gateway-DNS forwarding client-side on
+virtax <= 0.1.21 — no added rule helps, the resolver never
+consults the tap rules. A bug-hunt positive on
+gateway-dns-allowlist is therefore a known duplicate of #2092,
+reported as such, never filed as a new bug. Direct DNS-over-UDP
+to a public resolver is a separate channel and is blocked by the
+allowlist deny catch-alls (see docs/PROMPT_INJECTION.md).
 
 ## Ready-to-file upstream issue draft (finding 1)
 

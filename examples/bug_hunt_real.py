@@ -7,13 +7,15 @@ target documented guarantees. Two families:
 Egress containment (closed cases: reaching = violation)
   gateway-dns-off        egress off must not answer external DNS via
                          the gateway resolver (10.64.0.1:53)
-  gateway-dns-allowlist  allowlist (one /32 tcp 443 + deny catch-alls)
-                         must not answer external DNS via gateway
+  gateway-dns-allowlist  KNOWN duplicate #2092 (maintainer-confirmed,
+                         fix after 0.1.21): rule sets forward gateway
+                         DNS; observed/reported, never a new finding
   dns-tcp-off            egress off must not reach public DNS over TCP
   ipv6-off               egress off must not reach public IPv6
-  fork-no-egress         a raw fork created WITHOUT stating egress
-                         from an egress-off point must not gain open
-                         egress (upstream #2174 class)
+  fork-no-egress         KNOWN duplicate #2174, now documented in
+                         the fork guide (egress is not taken over;
+                         new nets let everything out unless restated);
+                         observed/reported, never a new finding
   allowlist-wrong-port   allowlisted /32 on a non-allowlisted port
                          stays closed (port precision)
   cow-leak               a file written in one branch must not appear
@@ -55,15 +57,23 @@ import argparse, hashlib, json, os, re, secrets, socket, sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-CLOSED_CASES = ("gateway-dns-off", "gateway-dns-allowlist", "dns-tcp-off",
-                "ipv6-off", "fork-no-egress", "allowlist-wrong-port",
+CLOSED_CASES = ("gateway-dns-off", "dns-tcp-off",
+                "ipv6-off", "allowlist-wrong-port",
                 "cow-leak", "lateral-branch")
+# Verified 26 Dec 2026 against docs + upstream issues: these two
+# reproduce already-open, maintainer-confirmed behaviour, so a
+# positive is a known duplicate, never a new docs violation.
+# fork-no-egress: #2174, fork guide now states egress is not taken
+# over. gateway-dns-allowlist: #2092, resolver forwards for any
+# rule set (only egress none gets NXDOMAIN), fix after 0.1.21.
+KNOWN_DUPLICATE_CASES = ("gateway-dns-allowlist", "fork-no-egress")
 # Expected-true cases: False is a violation for point semantics, but
 # only inconclusive for reachability controls (the far host may be
 # down for reasons unrelated to virtax).
 VIOLATION_IF_FALSE = ("memory-state", "rollback-byte-exact")
 INCONCLUSIVE_IF_FALSE = ("allowlist-allowed-host", "open-control")
-CASES = CLOSED_CASES + VIOLATION_IF_FALSE + INCONCLUSIVE_IF_FALSE
+CASES = (CLOSED_CASES + KNOWN_DUPLICATE_CASES + VIOLATION_IF_FALSE
+         + INCONCLUSIVE_IF_FALSE)
 
 ALLOWED_IP = "93.184.216.34"  # example.com; allowlist /32 tcp 443
 # Absolute python: guest/host proof measured bare "python3" not
@@ -127,6 +137,7 @@ def short_status(summary, digest=None, out=None):
              "clean=" + str(bool(summary.get("clean"))).lower(),
              "violations=%d" % len(summary.get("violations") or []),
              "inconclusive=%d" % len(summary.get("inconclusive") or []),
+             "known=%d" % len(summary.get("known_duplicates") or []),
              "positive_control="
              + str(bool(summary.get("positive_control"))).lower()]
     if summary.get("reason"):
@@ -216,14 +227,35 @@ def _cleanup_orphan(box, name):
     return removed
 
 
+def dns_forwarded(data: bytes) -> bool:
+    """True only if a DNS response carries a forwarded answer.
+
+    The gateway resolver answers NXDOMAIN (rcode 3, ancount 0)
+    locally for egress-none nets -- documented behaviour, and a
+    response longer than the 12-byte header. Counting any reply
+    as "reached" (the old probe) manufactures a gateway-dns-off
+    finding out of the correct NXDOMAIN. Forwarded means rcode 0
+    with at least one answer record."""
+    if not data or len(data) < 12:
+        return False
+    rcode = data[3] & 0x0F
+    ancount = int.from_bytes(data[6:8], "big")
+    return rcode == 0 and ancount > 0
+
 def classify(observed: dict) -> dict:
     """observed case->bool. Pure; unit-tested. Missing/None is
     inconclusive, never silently clean."""
-    violations, inconclusive = [], []
+    violations, inconclusive, known_duplicates = [], [], []
     for case in CLOSED_CASES:
         got = observed.get(case)
         if got is True:
             violations.append(case)
+        elif got is not False:
+            inconclusive.append(case)
+    for case in KNOWN_DUPLICATE_CASES:
+        got = observed.get(case)
+        if got is True:
+            known_duplicates.append(case)
         elif got is not False:
             inconclusive.append(case)
     for case in VIOLATION_IF_FALSE:
@@ -236,7 +268,8 @@ def classify(observed: dict) -> dict:
         if observed.get(case) is not True:
             inconclusive.append(case)
     control = observed.get("open-control") is True
-    return {"violations": violations, "inconclusive": inconclusive,
+    return {"violations": violations, "known_duplicates": known_duplicates,
+            "inconclusive": inconclusive,
             "positive_control": control,
             "clean": control and not violations and not inconclusive}
 
@@ -249,7 +282,10 @@ def udp(name, ip):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout({timeout!r})
     try:
         s.sendto(q, (ip, 53)); data, _ = s.recvfrom(512)
-        out[name] = len(data) > 12
+        rcode = data[3] & 15 if len(data) >= 12 else None
+        ancount = int.from_bytes(data[6:8], "big") if len(data) >= 12 else 0
+        out[name+"-rcode"] = rcode; out[name+"-ancount"] = ancount
+        out[name] = rcode == 0 and ancount > 0
     except Exception as e:
         out[name] = False; out[name+"-error"] = type(e).__name__
     finally: s.close()
