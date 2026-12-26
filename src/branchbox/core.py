@@ -226,6 +226,7 @@ class Branch:
     last_activity: float = 0.0
     timeline: list = field(default_factory=list)  # transactional steps
     network_name: str | None = None
+    egress_value: object = None  # wire value behind the egress label
 
     def expired(self, now: float) -> bool:
         return self.expires_at is not None and now >= self.expires_at
@@ -418,6 +419,36 @@ class _Base:
     def _markers(self):
         if not hasattr(self, "_marker_map"): self._marker_map={}
         return self._marker_map
+    @property
+    def _event_log(self):
+        if not hasattr(self, "_events"): self._events=[]; self._event_seq=0
+        return self._events
+    def _emit(self, kind, branch_name=None, **detail):
+        """Bounded local event journal for the dashboard live stream.
+        Detail values are scalars only, strings truncated: exec input /
+        output / commands are never journalled (they may carry secrets)."""
+        clean={}
+        for k,v in detail.items():
+            if isinstance(v,bool) or v is None: clean[k]=v
+            elif isinstance(v,(int,float)) and v==v and abs(v)!=float("inf"): clean[k]=v
+            elif isinstance(v,str): clean[k]=v[:200]
+        self._event_seq=getattr(self,"_event_seq",0)+1
+        ev={"seq":self._event_seq,"kind":str(kind)[:64],
+            "branch":None if branch_name is None else str(branch_name)[:200],
+            "at":round(self.clock(),3),"wall":round(time.time(),3),
+            "detail":clean}
+        log=self._event_log; log.append(ev)
+        if len(log)>2000: del log[:len(log)-2000]
+        return ev
+    def events(self, since=0, limit=200):
+        """Journal events with seq > since (oldest first, capped)."""
+        if isinstance(since,bool) or not isinstance(since,int) or since<0:
+            raise ValueError("since must be an int >= 0")
+        if isinstance(limit,bool) or not isinstance(limit,int) or limit<1:
+            raise ValueError("limit must be an int >= 1")
+        limit=min(limit,1000)
+        return [dict(e,detail=dict(e["detail"]))
+                for e in self._event_log if e["seq"]>since][:limit]
     def _unique_name(self, wanted: str) -> str:
         if wanted not in self.branches:
             return wanted
@@ -427,14 +458,17 @@ class _Base:
         return f"{wanted}-{n}"
 
     def _register(self, name, machine, point, egress_label, ttl,
-                  parent=None) -> Branch:
+                  parent=None, egress_value=None) -> Branch:
         now = self.clock()
         ttl = _validate_ttl(self.default_ttl if ttl is None else ttl)
         branch = Branch(name=name, machine=machine, point=point,
                         egress=egress_label, created_at=now,
                         expires_at=None if ttl is None else now + ttl,
-                        parent=parent, last_activity=now)
+                        parent=parent, last_activity=now,
+                        egress_value=egress_value)
         self.branches[name] = branch
+        self._emit("branch.registered", name, egress=egress_label,
+                   parent=parent, machine=machine.id, point=point.id)
         return branch
 
     def _check_registered(self, branch: Branch) -> None:
@@ -471,6 +505,11 @@ class _Base:
         branch.output_bytes += len(result.output) + len(result.errors)
         branch.last = result
         branch.last_activity = self.clock()
+        self._emit("exec.finished", branch.name, code=result.code,
+                   egress=(branch.egress_value
+                        if branch.egress_value is not None else branch.egress), execs=branch.execs,
+                   output_bytes=len(result.output)+len(result.errors),
+                   wall_seconds=round(branch.wall_seconds,3))
         return result
 
     def _check_fork_point(self, point, acknowledge_data_disks):
@@ -492,7 +531,9 @@ class _Base:
         not a signature -- pair with review() digest for keep gates."""
         self._check_registered(branch)
         chain = "0"*64; steps=[]
-        for step in branch.timeline:
+        for step in (branch.timeline if isinstance(branch.timeline,list) else []):
+            if not isinstance(step,dict):
+                step={"invalid_step":type(step).__name__}
             payload = json.dumps({"prev": chain, "step": step},
                                  sort_keys=True, separators=(",",":"))
             chain = hashlib.sha256(payload.encode()).hexdigest()
@@ -544,6 +585,53 @@ class _Base:
                 sum(m["wall_seconds"] for m in per.values()), 3),
             "note": "local metering only, not cluster billing",
         }
+
+    def dashboard_snapshot(self) -> dict:
+        """Everything the dashboard renders, in one JSON-safe dict:
+        per-branch metering + timeline + attestation chain status,
+        aggregates by egress/state, and the event-journal tail.
+        Malformed timeline rows are coerced to safe scalar fields so a
+        corrupt branch can never crash (or inject into) the dashboard."""
+        now=self.clock(); per=self.meter(); branches={}
+        by_egress={}; by_state={}; committed=rolled=0
+        for name,b in self.branches.items():
+            by_egress[b.egress]=by_egress.get(b.egress,0)+1
+            by_state[b.state]=by_state.get(b.state,0)+1
+            steps=[]
+            for raw in (b.timeline if isinstance(b.timeline,list) else []):
+                if not isinstance(raw,dict): continue
+                step={"label":str(raw.get("label",""))[:200],
+                      "point":str(raw.get("point",""))[:200],
+                      "code":raw.get("code") if isinstance(raw.get("code"),int)
+                             and not isinstance(raw.get("code"),bool) else None,
+                      "committed":bool(raw.get("committed")),
+                      "rolled_back":bool(raw.get("rolled_back")),
+                      "error":bool(raw.get("error"))}
+                steps.append(step)
+                committed+=step["committed"]; rolled+=step["rolled_back"]
+            bundle=self.attestation(b)
+            branches[name]={**per[name],
+                "age_seconds":round(max(0.0,now-b.created_at),3),
+                "idle_seconds":round(max(0.0,now-b.last_activity),3),
+                "network":b.network_name,"timeline":steps,
+                "attestation":{"timeline_digest":bundle["timeline_digest"],
+                               "chain_verified":self.verify_attestation(bundle),
+                               "steps":len(steps)}}
+        summary=self.meter_summary()
+        return {"generated_at":round(time.time(),3),
+                "branch_count":summary["branch_count"],
+                "execs":summary["execs"],
+                "input_bytes":summary["input_bytes"],
+                "output_bytes":summary["output_bytes"],
+                "wall_seconds":summary["wall_seconds"],
+                "verified_count":sum(1 for b in self.branches.values() if b.verified),
+                "by_egress":by_egress,"by_state":by_state,
+                "timeline":{"committed":committed,"rolled_back":rolled,
+                            "steps":committed+rolled},
+                "branches":branches,
+                "events":self.events(since=max(0,getattr(self,"_event_seq",0)-100)),
+                "event_seq":getattr(self,"_event_seq",0),
+                "note":summary["note"]}
 
 
 @dataclass
@@ -656,7 +744,7 @@ class Branchbox(_Base):
                     devices=[self.client.machine.net(network, egress=value)],
                     wait=True, timeout=120)
                 branch=self._register(name, machine, point, label, ttl,
-                                      parent=parent)
+                                      parent=parent, egress_value=value)
                 made.append(branch); self._verify_branch(branch)
         except BaseException:
             for branch in made:
@@ -682,6 +770,7 @@ class Branchbox(_Base):
         if branch.state != "hibernated":
             self.client.machine.hibernate(branch.machine, wait=True)
             branch.state = "hibernated"
+            self._emit("branch.hibernated", branch.name, egress=branch.egress)
         return branch
 
     def wake(self, branch: Branch) -> Branch:
@@ -690,6 +779,7 @@ class Branchbox(_Base):
             self.client.machine.wake(branch.machine, wait=True)
             branch.state = "running"
             branch.last_activity = self.clock()
+            self._emit("branch.woken", branch.name, egress=branch.egress)
         return branch
 
     def hibernate_idle(self, idle_seconds: float,
@@ -731,7 +821,9 @@ class Branchbox(_Base):
         self._check_registered(branch)
         label, value = normalize_egress(egress, allow)
         self.client.machine.set_egress(branch.machine, "main", value)
-        branch.egress = label
+        old=branch.egress; branch.egress = label
+        branch.egress_value = value
+        self._emit("branch.egress_changed", branch.name, **{"from":old,"to":label})
         return branch
 
     def run(self, branch: Branch, command, **exec_kw) -> ExecResult:
@@ -772,7 +864,8 @@ class Branchbox(_Base):
         try:
             result=self.run(branch, command, **exec_kw)
         except BaseException:
-            fresh=self.rollback(point, name=branch.name, egress=branch.egress,
+            fresh=self.rollback(point, name=branch.name, egress=(branch.egress_value
+                        if branch.egress_value is not None else branch.egress),
                                 replace=branch)
             fresh.timeline=list(branch.timeline)+[{"label":label,"point":point.id,"code":None,"committed":False,"rolled_back":True,"error":True}]
             raise
@@ -782,7 +875,8 @@ class Branchbox(_Base):
         if committed:
             branch.timeline.append(step)
             return Transaction(branch,result,point,True,False,label)
-        fresh=self.rollback(point, name=branch.name, egress=branch.egress,
+        fresh=self.rollback(point, name=branch.name, egress=(branch.egress_value
+                        if branch.egress_value is not None else branch.egress),
                             replace=branch)
         fresh.timeline=list(branch.timeline)+[step]
         return Transaction(fresh,result,point,False,True,label)
@@ -795,7 +889,8 @@ class Branchbox(_Base):
             if not committed: raise ValueError(f"branch {branch.name} has no committed transactional step to rewind to")
             # point objects are caller-held; timeline stores ids only
             raise ValueError("pass the Point object to rewind to (timeline stores ids for attestation)")
-        fresh=self.rollback(point, name=branch.name, egress=branch.egress, replace=branch)
+        fresh=self.rollback(point, name=branch.name, egress=(branch.egress_value
+                        if branch.egress_value is not None else branch.egress), replace=branch)
         fresh.timeline=list(branch.timeline)+[{"label":"rewind","point":point.id,"code":None,"committed":True,"rolled_back":True}]
         return fresh
 
@@ -923,6 +1018,7 @@ class Branchbox(_Base):
                 pass  # already stopped; remove below is the real test
             self.client.machine.remove(branch.machine, disks="boot")
             del self.branches[branch.name]
+            self._emit("branch.discarded", branch.name, egress=branch.egress)
             return True
         finally:
             self._discarding.discard(branch.name)
@@ -968,6 +1064,10 @@ class Branchbox(_Base):
         fresh = self.fork(point, 1, prefix=name, egress=egress,
                           allow=allow, ttl=ttl)[0]
         if replace is not None and replace is not fresh:
+            # Re-normalizing raw allowlist rules labels them "custom";
+            # the replaced branch's preset identity is the truth.
+            fresh.egress = replace.egress
+            fresh.egress_value = replace.egress_value
             self.discard(replace, force=True)
         return fresh
 
@@ -1074,7 +1174,7 @@ class AsyncBranchbox(_Base):
                 devices=[self.client.machine.net(network, egress=value)],
                 wait=True, timeout=120)
             branch=self._register(name, machine, point, label, ttl,
-                                  parent=parent)
+                                  parent=parent, egress_value=value)
             # Track before verify: a verify failure must still clean up
             # the registered branch+machine, not leak them.
             created.append(branch)
@@ -1107,6 +1207,7 @@ class AsyncBranchbox(_Base):
         if branch.state != "hibernated":
             await self.client.machine.hibernate(branch.machine, wait=True)
             branch.state = "hibernated"
+            self._emit("branch.hibernated", branch.name, egress=branch.egress)
         return branch
 
     async def wake(self, branch: Branch) -> Branch:
@@ -1115,6 +1216,7 @@ class AsyncBranchbox(_Base):
             await self.client.machine.wake(branch.machine, wait=True)
             branch.state = "running"
             branch.last_activity = self.clock()
+            self._emit("branch.woken", branch.name, egress=branch.egress)
         return branch
 
     async def hibernate_idle(self, idle_seconds: float,
@@ -1150,7 +1252,9 @@ class AsyncBranchbox(_Base):
         self._check_registered(branch)
         label, value = normalize_egress(egress, allow)
         await self.client.machine.set_egress(branch.machine, "main", value)
-        branch.egress = label
+        old=branch.egress; branch.egress = label
+        branch.egress_value = value
+        self._emit("branch.egress_changed", branch.name, **{"from":old,"to":label})
         return branch
 
     async def run(self, branch: Branch, command, **exec_kw) -> ExecResult:
@@ -1185,7 +1289,8 @@ class AsyncBranchbox(_Base):
         try:
             result=await self.run(branch, command, **exec_kw)
         except BaseException:
-            fresh=await self.rollback(point, name=branch.name, egress=branch.egress, replace=branch)
+            fresh=await self.rollback(point, name=branch.name, egress=(branch.egress_value
+                        if branch.egress_value is not None else branch.egress), replace=branch)
             fresh.timeline=list(branch.timeline)+[{"label":label,"point":point.id,"code":None,"committed":False,"rolled_back":True,"error":True}]
             raise
         committed=result.code==0
@@ -1193,7 +1298,8 @@ class AsyncBranchbox(_Base):
         if committed:
             branch.timeline.append(step)
             return Transaction(branch,result,point,True,False,label)
-        fresh=await self.rollback(point, name=branch.name, egress=branch.egress, replace=branch)
+        fresh=await self.rollback(point, name=branch.name, egress=(branch.egress_value
+                        if branch.egress_value is not None else branch.egress), replace=branch)
         fresh.timeline=list(branch.timeline)+[step]
         return Transaction(fresh,result,point,False,True,label)
 
@@ -1307,6 +1413,7 @@ class AsyncBranchbox(_Base):
                 pass
             await self.client.machine.remove(branch.machine, disks="boot")
             del self.branches[branch.name]
+            self._emit("branch.discarded", branch.name, egress=branch.egress)
             return True
         finally:
             self._discarding.discard(branch.name)
@@ -1341,5 +1448,7 @@ class AsyncBranchbox(_Base):
         fresh = (await self.fork(point, 1, prefix=name, egress=egress,
                                  allow=allow, ttl=ttl))[0]
         if replace is not None and replace is not fresh:
+            fresh.egress = replace.egress
+            fresh.egress_value = replace.egress_value
             await self.discard(replace, force=True)
         return fresh

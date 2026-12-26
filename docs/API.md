@@ -54,6 +54,21 @@ over plaintext to a public endpoint warns loudly (use `https://name`).
 | `reap_expired(now=None)` | Discard every TTL-expired branch; returns reaped names. |
 | `get(name)` | Branch by name; `KeyError` lists known branches. |
 | `meter()` / `meter_summary()` | Per-branch local metering: execs, input/output bytes, wall seconds, egress, TTL left, last exit code. **Local bookkeeping, not cluster billing.** |
+| `events(since=0, limit=200)` | Bounded event journal (branch registered/discarded/hibernated/woken, egress changed, exec finished). Scalar detail only; commands and exec IO are never journalled. |
+| `dashboard_snapshot()` | One JSON-safe dict for the dashboard: metering + timeline + attestation chain status per branch, aggregates by egress/state, journal tail. Malformed timeline rows are coerced, never crash it. |
+
+## Dashboard server: `branchbox.server`
+
+`serve(box, host="127.0.0.1", port=8765, token=None)` — stdlib-only,
+read-only. Panels: KPI cards, SVG metrics charts (egress/state,
+execs/wall/output per branch), branch table, transactional timeline,
+attestation chain status, live SSE event stream. Routes: `/`,
+`/api/snapshot`, `/api/branches[/<name>]`, `/api/timeline`,
+`/api/attestation/<name>`, `/api/events?since=&limit=`,
+`/api/events/stream` (SSE, `Last-Event-ID` resume, `?once=1` drain),
+`/metrics` (Prometheus), `/healthz`. Non-loopback bind requires a
+bearer token (>=16 chars, header only); Host/Origin checks refuse
+DNS-rebinding reads; mutations return 405.
 
 ## Async: `AsyncBranchbox`
 
