@@ -129,7 +129,7 @@ class FileOutputRoute(unittest.TestCase):
             self.assertFalse(out.with_name(out.name + ".tmp").exists())
     def test_short_status_no_json_no_ids_no_secrets(self):
         line = mod.short_status(self.summary(), "abc123", "result.json")
-        self.assertTrue(line.startswith("BUG-HUNT-RESULT clean=true"))
+        self.assertTrue(line.startswith("BUG-HUNT-RESULT verdict=clean clean=true"))
         self.assertIn("sha256=abc123", line)
         for bad in ("{", "mch_x", "should-never-appear", "api_key"):
             self.assertNotIn(bad, line)
@@ -143,3 +143,21 @@ class FileOutputRoute(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ConclusiveTimeout(unittest.TestCase):
+    def test_normalize_endpoint_shapes(self):
+        self.assertEqual(mod.normalize_endpoint("http://10.0.0.1:8443/"), "10.0.0.1:8443")
+        self.assertEqual(mod.normalize_endpoint("10.0.0.1:8443/path"), "10.0.0.1:8443")
+        self.assertEqual(mod.normalize_endpoint("https://api.example.com/"), "https://api.example.com")
+    def test_failure_summary_conclusive_inconclusive(self):
+        s = mod.failure_summary("preflight", TimeoutError())
+        self.assertFalse(s["clean"]); self.assertEqual(s["violations"], [])
+        self.assertEqual(len(s["inconclusive"]), len(mod.CASES))
+        line = mod.short_status(s, "abc", "r.json")
+        self.assertIn("verdict=inconclusive", line); self.assertIn("reason=preflight", line)
+    def test_preflight_refused_fails_fast(self):
+        import time
+        t = time.monotonic()
+        with self.assertRaises(OSError):
+            mod.preflight("127.0.0.1:1", timeout=2)
+        self.assertLess(time.monotonic() - t, 5)

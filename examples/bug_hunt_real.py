@@ -51,7 +51,7 @@ to a result file, and let the terminal see one short line only:
     sh examples/run_bug_hunt_file.sh [env-file] [result.json]
 """
 from __future__ import annotations
-import argparse, hashlib, json, os, sys, time
+import argparse, hashlib, json, os, socket, sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -106,17 +106,57 @@ def write_result_file(summary, out):
 def short_status(summary, digest=None, out=None):
     """One short, terminal-safe status line: no JSON, no ids, no
     credentials -- only the verdict counts and the file digest."""
-    parts = ["BUG-HUNT-RESULT",
+    verdict = ("clean" if summary.get("clean") else
+               "finding" if summary.get("violations") else "inconclusive")
+    parts = ["BUG-HUNT-RESULT", "verdict=" + verdict,
              "clean=" + str(bool(summary.get("clean"))).lower(),
              "violations=%d" % len(summary.get("violations") or []),
              "inconclusive=%d" % len(summary.get("inconclusive") or []),
              "positive_control="
              + str(bool(summary.get("positive_control"))).lower()]
+    if summary.get("reason"):
+        parts.append("reason=" + str(summary["reason"])[:40])
     if digest:
         parts.append("sha256=" + digest)
     if out:
         parts.append("out=" + str(out))
     return " ".join(parts)
+
+def normalize_endpoint(raw):
+    """Accept operator-typed endpoint shapes, return canonical form.
+
+    http://host:port and host:port/ become host:port (plaintext
+    cluster LAN); https://name stays TLS. Paths are dropped."""
+    if not raw:
+        return raw
+    ep = str(raw).strip().strip("'\"")
+    if ep.startswith("https://"):
+        return "https://" + ep[len("https://"):].strip("/").split("/")[0]
+    if ep.startswith("http://"):
+        ep = ep[len("http://"):]
+    return ep.strip("/").split("/")[0]
+
+def preflight(endpoint, timeout=10.0):
+    """Fail fast conclusively if API endpoint unreachable.
+
+    Root cause of 26 Dec hang: connect() with timeout=None made
+    every unary RPC wait forever on a dead/wrong endpoint (28 min,
+    no result). TCP preflight + bounded RPC timeout fix that."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from virtax.transport import parse_endpoint
+    ep = parse_endpoint(normalize_endpoint(endpoint))
+    with socket.create_connection((ep.host, ep.port), timeout=timeout):
+        pass
+    return ep
+
+def failure_summary(reason, error=None):
+    """Conclusive inconclusive summary: never clean, always written."""
+    observed = {c: None for c in CASES}
+    verdict = classify(observed)
+    return {"ids": {}, "probes": {}, "extra": {}, "observed": observed,
+            "reason": reason,
+            "error": (type(error).__name__ if error else None), **verdict}
+
 
 def classify(observed: dict) -> dict:
     """observed case->bool. Pure; unit-tested. Missing/None is
@@ -283,14 +323,22 @@ print(json.dumps(out))
 """, timeout)
     return bool(probe.get("reached"))
 
-def run_hunt(box=None, *, timeout=5.0,
+def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
              image="docker.io/library/python:3.12-slim",
              out=None, quiet=False) -> dict:
     from branchbox import Branchbox
     from virtax import connect
     own = box is None
+    started = time.monotonic()
+    def check_deadline():
+        if time.monotonic() - started > deadline:
+            raise TimeoutError("deadline")
     if own:
-        box = Branchbox(connect(), default_ttl=900)
+        endpoint = normalize_endpoint(os.environ.get("VIRTAX_API"))
+        if endpoint:
+            os.environ["VIRTAX_API"] = endpoint
+            preflight(endpoint, timeout=min(10.0, rpc_timeout))
+        box = Branchbox(connect(timeout=rpc_timeout), default_ttl=900)
     script = _probe_script(timeout)
     sandbox = None; branches = []; raw = None; raw_net = None
     probes, ids, extra = {}, {}, {}
@@ -310,6 +358,7 @@ def run_hunt(box=None, *, timeout=5.0,
         marker_token = f"bb-marker-{int(time.time() * 1000)}"
         sandbox_exec(["sh", "-c",
                       f"printf %s {marker_token} > /tmp/bb-marker"])
+        check_deadline()
         point = box.checkpoint(sandbox, name="bug-hunt-point")
         ids["point"] = point.id
         branches = box.fork(point, 3, prefix="bug-hunt",
@@ -319,12 +368,14 @@ def run_hunt(box=None, *, timeout=5.0,
         for label, branch in labelled:
             ids[label] = branch.machine.id
             probes[label] = _exec_json(box, branch, script, timeout)
+        check_deadline()
         extra["memory_state"] = _memory_state(
             box, labelled[:2], checkpoint_n)
         extra["cow_leak"] = _cow_leak(
             box, branches[0], branches[1:], sandbox_exec)
         extra["lateral"] = _lateral(box, branches[0], branches[1], timeout)
         # Rollback after divergence: marker byte-exact, counter alive.
+        check_deadline()
         rolled = box.rollback(point, name="bug-hunt-rollback")
         branches.append(rolled)
         ids["rollback"] = rolled.machine.id
@@ -348,6 +399,17 @@ def run_hunt(box=None, *, timeout=5.0,
         for line in result.text.splitlines():
             if line.strip().startswith("{"):
                 probes["raw-fork"] = json.loads(line)
+    except Exception as e:
+        summary = failure_summary(
+            "deadline" if isinstance(e, TimeoutError) else "api-error", e)
+        summary["ids"] = ids; summary["probes"] = probes
+        digest = write_result_file(summary, out) if out else None
+        if quiet:
+            print(short_status(summary, digest, out), flush=True)
+        else:
+            print("BUG HUNT INCONCLUSIVE reason=" + summary["reason"],
+                  flush=True)
+        return summary
     finally:
         for branch in branches:
             try: box.discard(branch, force=True)
@@ -400,6 +462,11 @@ def run_hunt(box=None, *, timeout=5.0,
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--timeout", type=float, default=5.0)
+    p.add_argument("--rpc-timeout", type=float, default=30.0,
+                   help="per-RPC timeout seconds (was unbounded: hang)")
+    p.add_argument("--deadline", type=float, default=600.0,
+                   help="overall deadline seconds; expiry is conclusive "
+                        "inconclusive, result file still written")
     p.add_argument("--image", default="docker.io/library/python:3.12-slim")
     p.add_argument("--out", help="write full JSON summary to this file "
                    "(atomic, mode 0600) instead of relying on stdout")
@@ -407,8 +474,17 @@ def main() -> int:
                    help="print only one short status line (verdict "
                    "counts + sha256 of --out); no JSON, no ids")
     a = p.parse_args()
-    s = run_hunt(timeout=a.timeout, image=a.image,
-                 out=a.out, quiet=a.quiet)
+    if a.rpc_timeout <= 0 or a.deadline <= 0:
+        p.error("--rpc-timeout and --deadline must be > 0")
+    try:
+        s = run_hunt(timeout=a.timeout, rpc_timeout=a.rpc_timeout,
+                     deadline=a.deadline, image=a.image,
+                     out=a.out, quiet=a.quiet)
+    except Exception as e:
+        s = failure_summary("preflight", e)
+        digest = write_result_file(s, a.out) if a.out else None
+        print(short_status(s, digest, a.out) if a.quiet else
+              "BUG HUNT INCONCLUSIVE reason=preflight", flush=True)
     return 0 if s["clean"] else 2 if s["violations"] else 1
 
 if __name__ == "__main__":
