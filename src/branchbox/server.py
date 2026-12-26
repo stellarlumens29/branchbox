@@ -31,6 +31,8 @@ from __future__ import annotations
 import html
 import ipaddress
 import json
+import math
+import re
 import secrets
 import threading
 import time
@@ -43,12 +45,26 @@ STATE_COLORS = {"running": "#2e7d32", "hibernated": "#6a1b9a"}
 
 
 def _is_loopback(host):
-    if host in ("localhost",):
+    if not isinstance(host,str):
+        return False
+    if host.lower().rstrip(".") == "localhost":
         return True
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _num(value, default=0):
+    """Finite number or default: crafted/duck-typed snapshots must not
+    inject markup/metrics or crash rendering via numeric fields."""
+    if isinstance(value,bool) or not isinstance(value,(int,float)):
+        return default
+    return value if math.isfinite(value) else default
+
+
+def _int(value, default=0):
+    return int(_num(value, default))
 
 
 def _host_only(host_header):
@@ -68,16 +84,26 @@ def _coerce(snapshot):
     if "by_egress" in snapshot:
         return snapshot
     branches = {}
-    for n, m in snapshot["branches"].items():
-        branches[n] = {**m, "parent": m.get("parent"), "network": None,
-                       "age_seconds": 0, "idle_seconds": 0, "timeline": [],
-                       "attestation": {"timeline_digest": "0" * 64,
-                                       "chain_verified": True, "steps": 0}}
+    for n, m in (snapshot.get("branches") or {}).items():
+        m = m if isinstance(m, dict) else {}
+        branches[n] = {"execs": 0, "input_bytes": 0, "output_bytes": 0,
+                       "wall_seconds": 0, "egress": "off", "state": "running",
+                       "verified": False, "ttl_left": None,
+                       "last_code": None, **m,
+                       "parent": m.get("parent"), "network": m.get("network"),
+                       "age_seconds": _num(m.get("age_seconds")),
+                       "idle_seconds": _num(m.get("idle_seconds")),
+                       "timeline": m.get("timeline") or [],
+                       "attestation": m.get("attestation") or
+                       {"timeline_digest": "0" * 64,
+                        "chain_verified": True, "steps": 0}}
     by_egress, by_state = {}, {}
     for m in branches.values():
         by_egress[m["egress"]] = by_egress.get(m["egress"], 0) + 1
         by_state[m["state"]] = by_state.get(m["state"], 0) + 1
-    return {**snapshot, "branches": branches, "by_egress": by_egress,
+    return {"branch_count": len(branches), "execs": 0, "input_bytes": 0,
+            "output_bytes": 0, "wall_seconds": 0, **snapshot,
+            "branches": branches, "by_egress": by_egress,
             "by_state": by_state,
             "verified_count": sum(1 for m in branches.values()
                                   if m.get("verified")),
@@ -96,38 +122,41 @@ def prometheus(snapshot):
         if labels:
             lab = "{" + ",".join(
                 f'{k}="{_label(v)}"' for k, v in sorted(labels.items())) + "}"
-        lines.append(f"{name}{lab} {value}")
+        lines.append(f"{name}{lab} {_num(value)}")
 
     lines.append("# TYPE branchbox_branches gauge")
-    gauge("branchbox_branches", snapshot["branch_count"])
-    gauge("branchbox_branches_verified", snapshot["verified_count"])
-    for egress, n in sorted(snapshot["by_egress"].items()):
+    gauge("branchbox_branches", snapshot.get("branch_count", 0))
+    gauge("branchbox_branches_verified", snapshot.get("verified_count", 0))
+    for egress, n in sorted(snapshot["by_egress"].items(), key=lambda kv: str(kv[0])):
         gauge("branchbox_branches_by_egress", n, {"egress": egress})
-    for state, n in sorted(snapshot["by_state"].items()):
+    for state, n in sorted(snapshot["by_state"].items(), key=lambda kv: str(kv[0])):
         gauge("branchbox_branches_by_state", n, {"state": state})
     lines.append("# TYPE branchbox_execs_total counter")
-    gauge("branchbox_execs_total", snapshot["execs"])
-    gauge("branchbox_input_bytes_total", snapshot["input_bytes"])
-    gauge("branchbox_output_bytes_total", snapshot["output_bytes"])
-    gauge("branchbox_wall_seconds_total", snapshot["wall_seconds"])
-    gauge("branchbox_timeline_steps_total", snapshot["timeline"]["steps"])
+    gauge("branchbox_execs_total", snapshot.get("execs", 0))
+    gauge("branchbox_input_bytes_total", snapshot.get("input_bytes", 0))
+    gauge("branchbox_output_bytes_total", snapshot.get("output_bytes", 0))
+    gauge("branchbox_wall_seconds_total", snapshot.get("wall_seconds", 0))
+    timeline = snapshot.get("timeline") or {}
+    gauge("branchbox_timeline_steps_total", timeline.get("steps", 0))
     gauge("branchbox_timeline_committed_total",
-          snapshot["timeline"]["committed"])
+          timeline.get("committed", 0))
     gauge("branchbox_timeline_rolled_back_total",
-          snapshot["timeline"]["rolled_back"])
-    gauge("branchbox_events_total", snapshot["event_seq"])
+          timeline.get("rolled_back", 0))
+    gauge("branchbox_events_total", snapshot.get("event_seq", 0))
     for name, m in sorted(snapshot["branches"].items()):
-        base = {"branch": name, "egress": m["egress"], "state": m["state"]}
-        gauge("branchbox_branch_execs", m["execs"], base)
-        gauge("branchbox_branch_wall_seconds", m["wall_seconds"], base)
-        gauge("branchbox_branch_input_bytes", m["input_bytes"], base)
-        gauge("branchbox_branch_output_bytes", m["output_bytes"], base)
-        gauge("branchbox_branch_verified", 1 if m["verified"] else 0, base)
+        base = {"branch": name, "egress": m.get("egress", ""),
+                "state": m.get("state", "")}
+        gauge("branchbox_branch_execs", m.get("execs", 0), base)
+        gauge("branchbox_branch_wall_seconds", m.get("wall_seconds", 0), base)
+        gauge("branchbox_branch_input_bytes", m.get("input_bytes", 0), base)
+        gauge("branchbox_branch_output_bytes", m.get("output_bytes", 0), base)
+        gauge("branchbox_branch_verified", 1 if m.get("verified") else 0, base)
+        attest = m.get("attestation") or {}
         gauge("branchbox_branch_timeline_steps",
-              m["attestation"]["steps"], base)
+              attest.get("steps", 0), base)
         gauge("branchbox_branch_attestation_verified",
-              1 if m["attestation"]["chain_verified"] else 0, base)
-        if m["ttl_left"] is not None:
+              1 if attest.get("chain_verified") else 0, base)
+        if m.get("ttl_left") is not None:
             gauge("branchbox_branch_ttl_left_seconds", m["ttl_left"], base)
     return "\n".join(lines) + "\n"
 
@@ -135,7 +164,7 @@ def prometheus(snapshot):
 def _svg_bars(title, items, colors=None):
     """Horizontal bar chart; items = [(label, value)]. Values are
     numbers from metering; labels are escaped."""
-    items = [(str(k), float(v)) for k, v in items]
+    items = [(str(k), max(0.0, float(_num(v)))) for k, v in items]
     peak = max((v for _, v in items), default=0.0) or 1.0
     width, row_h = 520, 22
     height = max(row_h, row_h * len(items)) + 28
@@ -168,59 +197,64 @@ def dashboard_html(snapshot):
         f'<div class="v" id="kpi-{html.escape(k)}">{html.escape(str(v))}'
         f"</div></div>"
         for k, v in [
-            ("branches", snapshot["branch_count"]),
-            ("verified", snapshot["verified_count"]),
-            ("execs", snapshot["execs"]),
-            ("wall s", snapshot["wall_seconds"]),
-            ("in bytes", snapshot["input_bytes"]),
-            ("out bytes", snapshot["output_bytes"]),
-            ("committed", snapshot["timeline"]["committed"]),
-            ("rolled back", snapshot["timeline"]["rolled_back"]),
+            ("branches", _int(snapshot.get("branch_count"))),
+            ("verified", _int(snapshot.get("verified_count"))),
+            ("execs", _int(snapshot.get("execs"))),
+            ("wall s", _num(snapshot.get("wall_seconds"))),
+            ("in bytes", _int(snapshot.get("input_bytes"))),
+            ("out bytes", _int(snapshot.get("output_bytes"))),
+            ("committed", _int((snapshot.get("timeline") or {}).get("committed"))),
+            ("rolled back", _int((snapshot.get("timeline") or {}).get("rolled_back"))),
         ])
     charts = (
         _svg_bars("branches by egress",
-                  sorted(snapshot["by_egress"].items()), EGRESS_COLORS)
+                  sorted(snapshot["by_egress"].items(), key=lambda kv: str(kv[0])), EGRESS_COLORS)
         + _svg_bars("branches by state",
-                    sorted(snapshot["by_state"].items()), STATE_COLORS)
+                    sorted(snapshot["by_state"].items(), key=lambda kv: str(kv[0])), STATE_COLORS)
         + _svg_bars("execs per branch",
-                    [(n, m["execs"]) for n, m in sorted(branches.items())])
+                    [(n, m.get("execs", 0))
+                     for n, m in sorted(branches.items(), key=lambda kv: str(kv[0]))])
         + _svg_bars("wall seconds per branch",
-                    [(n, m["wall_seconds"])
-                     for n, m in sorted(branches.items())])
+                    [(n, m.get("wall_seconds", 0))
+                     for n, m in sorted(branches.items(), key=lambda kv: str(kv[0]))])
         + _svg_bars("output bytes per branch",
-                    [(n, m["output_bytes"])
-                     for n, m in sorted(branches.items())]))
+                    [(n, m.get("output_bytes", 0))
+                     for n, m in sorted(branches.items(), key=lambda kv: str(kv[0]))]))
     rows = "".join(
         "<tr>"
-        f"<td>{html.escape(n)}</td><td>{html.escape(m['state'])}</td>"
-        f"<td>{html.escape(m['egress'])}</td>"
-        f"<td>{html.escape(str(m['parent'] or '-'))}</td>"
-        f"<td>{html.escape(str(m['network'] or '-'))}</td>"
-        f"<td>{m['execs']}</td><td>{m['wall_seconds']}</td>"
-        f"<td>{m['input_bytes']}</td><td>{m['output_bytes']}</td>"
-        f"<td>{'yes' if m['verified'] else 'no'}</td>"
-        f"<td>{'-' if m['ttl_left'] is None else m['ttl_left']}</td>"
-        f"<td>{m['idle_seconds']}</td>"
-        f"<td>{'-' if m['last_code'] is None else m['last_code']}</td></tr>"
-        for n, m in sorted(branches.items()))
+        f"<td>{html.escape(str(n))}</td>"
+        f"<td>{html.escape(str(m.get('state', '')))}</td>"
+        f"<td>{html.escape(str(m.get('egress', '')))}</td>"
+        f"<td>{html.escape(str(m.get('parent') or '-'))}</td>"
+        f"<td>{html.escape(str(m.get('network') or '-'))}</td>"
+        f"<td>{_int(m.get('execs'))}</td><td>{_num(m.get('wall_seconds'))}</td>"
+        f"<td>{_int(m.get('input_bytes'))}</td>"
+        f"<td>{_int(m.get('output_bytes'))}</td>"
+        f"<td>{'yes' if m.get('verified') else 'no'}</td>"
+        f"<td>{'-' if m.get('ttl_left') is None else _num(m.get('ttl_left'))}</td>"
+        f"<td>{_num(m.get('idle_seconds'))}</td>"
+        f"<td>{'-' if m.get('last_code') is None else _int(m.get('last_code'))}</td></tr>"
+        for n, m in sorted(branches.items(), key=lambda kv: str(kv[0])))
     timeline_rows = "".join(
         "<tr>"
-        f"<td>{html.escape(n)}</td><td>{html.escape(s['label'])}</td>"
-        f"<td>{html.escape(s['point'])}</td>"
-        f"<td>{'-' if s['code'] is None else s['code']}</td>"
-        f"<td>{'committed' if s['committed'] else 'not committed'}"
-        f"{' · rolled back' if s['rolled_back'] else ''}"
-        f"{' · error' if s['error'] else ''}</td></tr>"
-        for n, m in sorted(branches.items()) for s in m["timeline"])
+        f"<td>{html.escape(str(n))}</td>"
+        f"<td>{html.escape(str(s.get('label', '')))}</td>"
+        f"<td>{html.escape(str(s.get('point', '')))}</td>"
+        f"<td>{'-' if s.get('code') is None else _int(s.get('code'))}</td>"
+        f"<td>{'committed' if s.get('committed') else 'not committed'}"
+        f"{' · rolled back' if s.get('rolled_back') else ''}"
+        f"{' · error' if s.get('error') else ''}</td></tr>"
+        for n, m in sorted(branches.items(), key=lambda kv: str(kv[0]))
+        for s in (m.get("timeline") or []) if isinstance(s, dict))
     attest_rows = "".join(
         "<tr>"
-        f"<td>{html.escape(n)}</td>"
-        f"<td>{html.escape(m['egress'])}</td>"
-        f"<td>{m['attestation']['steps']}</td>"
-        f"<td><code>{html.escape(m['attestation']['timeline_digest'][:16])}"
+        f"<td>{html.escape(str(n))}</td>"
+        f"<td>{html.escape(str(m.get('egress', '')))}</td>"
+        f"<td>{_int((m.get('attestation') or {}).get('steps'))}</td>"
+        f"<td><code>{html.escape(str((m.get('attestation') or {}).get('timeline_digest', ''))[:16])}"
         f"…</code></td>"
-        f"<td>{'chain verified' if m['attestation']['chain_verified'] else 'CHAIN BROKEN'}</td></tr>"
-        for n, m in sorted(branches.items()))
+        f"<td>{'chain verified' if (m.get('attestation') or {}).get('chain_verified') else 'CHAIN BROKEN'}</td></tr>"
+        for n, m in sorted(branches.items(), key=lambda kv: str(kv[0])))
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Branchbox dashboard</title><style>
@@ -310,10 +344,18 @@ def _snapshot(box):
 
 
 def make_server(box, host="127.0.0.1", port=0, token=None):
+    if not isinstance(host, str) or not host:
+        raise ValueError("host must be a non-empty string")
+    if isinstance(port, bool) or not isinstance(port, int) \
+            or not 0 <= port <= 65535:
+        raise ValueError("port must be an int in 0..65535")
     if not _is_loopback(host) and not token:
         raise ValueError("non-loopback dashboard bind requires token=")
-    if token is not None and (not isinstance(token, str) or len(token) < 16):
-        raise ValueError("token must be a string of at least 16 characters")
+    if token is not None and (not isinstance(token, str) or len(token) < 16
+                              or any(c.isspace() or ord(c) < 32
+                                     for c in token)):
+        raise ValueError("token must be a string of at least 16 characters "
+                         "without whitespace/control characters")
     stream_slots = threading.BoundedSemaphore(MAX_STREAM_CLIENTS)
     loopback_bind = _is_loopback(host)
 
@@ -360,12 +402,17 @@ def make_server(box, host="127.0.0.1", port=0, token=None):
             origin = self.headers.get("Origin")
             if origin:
                 ohost = urlsplit(origin).netloc
-                if ohost != host_hdr:
+                if ohost.lower() != host_hdr.lower():
                     self._json(403, {"error": "origin not allowed"})
                     return False
             if token:
+                # Compare as bytes: compare_digest(str, str) raises on
+                # non-ASCII, and a crafted Authorization header must be
+                # a clean 401, not a crashed handler thread.
                 auth = self.headers.get("Authorization", "")
-                if not secrets.compare_digest(auth, f"Bearer {token}"):
+                if not secrets.compare_digest(
+                        auth.encode("latin-1", "replace"),
+                        f"Bearer {token}".encode()):
                     self._json(401, {"error": "unauthorized"})
                     return False
             return True
@@ -374,10 +421,9 @@ def make_server(box, host="127.0.0.1", port=0, token=None):
             raw = query.get(name, [None])[0]
             if raw is None:
                 return default
-            try:
-                value = int(raw)
-            except (TypeError, ValueError):
+            if not re.fullmatch(r"-?[0-9]{1,18}", raw or ""):
                 return None
+            value = int(raw)
             return value if lo <= value <= hi else None
 
         def do_GET(self):
@@ -417,7 +463,7 @@ def make_server(box, host="127.0.0.1", port=0, token=None):
                     return self._json(200, box.meter_summary(), head=head)
                 if path == "/api/timeline":
                     steps = [{"branch": n, **s}
-                             for n, m in sorted(snapshot["branches"].items())
+                             for n, m in sorted(snapshot["branches"].items(), key=lambda kv: str(kv[0]))
                              for s in m["timeline"]]
                     return self._json(200, {"timeline": steps,
                                             "totals": snapshot["timeline"]},
@@ -459,7 +505,9 @@ def make_server(box, host="127.0.0.1", port=0, token=None):
                 return self._json(400, {"error": "bad since"})
             if since is None:
                 last = self.headers.get("Last-Event-ID", "")
-                since = int(last) if last.isdigit() else 0
+                if last and not re.fullmatch(r"[0-9]{1,18}", last):
+                    return self._json(400, {"error": "bad Last-Event-ID"})
+                since = int(last) if last else 0
             once = query.get("once", ["0"])[0] == "1"
             if not stream_slots.acquire(blocking=False):
                 return self._json(503, {"error": "too many stream clients"})
@@ -469,7 +517,10 @@ def make_server(box, host="127.0.0.1", port=0, token=None):
 
                 def emit(event):
                     payload = json.dumps(event, sort_keys=True)
-                    frame = (f"id: {event['seq']}\nevent: {event['kind']}\n"
+                    kind = re.sub(r"[^A-Za-z0-9_.-]", "_",
+                                  str(event.get("kind", "event")))[:64]
+                    frame = (f"id: {_int(event.get('seq'))}\n"
+                             f"event: {kind}\n"
                              f"data: {payload}\n\n")
                     self.wfile.write(frame.encode())
                     self.wfile.flush()
@@ -481,7 +532,7 @@ def make_server(box, host="127.0.0.1", port=0, token=None):
                               if hasattr(box, "events") else [])
                     for event in events:
                         emit(event)
-                        since = event["seq"]
+                        since = _int(event.get("seq"), since)
                     if once:
                         return
                     now = time.monotonic()
@@ -498,11 +549,17 @@ def make_server(box, host="127.0.0.1", port=0, token=None):
                 stream_slots.release()
 
         def _readonly(self):
+            if not self._guard():
+                return
+            body = b'{"error":"read-only"}'
             self.send_response(405)
             self.send_header("Allow", "GET, HEAD")
             self.send_header("Content-Type", "application/json")
-            body = b'{"error":"read-only"}'
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 

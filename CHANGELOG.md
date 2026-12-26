@@ -2,7 +2,22 @@
 
 ## 0.2.0 — audit hardening + competitor-gap features (unreleased)
 
-Security / correctness audit (two passes, every fix test-pinned):
+Security / correctness audit (three passes, every fix test-pinned):
+
+- Round 3 (213 tests): transactional rollback preserves branch
+  name/TTL/lineage/metering (a failed step no longer makes the branch
+  immortal or renames it branch-0-0-0...); per-branch networks are
+  named in the dashboard and removed on discard/fork-failure/sandbox
+  discard instead of leaking; attestation/dashboard survive malformed
+  timeline rows and `verify_attestation` never raises; dashboard
+  numeric fields cannot inject markup/metrics; non-ASCII
+  Authorization is a clean 401 (was a crashed handler), bad
+  Last-Event-ID is 400, read-only methods require auth; event-journal
+  seqs stay unique under parallel run_all; raw egress allow rules
+  without deny catch-alls are rejected as fail-open; CLI state
+  validates field types, persists timeline/egress/network, and is
+  saved after partial failures; malformed endpoints and int
+  exec/file/secret input raise clean errors instead of zero bytes.
 
 - Egress: actions/protocols canonicalised and validated at both the
   Branchbox and wire layers; split catch-all allow unions rejected

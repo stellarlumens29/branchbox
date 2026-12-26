@@ -14,7 +14,8 @@ from .anamespaces import (AsyncAccess, AsyncCertificates, AsyncCluster,
                           AsyncRegistryCredentials, AsyncSecrets,
                           AsyncUsageReports, AsyncZones)
 from .client import _as_bytes, _path_bytes
-from .convert import (block_device, create_machine_request, describing,
+from .convert import (block_device, bytes_in, create_machine_request,
+                      describing,
                       device_in, egress_in, enum_value, environment_in,
                       environment_out, matching, net_device, services_in,
                       services_out)
@@ -259,7 +260,7 @@ class AsyncMachineFs:
             raise
 
     async def write(self, machine, path, data, *, mode=None, user=None):
-        raw = data.encode() if isinstance(data, str) else bytes(data)
+        raw = bytes_in(data, "file data")
         start = {"machine": ref(machine), "path": _path_bytes(path),
                  "size": len(raw)}
         if mode is not None:
@@ -800,9 +801,7 @@ class AsyncMachines:
         async def requests():
             yield {"start": {"machine": ref(machine), "exec": exec_req}}
             if input is not None:
-                yield {"typed": {"bytes": input.encode()
-                                 if isinstance(input, str)
-                                 else bytes(input)}}
+                yield {"typed": {"bytes": bytes_in(input, "exec input")}}
             yield {"typed": {"end": True}}
 
         output, errors, code = [], [], 128

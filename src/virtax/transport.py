@@ -60,6 +60,9 @@ _LABEL = re.compile(r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$")
 
 
 def parse_endpoint(endpoint: str) -> Endpoint:
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        raise fail("invalid", "not-an-api",
+                   f"{endpoint!r} is not an API endpoint")
     if endpoint.startswith("https://"):
         host = endpoint[len("https://"):].rstrip("/")
         labels = host.rstrip(".").split(".")
@@ -80,12 +83,13 @@ def parse_endpoint(endpoint: str) -> Endpoint:
             raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
         host, rest = raw[1:end], raw[end + 1:]
         if rest:
-            if not rest.startswith(":") or not rest[1:].isdigit():
+            if not rest.startswith(":") or not re.fullmatch(
+                    r"[0-9]{1,5}", rest[1:]):
                 raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
             port = int(rest[1:])
     elif raw.count(":") == 1:                    # host:port
         host, _, port_s = raw.partition(":")
-        if not port_s.isdigit():
+        if not re.fullmatch(r"[0-9]{1,5}", port_s):
             raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
         port = int(port_s)
     # else: bare host, IPv4, or bare IPv6 (default port)

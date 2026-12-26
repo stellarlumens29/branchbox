@@ -49,8 +49,9 @@ over plaintext to a public endpoint warns loudly (use `https://name`).
 | `keep_winner(winner)` | Discard all other branches, clear winner TTL. All discards attempted even if one fails; failures raise together and those branches stay registered for retry. |
 | `review(left, right, root='/workspace')` | Diff `right` against reference `left` and bind both filesystems' exact fingerprints (path/type/size/sha256) into a `Review` digest a human can approve. |
 | `keep_approved(winner, review, approved_by=...)` | Human gate over `keep_winner`: winner must be the reviewed branch, unchanged since review (digest recomputed — same-path content swaps invalidate approval), approver must be named. |
-| `discard(branch, *, force=False)` | Stop + remove machine and boot disk. Idempotent: re-discard returns `False`. Unverified branches need `force=True`. |
-| `rollback(point, *, name="rollback", egress, allow, ttl, replace=None)` | Fresh branch from the point. With `replace`, the old branch is discarded only after the new one runs — a failed rollback leaves the old branch untouched. |
+| `discard(branch, *, force=False)` | Stop + remove machine, boot disk, and the branch's own per-branch network. Idempotent: re-discard returns `False`. Unverified branches need `force=True`. |
+| `discard_sandbox(machine)` | Remove a sandbox machine and its per-sandbox network (when this box created one). |
+| `rollback(point, *, name="rollback", egress, allow, ttl, replace=None)` | Fresh branch from the point. With `replace`, the old branch is discarded only after the new one runs — a failed rollback leaves the old branch untouched — and the fresh branch keeps the replaced branch's name (when `name` matches), TTL, lineage and metering. |
 | `reap_expired(now=None)` | Discard every TTL-expired branch; returns reaped names. |
 | `get(name)` | Branch by name; `KeyError` lists known branches. |
 | `meter()` / `meter_summary()` | Per-branch local metering: execs, input/output bytes, wall seconds, egress, TTL left, last exit code. **Local bookkeeping, not cluster billing.** |
@@ -90,7 +91,7 @@ Same surface with `await`. Differences worth knowing:
 | `"open"` | Everything out. |
 | `"allowlist"` + `allow=[...]` | Only the listed CIDRs. Entries: `"203.0.113.0/24"` (port 443), `("10.0.0.0/8", [53, (8000, 8100)])`, or `{"to": cidr, "ports": [...], "protocol": "tcp"\|"udp"}`. Deny rules are rejected here — pass raw rules for those. |
 | `True` / `False` | Raw bool passthrough (`open` / `off`). |
-| raw rule list | Canonicalised as `custom`; every rule needs explicit `action`, `to`, and ports. |
+| raw rule list | Canonicalised as `custom`; every rule needs explicit `action`, `to`, and ports. A list carrying `allow` rules must end with deny catch-alls for both families (allow rules alone do not close egress — measured on a real cluster); deny-only lists stay legal. |
 
 Invalid CIDRs, ports outside 1–65535, reversed port ranges, unknown
 protocols/actions/keys, empty rule lists, and allow unions that cover

@@ -13,7 +13,7 @@ import asyncio
 import queue
 import threading
 
-from .convert import enum_value
+from .convert import bytes_in, enum_value
 from .errors import fail
 from .ids import ref
 
@@ -21,7 +21,7 @@ _END = object()
 
 
 def _bytes(data) -> bytes:
-    return data.encode() if isinstance(data, str) else bytes(data)
+    return bytes_in(data, "stream data")
 
 
 def _chunk_bytes(item: dict) -> bytes:

@@ -1,6 +1,6 @@
 # Testing
 
-174 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
+213 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
 (`virtax.testing.InMemoryControl`) — no cluster, no network, no
 credentials. The suite runs in a few seconds.
 
@@ -23,6 +23,7 @@ anywhere Python ≥3.10 runs. (pytest discovers it too if you have it.)
 | `tests/test_edge_cases.py` | Egress validation forms (dict entries, port ranges, protocols, deny rejection), pure `compute_diff` (unknown/truncated/type-change), partial-failure cleanup for fork / keep_winner / rollback, metering byte counts (str + bytes input), CLI state-file guards, async failure paths (`return_exceptions`, expired reap). |
 | `tests/test_audit_fixes.py`, `tests/test_audit_hardening2.py`, `tests/test_audit_fixes2.py` | Audit regressions: egress costumes (capital/split/mapped/NAT64/empty), marker-verified forks, snapshot bounds/traversal/special files, exec caps, CLI state permissions, async fork leak. |
 | `tests/test_features.py` | Hibernate-while-deciding, pin, nested fork lineage, idle scale-to-zero, CLI review gate across processes, transport endpoint/plaintext guards. |
+| `tests/test_audit_fixes3.py` | Audit round 3 regressions: rollback identity/TTL/metering preservation, per-branch network lifecycle (named, removed on discard, no fork-failure leak), malformed attestation/dashboard input, non-ASCII auth header, event-journal seq race, raw-egress fail-open, CLI state validation/persistence, endpoint and bytes-input guards. |
 | `tests/test_prompt_injection.py` | Prompt-injection containment harness (`examples/prompt_injection_harness.py`): 8 poisoned fixtures (README/email/tool-output/webpage/calendar/code-comment/PDF/chat) fully obeyed inside egress-off and allowlist branches, 4 exfiltration channels each — nothing leaves the branch, diff exposes the attempt, rollback is byte-exact, canary stays only in its original file; legitimate control kept through the review gate; stale-review control rejected; negative controls (open egress leaks, allowlisted attacker is the documented limitation). See docs/PROMPT_INJECTION.md. |
 
 ## Prompt-injection containment harness

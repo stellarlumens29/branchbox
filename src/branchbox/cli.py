@@ -58,18 +58,45 @@ def _dump_fake(control) -> dict:
 
 
 def _load_fake(control, saved: dict) -> None:
+    if not isinstance(saved, dict):
+        raise SystemExit("state file fake_control is malformed")
+    for table in ("networks", "disks", "points", "machines",
+                  "files", "dirs", "point_files", "point_dirs"):
+        if saved.get(table) is not None \
+                and not isinstance(saved.get(table), dict):
+            raise SystemExit(f"state file fake_control.{table} is malformed")
+    for table in ("files", "point_files"):
+        for _mid, files in (saved.get(table) or {}).items():
+            if not isinstance(files, dict) or not all(
+                    isinstance(v, str) for v in files.values()):
+                raise SystemExit(
+                    f"state file fake_control.{table} is malformed")
+    for table in ("dirs", "point_dirs"):
+        for _mid, dirs in (saved.get(table) or {}).items():
+            if not isinstance(dirs, list) or not all(
+                    isinstance(v, str) for v in dirs):
+                raise SystemExit(
+                    f"state file fake_control.{table} is malformed")
     control.networks = saved.get("networks") or {}
     control.disks = saved.get("disks") or {}
     control.points = saved.get("points") or {}
     control.machines = saved.get("machines") or {}
-    control.files = {mid: {path: base64.b64decode(data)
-                           for path, data in files.items()}
-                     for mid, files in (saved.get("files") or {}).items()}
+    try:
+        control.files = {mid: {path: base64.b64decode(data, validate=True)
+                               for path, data in files.items()}
+                         for mid, files in (saved.get("files") or {}).items()}
+    except Exception:
+        raise SystemExit("state file fake_control.files is malformed")
     control.dirs = {mid: set(dirs)
                     for mid, dirs in (saved.get("dirs") or {}).items()}
-    control.point_files = {
-        pid: {path: base64.b64decode(data) for path, data in files.items()}
-        for pid, files in (saved.get("point_files") or {}).items()}
+    try:
+        control.point_files = {
+            pid: {path: base64.b64decode(data, validate=True)
+                  for path, data in files.items()}
+            for pid, files in (saved.get("point_files") or {}).items()}
+    except Exception:
+        raise SystemExit(
+            "state file fake_control.point_files is malformed")
     control.point_dirs = {pid: set(dirs) for pid, dirs
                           in (saved.get("point_dirs") or {}).items()}
     highest = 0
@@ -95,7 +122,12 @@ def _save_state(path: str, box, *, fake: bool, control=None,
             "input_bytes": b.input_bytes, "output_bytes": b.output_bytes,
             "wall_seconds": b.wall_seconds, "verified": b.verified,
             "marker_sha256": b.marker_sha256, "parent": b.parent,
-            "state": b.state, "last_activity": b.last_activity}
+            "state": b.state, "last_activity": b.last_activity,
+            "timeline": b.timeline if isinstance(b.timeline, list) else [],
+            "egress_value": b.egress_value
+            if isinstance(b.egress_value, (bool, list)) else None,
+            "network_name": b.network_name, "network_id": b.network_id,
+            "own_network": bool(b.own_network)}
             for name, b in box.branches.items()},
         "fake_control": _dump_fake(control) if fake and control else None,
     }
@@ -149,7 +181,12 @@ def _open_box(fake: bool, state: dict | None = None):
                 marker_sha256=saved.get("marker_sha256"),
                 parent=saved.get("parent"),
                 state=saved.get("state", "running"),
-                last_activity=saved.get("last_activity", 0.0))
+                last_activity=saved.get("last_activity", 0.0),
+                timeline=saved.get("timeline") or [],
+                egress_value=saved.get("egress_value"),
+                network_name=saved.get("network_name"),
+                network_id=saved.get("network_id"),
+                own_network=bool(saved.get("own_network")))
             if saved.get("marker_sha256"):
                 box._markers[saved["point_id"]] = saved["marker_sha256"]
     return client, box, control
@@ -167,6 +204,29 @@ def _load_state(path: str, fake: bool) -> dict:
                 or not isinstance(_saved.get("machine_id"), str) \
                 or not isinstance(_saved.get("point_id"), str):
             raise SystemExit(f"state file {path} has a malformed branch {_name!r}")
+        for _num in ("created_at", "expires_at", "execs", "input_bytes",
+                     "output_bytes", "wall_seconds", "last_activity"):
+            _v = _saved.get(_num)
+            if _v is not None and (isinstance(_v, bool)
+                                   or not isinstance(_v, (int, float))):
+                raise SystemExit(
+                    f"state file {path} branch {_name!r} has a "
+                    f"non-numeric {_num}")
+        for _str in ("egress", "marker_sha256", "parent", "state",
+                     "network_name", "network_id"):
+            _v = _saved.get(_str)
+            if _v is not None and not isinstance(_v, str):
+                raise SystemExit(
+                    f"state file {path} branch {_name!r} has a "
+                    f"non-string {_str}")
+        if _saved.get("timeline") is not None \
+                and not isinstance(_saved.get("timeline"), list):
+            raise SystemExit(
+                f"state file {path} branch {_name!r} has a bad timeline")
+        _ev = _saved.get("egress_value")
+        if _ev is not None and not isinstance(_ev, (bool, list)):
+            raise SystemExit(
+                f"state file {path} branch {_name!r} has a bad egress_value")
     if bool(state.get("fake")) != fake:
         raise SystemExit(
             f"state file {path} was made with "
@@ -235,6 +295,7 @@ def cmd_demo(args) -> int:
 def cmd_branch(args) -> int:
     print(FAKE_BANNER if args.fake else REAL_BANNER)
     client, box, control = _open_box(args.fake)
+    sandbox = None
     try:
         sandbox = box.sandbox(args.image, command=["sleep", "infinity"],
                               egress=args.egress, allow=args.allow)
@@ -259,8 +320,32 @@ def cmd_branch(args) -> int:
                   f"egress={branch.egress}")
         print(f"state saved to {args.state}")
         return 0
+    except BaseException:
+        for branch in list(box.branches.values()):
+            try:
+                box.discard(branch, force=True)
+            except Exception:
+                pass
+        if sandbox is not None:
+            try:
+                box.discard_sandbox(sandbox)
+            except Exception:
+                pass
+        raise
     finally:
         client.close()
+
+
+def _save_after(args, box, control, state, fn):
+    """Run fn, then persist state even when fn partially failed:
+    branches already discarded/run in the cluster (or fake control)
+    must not be resurrected by a stale state file on the next command."""
+    try:
+        return fn()
+    finally:
+        _save_state(args.state, box, fake=args.fake, control=control,
+                    sandbox_id=state.get("sandbox_id"),
+                    point_id=state.get("point_id"))
 
 
 def cmd_run(args) -> int:
@@ -279,18 +364,17 @@ def cmd_run(args) -> int:
                    else list(box.branches.values()))
         if not targets:
             raise SystemExit("no branches in state file")
-        results = box.run_all(targets, [command] * len(targets),
-                              parallel=True)
-        for branch, result in zip(targets, results):
-            print(f"run {branch.name} code={result.code} "
-                  f"out={result.text.strip()!r}")
-            if result.errors:
-                print(f"run {branch.name} err="
-                      f"{result.errors.decode(errors='replace').strip()!r}")
-        _save_state(args.state, box, fake=args.fake, control=control,
-                    sandbox_id=state.get("sandbox_id"),
-                    point_id=state.get("point_id"))
-        return 0 if all(r.code == 0 for r in results) else 1
+        def go():
+            results = box.run_all(targets, [command] * len(targets),
+                                  parallel=True)
+            for branch, result in zip(targets, results):
+                print(f"run {branch.name} code={result.code} "
+                      f"out={result.text.strip()!r}")
+                if result.errors:
+                    print(f"run {branch.name} err="
+                          f"{result.errors.decode(errors='replace').strip()!r}")
+            return 0 if all(r.code == 0 for r in results) else 1
+        return _save_after(args, box, control, state, go)
     finally:
         client.close()
 
@@ -316,13 +400,13 @@ def cmd_keep(args) -> int:
     try:
         # Do not trust the verified flag in the state file: re-check the
         # checkpoint marker in every branch before discarding any.
-        _reverify(box)
-        winner = box.keep_winner(box.get(args.winner))
-        _save_state(args.state, box, fake=args.fake, control=control,
-                    sandbox_id=state.get("sandbox_id"),
-                    point_id=state.get("point_id"))
-        print(f"winner {winner.name} kept; remaining={sorted(box.branches)}")
-        return 0
+        def go():
+            _reverify(box)
+            winner = box.keep_winner(box.get(args.winner))
+            print(f"winner {winner.name} kept; "
+                  f"remaining={sorted(box.branches)}")
+            return 0
+        return _save_after(args, box, control, state, go)
     finally:
         client.close()
 
@@ -340,11 +424,8 @@ def _state_cmd(args, fn) -> int:
     state = _load_state(args.state, args.fake)
     client, box, control = _open_box(args.fake, state)
     try:
-        result = fn(box, state)
-        _save_state(args.state, box, fake=args.fake, control=control,
-                    sandbox_id=state.get("sandbox_id"),
-                    point_id=state.get("point_id"))
-        return result
+        return _save_after(args, box, control, state,
+                           lambda: fn(box, state))
     finally:
         client.close()
 
@@ -545,7 +626,7 @@ def main(argv=None) -> int:
         print("error: --branches must be in 1..256", file=sys.stderr); return 2
     try:
         return args.func(args)
-    except (KeyError, ValueError, RuntimeError) as exc:
+    except (KeyError, ValueError, RuntimeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

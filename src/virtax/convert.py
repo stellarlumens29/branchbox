@@ -239,8 +239,19 @@ def password_in(password) -> dict:
     return {"secret": secret_ref_in(password)}
 
 
+def bytes_in(value, what="value") -> bytes:
+    """str/bytes-like -> bytes. An int must never silently become that
+    many zero bytes (bytes(5) == b'\\x00'*5) for exec input, file
+    contents or secret values."""
+    if isinstance(value, str):
+        return value.encode()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    raise ValueError(f"{what} must be str or bytes, not {type(value).__name__}")
+
+
 def secret_value_in(value) -> bytes:
-    return value.encode() if isinstance(value, str) else bytes(value)
+    return bytes_in(value, "secret value")
 
 
 def secrets_in(secrets) -> dict:

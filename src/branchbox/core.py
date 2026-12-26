@@ -100,6 +100,26 @@ def _reject_mapped_v4(network, action):
             and any(network.overlaps(space) for space in _EMBEDDED_V4):
         raise ValueError("egress allow rule covers IPv4-embedded space (::ffff:0:0/96 or 64:ff9b::/96); name the IPv4 range directly")
 
+def _reject_unclosed_allow(rules):
+    # Measured on a real cluster: allow rules alone do NOT close the
+    # rest. A raw list carrying allow rules but no full deny catch-all
+    # (both families, all ports, both protocols, after the last allow)
+    # is open egress wearing an allowlist costume -- same fail-open the
+    # empty-list and allowlist-preset guards already refuse. Deny-only
+    # lists stay legal (explicit open-minus-one-range).
+    if not any(r['action']=='allow' for r in rules): return
+    last_allow=max(i for i,r in enumerate(rules) if r['action']=='allow')
+    for family,to in ((4,'0.0.0.0/0'),(6,'::/0')):
+        closed=any(
+            r['action']=='deny' and r['to']==to and 'protocol' not in r
+            and _port_intervals(r['ports'])==[(1,65535)]
+            for r in rules[last_allow+1:])
+        if not closed:
+            raise ValueError(
+                "raw egress allow rules do not close egress by themselves; "
+                f"append a deny catch-all for {to} (all ports) after the "
+                "allow rules, or use egress='allowlist' with allow=[...]")
+
 def _canonical_rule(rule, *, allow_only=False):
     if not isinstance(rule,dict): raise ValueError(f"bad egress rule: {rule!r}")
     if set(rule)-{'action','to','ports','protocol'}: raise ValueError(f"unknown egress rule keys: {sorted(set(rule)-{'action','to','ports','protocol'})}")
@@ -178,6 +198,7 @@ def normalize_egress(egress="off", allow: Iterable | None = None):
         if len(egress) > 1024: raise ValueError("too many egress rules (max 1024)")
         rules = [_canonical_rule(rule) for rule in egress]
         _reject_split_catchall(rules)
+        _reject_unclosed_allow(rules)
         return "custom", rules
     if egress == "off":
         return "off", False
@@ -226,6 +247,8 @@ class Branch:
     last_activity: float = 0.0
     timeline: list = field(default_factory=list)  # transactional steps
     network_name: str | None = None
+    network_id: str | None = None
+    own_network: bool = False    # per-branch network: discard removes it
     egress_value: object = None  # wire value behind the egress label
 
     def expired(self, now: float) -> bool:
@@ -340,6 +363,10 @@ def _check_approval(winner, review, approved_by) -> None:
             f"review covers branch {review.right!r}, not "
             f"{winner.name!r}; refusing to keep an unreviewed branch")
 
+def _entry_mode(entry) -> int:
+    mode=getattr(entry,'mode',0)
+    return mode if isinstance(mode,int) and not isinstance(mode,bool) else 0
+
 def _entry_path(root: str, entry) -> str:
     path = entry.path or entry.name
     if not isinstance(path,str) or "\x00" in path: raise ValueError(f"bad snapshot entry path: {path!r}")
@@ -355,6 +382,12 @@ def _validate_ttl(ttl):
             or ttl!=ttl or ttl in (float('inf'),float('-inf')) or ttl<0):
         raise ValueError("ttl must be a finite number >= 0")
     return ttl
+
+def _validate_input(data):
+    if data is not None and not isinstance(
+            data,(str,bytes,bytearray,memoryview)):
+        raise ValueError("exec input must be str or bytes")
+    return data
 
 def _validate_command(command, *, allow_none=False):
     if command is None and allow_none: return None
@@ -404,6 +437,21 @@ class Transaction:
                 "rolled_back": self.rolled_back, "label": self.label,
                 "code": None if self.result is None else self.result.code}
 
+def _safe_step(step) -> dict:
+    """Timeline step as a JSON-safe dict for attestation hashing.
+    Normal steps pass through byte-identical (chain compatibility);
+    malformed steps (bytes, circular, NaN, non-dict) become a stable
+    placeholder so a corrupt branch cannot crash attestation/dashboard
+    or produce a non-serialisable bundle."""
+    if not isinstance(step,dict):
+        return {"invalid_step":type(step).__name__}
+    try:
+        json.dumps(step,sort_keys=True,allow_nan=False)
+        return dict(step)
+    except (TypeError,ValueError,RecursionError):
+        return {"invalid_step":"unserialisable",
+                "keys":sorted(str(k)[:64] for k in step)[:32]}
+
 class _Base:
     """Shared bookkeeping for sync and async Branchbox."""
 
@@ -416,6 +464,10 @@ class _Base:
         if not hasattr(self, "_discarding_set"): self._discarding_set=set()
         return self._discarding_set
     @property
+    def _sandbox_networks(self):
+        if not hasattr(self,"_sandbox_net_map"): self._sandbox_net_map={}
+        return self._sandbox_net_map
+    @property
     def _markers(self):
         if not hasattr(self, "_marker_map"): self._marker_map={}
         return self._marker_map
@@ -423,6 +475,12 @@ class _Base:
     def _event_log(self):
         if not hasattr(self, "_events"): self._events=[]; self._event_seq=0
         return self._events
+    @property
+    def _emit_lock(self):
+        lock=getattr(self,"_event_lock",None)
+        if lock is None:
+            lock=threading.Lock(); self._event_lock=lock
+        return lock
     def _emit(self, kind, branch_name=None, **detail):
         """Bounded local event journal for the dashboard live stream.
         Detail values are scalars only, strings truncated: exec input /
@@ -432,14 +490,15 @@ class _Base:
             if isinstance(v,bool) or v is None: clean[k]=v
             elif isinstance(v,(int,float)) and v==v and abs(v)!=float("inf"): clean[k]=v
             elif isinstance(v,str): clean[k]=v[:200]
-        self._event_seq=getattr(self,"_event_seq",0)+1
-        ev={"seq":self._event_seq,"kind":str(kind)[:64],
-            "branch":None if branch_name is None else str(branch_name)[:200],
-            "at":round(self.clock(),3),"wall":round(time.time(),3),
-            "detail":clean}
-        log=self._event_log; log.append(ev)
-        if len(log)>2000: del log[:len(log)-2000]
-        return ev
+        with self._emit_lock:
+            self._event_seq=getattr(self,"_event_seq",0)+1
+            ev={"seq":self._event_seq,"kind":str(kind)[:64],
+                "branch":None if branch_name is None else str(branch_name)[:200],
+                "at":round(self.clock(),3),"wall":round(time.time(),3),
+                "detail":clean}
+            log=self._event_log; log.append(ev)
+            if len(log)>2000: del log[:len(log)-2000]
+            return ev
     def events(self, since=0, limit=200):
         """Journal events with seq > since (oldest first, capped)."""
         if isinstance(since,bool) or not isinstance(since,int) or since<0:
@@ -447,8 +506,10 @@ class _Base:
         if isinstance(limit,bool) or not isinstance(limit,int) or limit<1:
             raise ValueError("limit must be an int >= 1")
         limit=min(limit,1000)
+        with self._emit_lock:
+            snapshot=list(self._event_log)
         return [dict(e,detail=dict(e["detail"]))
-                for e in self._event_log if e["seq"]>since][:limit]
+                for e in snapshot if e["seq"]>since][:limit]
     def _unique_name(self, wanted: str) -> str:
         if wanted not in self.branches:
             return wanted
@@ -458,13 +519,17 @@ class _Base:
         return f"{wanted}-{n}"
 
     def _register(self, name, machine, point, egress_label, ttl,
-                  parent=None, egress_value=None) -> Branch:
+                  parent=None, egress_value=None, network=None,
+                  own_network=False) -> Branch:
         now = self.clock()
         ttl = _validate_ttl(self.default_ttl if ttl is None else ttl)
         branch = Branch(name=name, machine=machine, point=point,
                         egress=egress_label, created_at=now,
                         expires_at=None if ttl is None else now + ttl,
                         parent=parent, last_activity=now,
+                        network_name=getattr(network,"name",None),
+                        network_id=getattr(network,"id",None),
+                        own_network=bool(own_network and network is not None),
                         egress_value=egress_value)
         self.branches[name] = branch
         self._emit("branch.registered", name, egress=egress_label,
@@ -506,8 +571,7 @@ class _Base:
         branch.last = result
         branch.last_activity = self.clock()
         self._emit("exec.finished", branch.name, code=result.code,
-                   egress=(branch.egress_value
-                        if branch.egress_value is not None else branch.egress), execs=branch.execs,
+                   egress=branch.egress, execs=branch.execs,
                    output_bytes=len(result.output)+len(result.errors),
                    wall_seconds=round(branch.wall_seconds,3))
         return result
@@ -532,10 +596,10 @@ class _Base:
         self._check_registered(branch)
         chain = "0"*64; steps=[]
         for step in (branch.timeline if isinstance(branch.timeline,list) else []):
-            if not isinstance(step,dict):
-                step={"invalid_step":type(step).__name__}
+            step=_safe_step(step)
             payload = json.dumps({"prev": chain, "step": step},
-                                 sort_keys=True, separators=(",",":"))
+                                 sort_keys=True, separators=(",",":"),
+                                 allow_nan=False)
             chain = hashlib.sha256(payload.encode()).hexdigest()
             steps.append({**step, "chain": chain})
         return {"branch": branch.name, "machine": branch.machine.id,
@@ -547,17 +611,23 @@ class _Base:
                 "timeline_digest": chain}
     @staticmethod
     def verify_attestation(bundle: dict) -> bool:
-        if not isinstance(bundle, dict): return False
-        timeline=bundle.get("timeline", [])
-        if not isinstance(timeline, list): return False
-        chain="0"*64
-        for step in timeline:
-            if not isinstance(step, dict): return False
-            raw={k:v for k,v in step.items() if k!="chain"}
-            payload=json.dumps({"prev":chain,"step":raw},sort_keys=True,separators=(",",":"))
-            chain=hashlib.sha256(payload.encode()).hexdigest()
-            if chain != step.get("chain"): return False
-        return chain == bundle.get("timeline_digest")
+        # A verifier must answer False on malformed bundles, never raise:
+        # bytes/circular/NaN steps are tamper-shaped input, not crashes.
+        try:
+            if not isinstance(bundle, dict): return False
+            timeline=bundle.get("timeline", [])
+            if not isinstance(timeline, list): return False
+            chain="0"*64
+            for step in timeline:
+                if not isinstance(step, dict): return False
+                raw={k:v for k,v in step.items() if k!="chain"}
+                payload=json.dumps({"prev":chain,"step":raw},sort_keys=True,
+                                   separators=(",",":"),allow_nan=False)
+                chain=hashlib.sha256(payload.encode()).hexdigest()
+                if chain != step.get("chain"): return False
+            return chain == bundle.get("timeline_digest")
+        except (TypeError,ValueError,RecursionError):
+            return False
     def meter(self) -> dict:
         """Per-branch local metering (not cluster billing)."""
         now = self.clock()
@@ -571,7 +641,7 @@ class _Base:
                        "ttl_left": (None if b.ttl_left(now) is None
                                     else round(b.ttl_left(now), 3)),
                        "last_code": None if b.last is None else b.last.code}
-                for name, b in self.branches.items()}
+                for name, b in list(self.branches.items())}
 
     def meter_summary(self) -> dict:
         per = self.meter()
@@ -593,8 +663,8 @@ class _Base:
         Malformed timeline rows are coerced to safe scalar fields so a
         corrupt branch can never crash (or inject into) the dashboard."""
         now=self.clock(); per=self.meter(); branches={}
-        by_egress={}; by_state={}; committed=rolled=0
-        for name,b in self.branches.items():
+        by_egress={}; by_state={}; committed=rolled=total_steps=0
+        for name,b in list(self.branches.items()):
             by_egress[b.egress]=by_egress.get(b.egress,0)+1
             by_state[b.state]=by_state.get(b.state,0)+1
             steps=[]
@@ -607,7 +677,7 @@ class _Base:
                       "committed":bool(raw.get("committed")),
                       "rolled_back":bool(raw.get("rolled_back")),
                       "error":bool(raw.get("error"))}
-                steps.append(step)
+                steps.append(step); total_steps+=1
                 committed+=step["committed"]; rolled+=step["rolled_back"]
             bundle=self.attestation(b)
             branches[name]={**per[name],
@@ -624,15 +694,45 @@ class _Base:
                 "input_bytes":summary["input_bytes"],
                 "output_bytes":summary["output_bytes"],
                 "wall_seconds":summary["wall_seconds"],
-                "verified_count":sum(1 for b in self.branches.values() if b.verified),
+                "verified_count":sum(1 for b in list(self.branches.values()) if b.verified),
                 "by_egress":by_egress,"by_state":by_state,
                 "timeline":{"committed":committed,"rolled_back":rolled,
-                            "steps":committed+rolled},
+                            "steps":total_steps},
                 "branches":branches,
                 "events":self.events(since=max(0,getattr(self,"_event_seq",0)-100)),
                 "event_seq":getattr(self,"_event_seq",0),
                 "note":summary["note"]}
 
+
+def _rollback_prefix(name):
+    if not isinstance(name,str) or not name or len(name)>128 \
+            or not all(c.isalnum() or c in '-_' for c in name) \
+            or not name[0].isalnum():
+        raise ValueError(f"bad rollback name: {name!r}")
+    return name[:64].rstrip("-_")
+
+def _adopt_replaced(fresh, replace, name, ttl):
+    """A rollback replacing a branch is the same logical branch on a
+    fresh machine: identity, TTL, lineage and metering carry over.
+    Without this a failed transactional step silently made the branch
+    immortal (TTL dropped), reset its metering, and renamed it
+    branch-0 -> branch-0-0 -> branch-0-0-0 ... until the prefix bound
+    broke rollback entirely."""
+    fresh.egress = replace.egress
+    fresh.egress_value = replace.egress_value
+    fresh.parent = replace.parent
+    fresh.created_at = replace.created_at
+    fresh.execs = replace.execs
+    fresh.input_bytes = replace.input_bytes
+    fresh.output_bytes = replace.output_bytes
+    fresh.wall_seconds = replace.wall_seconds
+    fresh.last = replace.last
+    fresh.last_activity = replace.last_activity
+    fresh.timeline = list(replace.timeline) \
+        if isinstance(replace.timeline,list) else []
+    if ttl is None:
+        fresh.expires_at = replace.expires_at
+    return fresh
 
 @dataclass
 class Branchbox(_Base):
@@ -644,6 +744,18 @@ class Branchbox(_Base):
     max_output_bytes: int = 16*1024*1024  # per-run exec output cap
     _network_lock: object = field(default_factory=threading.Lock,
                                   repr=False, compare=False)
+    # Eager (not lazy) so parallel run_all threads cannot race creating
+    # the lock/journal/marker containers themselves.
+    _event_lock: object = field(default_factory=threading.Lock,
+                                repr=False, compare=False)
+    _events: list = field(default_factory=list, repr=False, compare=False)
+    _event_seq: int = field(default=0, repr=False, compare=False)
+    _discarding_set: set = field(default_factory=set,
+                                 repr=False, compare=False)
+    _marker_map: dict = field(default_factory=dict,
+                              repr=False, compare=False)
+    _sandbox_net_map: dict = field(default_factory=dict,
+                                   repr=False, compare=False)
 
     # -- setup -----------------------------------------------------------
     def ensure_network(self, name: str = "branchbox"):
@@ -660,12 +772,36 @@ class Branchbox(_Base):
         label, value = normalize_egress(egress, allow)
         network = (self.client.network.create(name=f"branchbox-{name}-{secrets.token_hex(3)}")
                    if isolate else self.ensure_network())
-        image = self.client.image.oci(image_ref)
-        return self.client.machine.create(
-            from_=image, name=name, cpus=cpus, memory=memory,
-            command=command, args=args,
-            devices=[self.client.machine.net(network, egress=value)],
-            wait=True, timeout=120)
+        try:
+            image = self.client.image.oci(image_ref)
+            machine = self.client.machine.create(
+                from_=image, name=name, cpus=cpus, memory=memory,
+                command=command, args=args,
+                devices=[self.client.machine.net(network, egress=value)],
+                wait=True, timeout=120)
+        except BaseException:
+            if isolate:
+                try: self.client.network.remove(network)
+                except Exception: pass
+            raise
+        if isolate:
+            self._sandbox_networks[machine.id]=network.id
+        return machine
+
+    def discard_sandbox(self, machine) -> None:
+        """Remove a sandbox machine and its per-sandbox network (if
+        this box created one). Best-effort network cleanup after the
+        machine is gone, so sandboxes do not leak networks."""
+        try:
+            self.client.machine.stop(machine, force=True, wait=True)
+        except Exception:
+            pass
+        self.client.machine.remove(machine, disks="boot")
+        network_id=self._sandbox_networks.pop(
+            getattr(machine,"id",machine),None)
+        if network_id:
+            try: self.client.network.remove(network_id)
+            except Exception: pass
 
     def checkpoint(self, machine, *, name: str = "checkpoint") -> Point:
         token=secrets.token_hex(32).encode()
@@ -739,12 +875,20 @@ class Branchbox(_Base):
                 # default so branches cannot reach each other laterally.
                 network = shared or self.client.network.create(
                     name=f"branchbox-{name}-{secrets.token_hex(3)}")
-                machine = self.client.machine.create(
-                    from_=image, name=name,
-                    devices=[self.client.machine.net(network, egress=value)],
-                    wait=True, timeout=120)
+                try:
+                    machine = self.client.machine.create(
+                        from_=image, name=name,
+                        devices=[self.client.machine.net(network, egress=value)],
+                        wait=True, timeout=120)
+                except BaseException:
+                    if shared is None:
+                        try: self.client.network.remove(network)
+                        except Exception: pass
+                    raise
                 branch=self._register(name, machine, point, label, ttl,
-                                      parent=parent, egress_value=value)
+                                      parent=parent, egress_value=value,
+                                      network=network,
+                                      own_network=shared is None)
                 made.append(branch); self._verify_branch(branch)
         except BaseException:
             for branch in made:
@@ -787,7 +931,9 @@ class Branchbox(_Base):
         """Hibernate every running branch idle for >= idle_seconds."""
         if isinstance(idle_seconds, bool) \
                 or not isinstance(idle_seconds, (int, float)) \
-                or idle_seconds != idle_seconds or idle_seconds < 0:
+                or idle_seconds != idle_seconds \
+                or idle_seconds in (float("inf"),float("-inf")) \
+                or idle_seconds < 0:
             raise ValueError("idle_seconds must be a finite number >= 0")
         now = self.clock() if now is None else now
         done = []
@@ -804,7 +950,7 @@ class Branchbox(_Base):
         self._check_registered(branch); self.wake(branch)
         point = self.checkpoint(branch.machine,
                                 name=f"{branch.name}-checkpoint")
-        fork_kw.setdefault("prefix", f"{branch.name}-sub")
+        fork_kw.setdefault("prefix", f"{branch.name}-sub"[:64].rstrip("-_"))
         return self.fork(point, count, parent=branch.name, **fork_kw)
 
     def hold_for_review(self, left: Branch, right: Branch,
@@ -829,6 +975,7 @@ class Branchbox(_Base):
     def run(self, branch: Branch, command, **exec_kw) -> ExecResult:
         self._check_registered(branch); self._check_live(branch)
         command=_validate_command(command)
+        _validate_input(exec_kw.get("input"))
         exec_kw.setdefault("max_output_bytes", self.max_output_bytes)
         self.wake(branch)
         started = self.clock()
@@ -926,23 +1073,26 @@ class Branchbox(_Base):
                 if entry.is_symlink:
                     if files>=max_files: raise ValueError(f"snapshot over max_files={max_files} under {root}")
                     files+=1
-                    target=entry.symlink or ""; tsize=len(target.encode()); total+=tsize
+                    target=entry.symlink or ""
+                    if not isinstance(target,str): raise ValueError(f"bad symlink target: {path}")
+                    tsize=len(target.encode()); total+=tsize
                     if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
-                    out[path]=FileFingerprint(path,"symlink",tsize,hashlib.sha256(target.encode()).hexdigest(),False,getattr(entry,'mode',0) or 0); continue
+                    out[path]=FileFingerprint(path,"symlink",tsize,hashlib.sha256(target.encode()).hexdigest(),False,_entry_mode(entry)); continue
                 if entry.is_dir:
                     if path in queued_dirs or path in out: raise ValueError(f"duplicate/cyclic snapshot directory: {path}")
+                    if len(queued_dirs)>=max_dirs: raise ValueError(f"snapshot over max_dirs={max_dirs} under {root}")
                     queued_dirs.add(path)
-                    out[path]=FileFingerprint(path,"directory",0,None,False,getattr(entry,'mode',0) or 0)
+                    out[path]=FileFingerprint(path,"directory",0,None,False,_entry_mode(entry))
                     stack.append((path,depth+1)); continue
                 if files>=max_files: raise ValueError(f"snapshot over max_files={max_files} under {root}")
                 files+=1
                 if isinstance(entry.size,bool) or not isinstance(entry.size,int) or entry.size<0: raise ValueError(f"bad file size: {path}")
                 if entry.type!="file":
-                    out[path]=FileFingerprint(path,entry.type,entry.size,None,False,getattr(entry,'mode',0) or 0); continue
+                    out[path]=FileFingerprint(path,entry.type,entry.size,None,False,_entry_mode(entry)); continue
                 total+=entry.size
                 if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
                 if entry.size>max_hash_bytes:
-                    out[path]=FileFingerprint(path,entry.type,entry.size,None,True,getattr(entry,'mode',0) or 0); continue
+                    out[path]=FileFingerprint(path,entry.type,entry.size,None,True,_entry_mode(entry)); continue
                 h=hashlib.sha256(); actual=0
                 for chunk in self.client.machine.fs.read_stream(branch.machine,path):
                     if not isinstance(chunk,(bytes,bytearray)): raise ValueError(f"non-bytes chunk hashing {path}")
@@ -950,7 +1100,7 @@ class Branchbox(_Base):
                     if actual>entry.size or actual>max_hash_bytes: raise ValueError(f"file grew while hashing: {path}")
                     h.update(chunk)
                 if actual!=entry.size: raise ValueError(f"file size mismatch for {path}: listing {entry.size}, streamed {actual}")
-                out[path]=FileFingerprint(path,entry.type,actual,h.hexdigest(),False,getattr(entry,'mode',0) or 0)
+                out[path]=FileFingerprint(path,entry.type,actual,h.hexdigest(),False,_entry_mode(entry))
         return out
 
     def diff(self, left: Branch, right: Branch, root: str = "/workspace",
@@ -1018,6 +1168,9 @@ class Branchbox(_Base):
                 pass  # already stopped; remove below is the real test
             self.client.machine.remove(branch.machine, disks="boot")
             del self.branches[branch.name]
+            if branch.own_network and branch.network_id:
+                try: self.client.network.remove(branch.network_id)
+                except Exception: pass  # machine gone; network is orphan
             self._emit("branch.discarded", branch.name, egress=branch.egress)
             return True
         finally:
@@ -1049,10 +1202,10 @@ class Branchbox(_Base):
                 self.discard(branch)
             except Exception as exc:            # keep going, report all
                 errors.append(f"{branch.name}: {exc}")
-        winner.expires_at = None
         if errors:
             raise RuntimeError("keep_winner could not discard: "
                                + "; ".join(errors))
+        winner.expires_at = None
         return winner
 
     def rollback(self, point: Point, *, name: str = "rollback",
@@ -1061,14 +1214,15 @@ class Branchbox(_Base):
         """Start again from the point. With ``replace``, the old branch is
         discarded only after the new one is running, so a failed rollback
         leaves the old branch untouched."""
-        fresh = self.fork(point, 1, prefix=name, egress=egress,
-                          allow=allow, ttl=ttl)[0]
+        fresh = self.fork(point, 1, prefix=_rollback_prefix(name),
+                          egress=egress, allow=allow, ttl=ttl)[0]
         if replace is not None and replace is not fresh:
-            # Re-normalizing raw allowlist rules labels them "custom";
-            # the replaced branch's preset identity is the truth.
-            fresh.egress = replace.egress
-            fresh.egress_value = replace.egress_value
             self.discard(replace, force=True)
+            _adopt_replaced(fresh, replace, name, ttl)
+            if name == replace.name and fresh.name != name:
+                del self.branches[fresh.name]
+                fresh.name = name
+                self.branches[name] = fresh
         return fresh
 
 
@@ -1082,6 +1236,18 @@ class AsyncBranchbox(_Base):
     max_output_bytes: int = 16*1024*1024
     _network_lock: object = field(default_factory=asyncio.Lock,
                                   repr=False, compare=False)
+    # Eager (not lazy) so parallel run_all threads cannot race creating
+    # the lock/journal/marker containers themselves.
+    _event_lock: object = field(default_factory=threading.Lock,
+                                repr=False, compare=False)
+    _events: list = field(default_factory=list, repr=False, compare=False)
+    _event_seq: int = field(default=0, repr=False, compare=False)
+    _discarding_set: set = field(default_factory=set,
+                                 repr=False, compare=False)
+    _marker_map: dict = field(default_factory=dict,
+                              repr=False, compare=False)
+    _sandbox_net_map: dict = field(default_factory=dict,
+                                   repr=False, compare=False)
 
     async def ensure_network(self, name: str = "branchbox"):
         async with self._network_lock:
@@ -1097,12 +1263,33 @@ class AsyncBranchbox(_Base):
         network = (await self.client.network.create(
             name=f"branchbox-{name}-{secrets.token_hex(3)}")
             if isolate else await self.ensure_network())
-        image = await self.client.image.oci(image_ref)
-        return await self.client.machine.create(
-            from_=image, name=name, cpus=cpus, memory=memory,
-            command=command, args=args,
-            devices=[self.client.machine.net(network, egress=value)],
-            wait=True, timeout=120)
+        try:
+            image = await self.client.image.oci(image_ref)
+            machine = await self.client.machine.create(
+                from_=image, name=name, cpus=cpus, memory=memory,
+                command=command, args=args,
+                devices=[self.client.machine.net(network, egress=value)],
+                wait=True, timeout=120)
+        except BaseException:
+            if isolate:
+                try: await self.client.network.remove(network)
+                except Exception: pass
+            raise
+        if isolate:
+            self._sandbox_networks[machine.id]=network.id
+        return machine
+
+    async def discard_sandbox(self, machine) -> None:
+        try:
+            await self.client.machine.stop(machine, force=True, wait=True)
+        except Exception:
+            pass
+        await self.client.machine.remove(machine, disks="boot")
+        network_id=self._sandbox_networks.pop(
+            getattr(machine,"id",machine),None)
+        if network_id:
+            try: await self.client.network.remove(network_id)
+            except Exception: pass
 
     async def checkpoint(self, machine, *, name: str = "checkpoint") -> Point:
         token=secrets.token_hex(32).encode()
@@ -1169,12 +1356,20 @@ class AsyncBranchbox(_Base):
             image = await self.client.image.point(point)
             network = shared or await self.client.network.create(
                 name=f"branchbox-{name}-{secrets.token_hex(3)}")
-            machine = await self.client.machine.create(
-                from_=image, name=name,
-                devices=[self.client.machine.net(network, egress=value)],
-                wait=True, timeout=120)
+            try:
+                machine = await self.client.machine.create(
+                    from_=image, name=name,
+                    devices=[self.client.machine.net(network, egress=value)],
+                    wait=True, timeout=120)
+            except BaseException:
+                if shared is None:
+                    try: await self.client.network.remove(network)
+                    except Exception: pass
+                raise
             branch=self._register(name, machine, point, label, ttl,
-                                  parent=parent, egress_value=value)
+                                  parent=parent, egress_value=value,
+                                  network=network,
+                                  own_network=shared is None)
             # Track before verify: a verify failure must still clean up
             # the registered branch+machine, not leak them.
             created.append(branch)
@@ -1223,7 +1418,9 @@ class AsyncBranchbox(_Base):
                              now: float | None = None) -> list[str]:
         if isinstance(idle_seconds, bool) \
                 or not isinstance(idle_seconds, (int, float)) \
-                or idle_seconds != idle_seconds or idle_seconds < 0:
+                or idle_seconds != idle_seconds \
+                or idle_seconds in (float("inf"),float("-inf")) \
+                or idle_seconds < 0:
             raise ValueError("idle_seconds must be a finite number >= 0")
         now = self.clock() if now is None else now
         done = []
@@ -1238,7 +1435,7 @@ class AsyncBranchbox(_Base):
         self._check_registered(branch); await self.wake(branch)
         point = await self.checkpoint(branch.machine,
                                       name=f"{branch.name}-checkpoint")
-        fork_kw.setdefault("prefix", f"{branch.name}-sub")
+        fork_kw.setdefault("prefix", f"{branch.name}-sub"[:64].rstrip("-_"))
         return await self.fork(point, count, parent=branch.name, **fork_kw)
 
     async def hold_for_review(self, left: Branch, right: Branch,
@@ -1260,6 +1457,7 @@ class AsyncBranchbox(_Base):
     async def run(self, branch: Branch, command, **exec_kw) -> ExecResult:
         self._check_registered(branch); self._check_live(branch)
         command=_validate_command(command)
+        _validate_input(exec_kw.get("input"))
         exec_kw.setdefault("max_output_bytes", self.max_output_bytes)
         await self.wake(branch)
         started = self.clock()
@@ -1330,23 +1528,26 @@ class AsyncBranchbox(_Base):
                 if entry.is_symlink:
                     if files>=max_files: raise ValueError(f"snapshot over max_files={max_files} under {root}")
                     files+=1
-                    target=entry.symlink or ""; tsize=len(target.encode()); total+=tsize
+                    target=entry.symlink or ""
+                    if not isinstance(target,str): raise ValueError(f"bad symlink target: {path}")
+                    tsize=len(target.encode()); total+=tsize
                     if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
-                    out[path]=FileFingerprint(path,"symlink",tsize,hashlib.sha256(target.encode()).hexdigest(),False,getattr(entry,'mode',0) or 0); continue
+                    out[path]=FileFingerprint(path,"symlink",tsize,hashlib.sha256(target.encode()).hexdigest(),False,_entry_mode(entry)); continue
                 if entry.is_dir:
                     if path in queued_dirs or path in out: raise ValueError(f"duplicate/cyclic snapshot directory: {path}")
+                    if len(queued_dirs)>=max_dirs: raise ValueError(f"snapshot over max_dirs={max_dirs} under {root}")
                     queued_dirs.add(path)
-                    out[path]=FileFingerprint(path,"directory",0,None,False,getattr(entry,'mode',0) or 0)
+                    out[path]=FileFingerprint(path,"directory",0,None,False,_entry_mode(entry))
                     stack.append((path,depth+1)); continue
                 if files>=max_files: raise ValueError(f"snapshot over max_files={max_files} under {root}")
                 files+=1
                 if isinstance(entry.size,bool) or not isinstance(entry.size,int) or entry.size<0: raise ValueError(f"bad file size: {path}")
                 if entry.type!="file":
-                    out[path]=FileFingerprint(path,entry.type,entry.size,None,False,getattr(entry,'mode',0) or 0); continue
+                    out[path]=FileFingerprint(path,entry.type,entry.size,None,False,_entry_mode(entry)); continue
                 total+=entry.size
                 if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
                 if entry.size>max_hash_bytes:
-                    out[path]=FileFingerprint(path,entry.type,entry.size,None,True,getattr(entry,'mode',0) or 0); continue
+                    out[path]=FileFingerprint(path,entry.type,entry.size,None,True,_entry_mode(entry)); continue
                 h=hashlib.sha256(); actual=0
                 async for chunk in self.client.machine.fs.read_stream(branch.machine,path):
                     if not isinstance(chunk,(bytes,bytearray)): raise ValueError(f"non-bytes chunk hashing {path}")
@@ -1354,7 +1555,7 @@ class AsyncBranchbox(_Base):
                     if actual>entry.size or actual>max_hash_bytes: raise ValueError(f"file grew while hashing: {path}")
                     h.update(chunk)
                 if actual!=entry.size: raise ValueError(f"file size mismatch for {path}: listing {entry.size}, streamed {actual}")
-                out[path]=FileFingerprint(path,entry.type,actual,h.hexdigest(),False,getattr(entry,'mode',0) or 0)
+                out[path]=FileFingerprint(path,entry.type,actual,h.hexdigest(),False,_entry_mode(entry))
         return out
 
     async def diff(self, left: Branch, right: Branch,
@@ -1413,6 +1614,9 @@ class AsyncBranchbox(_Base):
                 pass
             await self.client.machine.remove(branch.machine, disks="boot")
             del self.branches[branch.name]
+            if branch.own_network and branch.network_id:
+                try: await self.client.network.remove(branch.network_id)
+                except Exception: pass
             self._emit("branch.discarded", branch.name, egress=branch.egress)
             return True
         finally:
@@ -1434,21 +1638,24 @@ class AsyncBranchbox(_Base):
         losers = [b for b in self.branches.values() if b is not winner]
         results = await asyncio.gather(
             *(self.discard(b) for b in losers), return_exceptions=True)
-        winner.expires_at = None
         errors = [f"{b.name}: {r}" for b, r in zip(losers, results)
                   if isinstance(r, BaseException)]
         if errors:
             raise RuntimeError("keep_winner could not discard: "
                                + "; ".join(errors))
+        winner.expires_at = None
         return winner
 
     async def rollback(self, point: Point, *, name: str = "rollback",
                        egress="off", allow=None, ttl: float | None = None,
                        replace: Branch | None = None) -> Branch:
-        fresh = (await self.fork(point, 1, prefix=name, egress=egress,
-                                 allow=allow, ttl=ttl))[0]
+        fresh = (await self.fork(point, 1, prefix=_rollback_prefix(name),
+                                 egress=egress, allow=allow, ttl=ttl))[0]
         if replace is not None and replace is not fresh:
-            fresh.egress = replace.egress
-            fresh.egress_value = replace.egress_value
             await self.discard(replace, force=True)
+            _adopt_replaced(fresh, replace, name, ttl)
+            if name == replace.name and fresh.name != name:
+                del self.branches[fresh.name]
+                fresh.name = name
+                self.branches[name] = fresh
         return fresh

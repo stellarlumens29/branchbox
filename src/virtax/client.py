@@ -10,8 +10,8 @@ import time
 from dataclasses import dataclass
 from typing import Iterable
 
-from .convert import (block_device, create_machine_request, describing,
-                      device_in, egress_in, enum_value, environment_in,
+from .convert import (block_device, bytes_in, create_machine_request,
+                      describing, device_in, egress_in, enum_value, environment_in,
                       environment_out, matching, net_device, services_in,
                       services_out)
 from .errors import VirtaxError, fail
@@ -28,7 +28,13 @@ from .transport import GrpcTransport, Transport, resolve_options
 
 
 def _path_bytes(path) -> bytes:
-    return path if isinstance(path, (bytes, bytearray)) else str(path).encode()
+    import os
+    if isinstance(path, (bytes, bytearray)):
+        return bytes(path)
+    if isinstance(path, (str, os.PathLike)):
+        return os.fsencode(path)
+    raise fail("invalid", "bad-path",
+               f"path must be str or bytes, not {type(path).__name__}")
 
 
 class Networks:
@@ -256,7 +262,7 @@ class MachineFs:
         return self.read(machine, path, **kw).decode()
 
     def write(self, machine, path, data, *, mode=None, user=None) -> FsEntry:
-        raw = data.encode() if isinstance(data, str) else bytes(data)
+        raw = bytes_in(data, "file data")
         start = {"machine": ref(machine), "path": _path_bytes(path),
                  "size": len(raw)}
         if mode is not None:
@@ -807,7 +813,7 @@ class Machines:
                                     "rows": terminal[1]}
         requests = [{"start": {"machine": ref(machine), "exec": exec_req}}]
         if input is not None:
-            data = input.encode() if isinstance(input, str) else bytes(input)
+            data = bytes_in(input, "exec input")
             requests.append({"typed": {"bytes": data}})
         requests.append({"typed": {"end": True}})
         output, errors, code = [], [], 128
