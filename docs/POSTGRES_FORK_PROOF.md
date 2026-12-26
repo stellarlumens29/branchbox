@@ -27,6 +27,10 @@ requires every leg exactly true:
 
 ## Run (real cluster)
 
+Or one command with the guest/host + eBPF legs:
+`python3 examples/live_proof_runner.py`
+(docs/LIVE_PROOF_RUNNER.md).
+
 ```sh
 VIRTAX_API=<cluster> VIRTAX_API_KEY=<key> \
   python3 examples/postgres_fork_live.py

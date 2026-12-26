@@ -1,7 +1,7 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (351 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   (368 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
    Layout + design rules: docs/TESTING.md.
 2. Prompt-injection harness (fake, no cluster):
    `PYTHONPATH=src python3 examples/prompt_injection_harness.py`
@@ -37,6 +37,10 @@
    `--confirm-attach` on a host (docs/EBPF_HOST_PROOF.md);
    live PG fork / eBPF host loading / guest-host slot still
    pending, labelled, never claimed from the local proof.
+   One command drives all three live legs with persistent
+   crane/registry (never /tmp) and short-line capture:
+   `python3 examples/live_proof_runner.py`
+   (docs/LIVE_PROOF_RUNNER.md).
 10. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
 
 Honest gaps: guest/host runtimes not yet proven in live service

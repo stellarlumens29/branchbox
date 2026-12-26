@@ -1,6 +1,6 @@
 # Testing
 
-270 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
+368 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
 (`virtax.testing.InMemoryControl`) — no cluster, no network, no
 credentials. The suite runs in a few seconds.
 
@@ -28,6 +28,7 @@ anywhere Python ≥3.10 runs. (pytest discovers it too if you have it.)
 | `tests/test_bug_hunt.py` | Bug-hunt classifier (19 cases: closed egress/CoW/lateral/direct-DNS/HTTPS/NTP vs point-semantics memory/rollback/fork-identity/point-immutable vs reachability controls; missing probe is inconclusive, never clean) plus fake-box helper tests for memory-state continuity/reset and CoW leak/no-leak. Real-cluster suite in `examples/bug_hunt_real.py`, docs/BUG_HUNT.md. |
 | `tests/test_transactional.py` | Transactional commit/rewind, egress preserved on rewind, attestation hash-chain tamper/reorder detection, async parity. |
 | `tests/test_dashboard_deep.py`, `tests/test_dashboard_containment.py` | Dashboard KPI/SVG/timeline/attestation/SSE/Prometheus, token/header-only auth, anti-DNS-rebinding, XSS escaping, mutation 405, slow-client drop. |
+| `tests/test_live_proof_runner.py` | One-command live proof runner (`examples/live_proof_runner.py`): tmp state/loopback/latest refused, crane migrated to persistent state and version-verified, registry started with persistent `--disk` and reused, cluster.toml block surgery tomllib-validated with backup, all legs short-line-only, eBPF dry-run never counts as live. |
 | `tests/test_guest_host_proof.py` | Guest/host live-slot proof (`examples/guest_host_live_slot.py`): pure verdict/parsing/whois/probe helpers plus the full client verifier against a fake client — every leg failing, cleanup failure failing the run, leaked-machine refusal. Live recipe in docs/GUEST_HOST_PROOF.md. |
 
 ## Prompt-injection containment harness

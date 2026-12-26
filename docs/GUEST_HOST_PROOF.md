@@ -14,6 +14,12 @@ operator-run verifier.
 
 ## Recipe (nested VM on boxd, virtax 0.1.21)
 
+One command for this plus the Postgres/eBPF legs, with
+persistent crane/registry and short-line capture:
+`python3 examples/live_proof_runner.py`
+(docs/LIVE_PROOF_RUNNER.md). The manual steps below are what
+it automates.
+
 1. Build the proof image — stock `python:3.12-slim` has neither
    the repo nor `grpcio`/`protobuf`, which is exactly why the
    26 Dec 2026 boxd run failed `guest_echo`/`host_probe`:

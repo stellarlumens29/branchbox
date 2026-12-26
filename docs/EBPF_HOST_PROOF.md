@@ -35,6 +35,11 @@ the result; failures are classified `stage:reason` tokens.
 
 ## Run
 
+Or one command with the guest/host + Postgres legs
+(`BRANCHBOX_EBPF_CONFIRM=1` attaches live, otherwise
+labelled dry-run): `python3 examples/live_proof_runner.py`
+(docs/LIVE_PROOF_RUNNER.md).
+
 Dry-run anywhere (no root, never attaches, never claims
 loading):
 

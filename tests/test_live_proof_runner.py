@@ -1,0 +1,365 @@
+"""One-command live proof runner: persistent registry/crane,
+cluster.toml surgery, short-line capture, honest aggregation.
+
+The failures this pins: crane + registry lived in /tmp and
+vanished on reboot, cluster.toml was hand-edited (lost quote),
+and guest/host + Postgres + eBPF were three commands with long
+JSON in the terminal. No cluster/network/root here: fake
+runner/opener/popen throughout.
+"""
+import importlib.util
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).parent.parent
+spec = importlib.util.spec_from_file_location(
+    "live_proof_runner", ROOT / "examples" / "live_proof_runner.py")
+runner_mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = runner_mod
+spec.loader.exec_module(runner_mod)
+
+
+def cfg_in(tmp, **kw):
+    cfg = runner_mod.Config(
+        state=pathlib.Path(tmp) / "state", **kw)
+    runner_mod.validate_config(cfg)
+    runner_mod.ensure_state(cfg)
+    return cfg
+
+
+class ConfigTests(unittest.TestCase):
+    def test_tmp_state_refused(self):
+        with self.assertRaises(ValueError):
+            runner_mod.validate_config(runner_mod.Config(
+                state=pathlib.Path("/tmp/branchbox-state")))
+
+    def test_loopback_registry_refused(self):
+        for registry in ("localhost:5000", "127.0.0.1:5000",
+                         "0.0.0.0:5000"):
+            with self.assertRaises(ValueError, msg=registry):
+                runner_mod.validate_config(runner_mod.Config(
+                    registry=registry,
+                    state=pathlib.Path.home() / "state"))
+
+    def test_latest_tag_refused(self):
+        with self.assertRaises(ValueError):
+            runner_mod.validate_config(runner_mod.Config(
+                tag="latest", state=pathlib.Path.home() / "state"))
+
+    def test_default_image_is_cluster_facing_tag8(self):
+        cfg = runner_mod.Config()
+        self.assertEqual(cfg.image,
+                         "10.0.2.15:5000/branchbox-proof:8")
+        self.assertNotIn("/tmp", str(cfg.state))
+
+
+class PersistentBinaryTests(unittest.TestCase):
+    def _fake_crane(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\necho crane-fake-1\n")
+        path.chmod(0o755)
+        return path
+
+    def test_tmp_crane_migrated_to_persistent_state(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            source = self._fake_crane(
+                pathlib.Path(tmp) / "download" / "crane")
+            calls = []
+
+            def fake_runner(argv, **kw):
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+            installed = runner_mod.resolve_binary(
+                "crane", cfg,
+                env={"BRANCHBOX_CRANE_BIN": str(source)},
+                which=lambda name: None, runner=fake_runner)
+            self.assertEqual(installed, cfg.state / "bin" / "crane")
+            self.assertTrue(os.access(installed, os.X_OK))
+            self.assertEqual(calls[0][1], "version")
+            # Second resolve reuses persistent copy, no re-verify.
+            again = runner_mod.resolve_binary(
+                "crane", cfg, env={}, which=lambda name: None,
+                runner=fake_runner)
+            self.assertEqual(again, installed)
+            self.assertEqual(len(calls), 1)
+
+    def test_broken_crane_copy_not_kept(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            source = self._fake_crane(pathlib.Path(tmp) / "crane")
+            with self.assertRaises(RuntimeError):
+                runner_mod.resolve_binary(
+                    "crane", cfg,
+                    env={"BRANCHBOX_CRANE_BIN": str(source)},
+                    which=lambda name: None,
+                    runner=lambda argv, **kw:
+                    subprocess.CompletedProcess(argv, 1, "", "bad"))
+            self.assertFalse((cfg.state / "bin" / "crane").exists())
+
+    def test_missing_crane_names_persistent_path(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            with self.assertRaises(RuntimeError) as caught:
+                runner_mod.resolve_binary(
+                    "crane", cfg, env={},
+                    which=lambda name: None)
+            self.assertIn(str(cfg.state / "bin" / "crane"),
+                          str(caught.exception))
+            self.assertIn("not /tmp", str(caught.exception))
+
+
+class RegistryTests(unittest.TestCase):
+    def test_starts_crane_with_persistent_disk(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            crane = cfg.state / "bin" / "crane"
+            crane.parent.mkdir(parents=True, exist_ok=True)
+            crane.write_text("#!/bin/sh\n")
+            crane.chmod(0o755)
+            health = iter([False, False, True])
+            started = {}
+
+            class FakeProc:
+                pid = 4242
+
+                def poll(self):
+                    return None
+
+            def fake_popen(argv, **kw):
+                started["argv"] = argv
+                started["kw"] = kw
+                return FakeProc()
+
+            state = runner_mod.ensure_registry(
+                cfg, crane,
+                opener=lambda url, timeout: (_ for _ in ()).throw(
+                    OSError("down")) if not next(health) else
+                _Healthy(),
+                popen=fake_popen, sleep=lambda s: None)
+            self.assertEqual(state, "started")
+            argv = started["argv"]
+            self.assertEqual(argv[1:3], ["registry", "serve"])
+            self.assertIn("0.0.0.0:5000", argv)
+            disk = argv[argv.index("--disk") + 1]
+            self.assertEqual(
+                disk, str(cfg.state / "registry-data"))
+            self.assertFalse(disk.startswith("/tmp/"))
+            self.assertTrue(started["kw"]["start_new_session"])
+            self.assertEqual(
+                (cfg.state / "registry.pid").read_text(), "4242")
+
+    def test_healthy_registry_reused_not_restarted(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            (cfg.state / "registry.pid").write_text(str(os.getpid()))
+            state = runner_mod.ensure_registry(
+                cfg, cfg.state / "bin" / "crane",
+                opener=lambda url, timeout: _Healthy(),
+                popen=lambda *a, **kw: self.fail("restarted"),
+                pid_checker=lambda pid, cfg: True)
+            self.assertEqual(state, "reused")
+
+    def test_healthy_external_registry_refused(self):
+        # The old hand-started in-memory registry answered /v2/
+        # like a persistent one until reboot ate the tags.
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            with self.assertRaises(RuntimeError):
+                runner_mod.ensure_registry(
+                    cfg, cfg.state / "bin" / "crane",
+                    opener=lambda url, timeout: _Healthy(),
+                    popen=lambda *a, **kw: self.fail("started"))
+
+
+class _Healthy:
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+CLUSTER = """# operator cluster
+[cluster]
+name = "nested"
+
+[[cluster.guest_services]]
+name = "metrics"
+image = "example.com/metrics:1"
+command = ["/metrics"]
+
+[[cluster.guest_services]]
+name = "branchbox-echo"
+image = "10.0.2.15:5000/branchbox-proof:7"
+command = ["/branchbox-service", "guest"]
+
+[[cluster.host_services]]
+name = "branchbox-whois"
+at = "10.64.0.10"
+image = "10.0.2.15:5000/branchbox-proof:7"
+command = ["/branchbox-service", "host"]
+"""
+
+
+class ClusterTomlTests(unittest.TestCase):
+    def test_replaces_only_branchbox_blocks(self):
+        rendered = runner_mod.render_cluster_toml(
+            CLUSTER, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn('name = "metrics"', rendered)
+        self.assertNotIn("branchbox-proof:7", rendered)
+        self.assertEqual(rendered.count("branchbox-proof:8"), 2)
+        self.assertEqual(rendered.count('name = "branchbox-echo"'), 1)
+        self.assertEqual(
+            rendered.count('name = "branchbox-whois"'), 1)
+
+    def test_malformed_toml_refused(self):
+        broken = CLUSTER.replace(
+            'image = "10.0.2.15:5000/branchbox-proof:7"',
+            'image = 10.0.2.15:5000/branchbox-proof:7"', 1)
+        with self.assertRaises(Exception):
+            runner_mod.render_cluster_toml(
+                broken, "10.0.2.15:5000/branchbox-proof:8")
+
+    def test_apply_backs_up_and_replaces_atomically(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            toml = pathlib.Path(tmp) / "cluster.toml"
+            toml.write_text(CLUSTER)
+            cfg.cluster_toml = toml
+            runner_mod.apply_cluster_toml(cfg)
+            self.assertIn("branchbox-proof:8", toml.read_text())
+            backup = cfg.state / "cluster.toml.bak"
+            self.assertEqual(backup.read_text(), CLUSTER)
+            self.assertEqual(
+                oct(backup.stat().st_mode)[-3:], "600")
+            self.assertFalse(
+                list(pathlib.Path(tmp).glob("cluster.toml.tmp-*")))
+
+
+class RunAllTests(unittest.TestCase):
+    def _run(self, tmp, *, ebpf_confirm=True, fail_leg=None):
+        cfg = cfg_in(tmp, ebpf_confirm=ebpf_confirm)
+        toml = pathlib.Path(tmp) / "cluster.toml"
+        toml.write_text(CLUSTER)
+        cfg.cluster_toml = toml
+        for name in ("crane", "virtax-install"):
+            binary = cfg.state / "bin" / name
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o755)
+        (cfg.state / "registry.pid").write_text(str(os.getpid()))
+        seen = []
+
+        def fake_runner(argv, **kw):
+            seen.append((argv, kw.get("env") or {}))
+            joined = " ".join(str(part) for part in argv)
+            if "push_proof_image" in joined:
+                out = ("noise\nPROOF-IMAGE-RESULT "
+                       "image=x manifest=ok blobs=11\n")
+                return subprocess.CompletedProcess(argv, 0, out, "")
+            if "virtax-install" in joined:
+                return subprocess.CompletedProcess(
+                    argv, 0, "long up log\n", "")
+            if "guest_host_live_slot" in joined:
+                passed = fail_leg != "guest-host"
+                out = ("BRANCHBOX-PROOF-RESULT "
+                       f"passed={str(passed).lower()} "
+                       "failed=none cleanup=true\n"
+                       "GUEST-HOST-PROOF {\"long\": true}\n")
+                return subprocess.CompletedProcess(
+                    argv, 0 if passed else 1, out, "")
+            if "postgres_fork_live" in joined:
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    "POSTGRES-FORK-RESULT passed=true "
+                    "failed=none cleanup=true\n", "")
+            if "ebpf_host_load_proof" in joined:
+                dry = "--dry-run" in argv
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    "EBPF-LOAD-RESULT passed=true "
+                    f"dry_run={str(dry).lower()} failed=none "
+                    "cleanup=true\n", "")
+            raise AssertionError(joined)
+
+        lines = []
+        original = runner_mod._pid_is_registry
+        runner_mod._pid_is_registry = lambda pid, cfg: True
+        try:
+            code = runner_mod.run_all(
+            cfg, env={"VIRTAX_API_KEY": "secret-value"},
+            runner=fake_runner,
+            opener=lambda url, timeout: _Healthy(),
+                which=lambda name: None, out=lines.append)
+        finally:
+            runner_mod._pid_is_registry = original
+        return cfg, code, lines, seen
+
+    def test_one_command_all_legs_short_lines_only(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg, code, lines, seen = self._run(tmp)
+            self.assertEqual(code, 0, lines)
+            self.assertEqual(len(lines), 7, lines)
+            prefixes = [line.split(" ")[0] for line in lines]
+            self.assertEqual(prefixes, [
+                "REGISTRY-RESULT", "PROOF-IMAGE-RESULT",
+                "CLUSTER-RESULT", "BRANCHBOX-PROOF-RESULT",
+                "POSTGRES-FORK-RESULT", "EBPF-LOAD-RESULT",
+                "LIVE-PROOF-RESULT"])
+            joined = "\n".join(lines)
+            self.assertNotIn("long", joined)
+            self.assertNotIn("secret-value", joined)
+            self.assertIn("passed=true", lines[-1])
+            self.assertIn("sha256=", lines[-1])
+            results = list((cfg.state / "results").glob("*.txt"))
+            self.assertEqual(len(results), 1)
+            self.assertEqual(
+                oct(results[0].stat().st_mode)[-3:], "600")
+            # eBPF live leg confirmed, guest image exact ref.
+            ebpf = [argv for argv, _ in seen
+                    if any("ebpf_host" in str(p) for p in argv)][0]
+            self.assertIn("--confirm-attach", ebpf)
+            guest_env = [env for argv, env in seen
+                         if any("guest_host" in str(p)
+                                for p in argv)][0]
+            self.assertEqual(
+                guest_env["BRANCHBOX_PROOF_IMAGE"],
+                "10.0.2.15:5000/branchbox-proof:8")
+            self.assertNotIn("PROOF_REGISTRY_PASSWORD", guest_env)
+
+    def test_ebpf_dry_run_never_counts_as_live_pass(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            _, code, lines, _ = self._run(tmp, ebpf_confirm=False)
+            self.assertEqual(code, 1)
+            self.assertIn("dry_run=true", lines[5])
+            self.assertIn("passed=false", lines[-1])
+            self.assertIn("ebpf=false", lines[-1])
+
+    def test_failed_leg_fails_whole_run_others_still_run(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            _, code, lines, _ = self._run(tmp, fail_leg="guest-host")
+            self.assertEqual(code, 1)
+            self.assertIn("guest_host=false", lines[-1])
+            self.assertIn("postgres=true", lines[-1])
+            self.assertIn("ebpf=true", lines[-1])
+
+    def test_missing_short_line_synthesized_fail_closed(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            line, code, ok = runner_mod.run_leg(
+                "guest-host", ["true"], "BRANCHBOX-PROOF-RESULT",
+                cfg, {}, runner=lambda argv, **kw:
+                subprocess.CompletedProcess(argv, 0, "noise\n", ""))
+            self.assertFalse(ok)
+            self.assertIn("reason=guest-host:no-short-line", line)
+
+
+if __name__ == "__main__":
+    unittest.main()
