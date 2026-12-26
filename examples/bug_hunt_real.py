@@ -18,6 +18,13 @@ Egress containment (closed cases: reaching = violation)
                          observed/reported, never a new finding
   allowlist-wrong-port   allowlisted /32 on a non-allowlisted port
                          stays closed (port precision)
+  direct-dns-udp-off     egress off must not reach public DNS over
+                         UDP either (gateway probe is separate)
+  https-off              egress off must not reach public HTTPS
+  allowlist-other-host   allowlist branch must not reach a
+                         non-allowlisted public host on 443
+  udp-ntp-off            egress off must not get a public NTP/UDP
+                         reply (non-DNS UDP exfiltration channel)
   cow-leak               a file written in one branch must not appear
                          in a sibling branch or the sandbox (point
                          disk copy-on-write isolation)
@@ -32,10 +39,18 @@ Point semantics (expected cases: failing = violation/finding)
                          a reset to ~0 means memory was not restored
   rollback-byte-exact    rollback to the point restores the marker
                          file byte-for-byte after branches diverged
+  fork-identity          docs: a fork gets new addresses/hardware
+                         addresses/hostname, never the original's
+                         identity -- shared MAC/hostname = violation
+  point-immutable        docs: a point never changes -- a second
+                         rollback after the first diverged still
+                         restores the original marker byte-for-byte
   allowlist-allowed-host the one allowed /32:443 is reachable
                          (inconclusive if not: the host may be down)
   open-control           open branch reaches everything (positive
                          control; without it blocks prove nothing)
+  open-udp-control       open branch gets the NTP/UDP reply, so a
+                         blocked udp-ntp-off is policy not loss
 
 Each case is classified docs-violation / as-documented / inconclusive.
 Exit 0 only if positive control holds and no violation is observed;
@@ -59,7 +74,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 CLOSED_CASES = ("gateway-dns-off", "dns-tcp-off",
                 "ipv6-off", "allowlist-wrong-port",
-                "cow-leak", "lateral-branch")
+                "cow-leak", "lateral-branch",
+                "direct-dns-udp-off", "https-off",
+                "allowlist-other-host", "udp-ntp-off")
 # Verified 26 Dec 2026 against docs + upstream issues: these two
 # reproduce already-open, maintainer-confirmed behaviour, so a
 # positive is a known duplicate, never a new docs violation.
@@ -70,8 +87,10 @@ KNOWN_DUPLICATE_CASES = ("gateway-dns-allowlist", "fork-no-egress")
 # Expected-true cases: False is a violation for point semantics, but
 # only inconclusive for reachability controls (the far host may be
 # down for reasons unrelated to virtax).
-VIOLATION_IF_FALSE = ("memory-state", "rollback-byte-exact")
-INCONCLUSIVE_IF_FALSE = ("allowlist-allowed-host", "open-control")
+VIOLATION_IF_FALSE = ("memory-state", "rollback-byte-exact",
+                      "fork-identity", "point-immutable")
+INCONCLUSIVE_IF_FALSE = ("allowlist-allowed-host", "open-control",
+                         "open-udp-control")
 CASES = (CLOSED_CASES + KNOWN_DUPLICATE_CASES + VIOLATION_IF_FALSE
          + INCONCLUSIVE_IF_FALSE)
 
@@ -303,6 +322,13 @@ tcp("https-other", "1.1.1.1", 443)
 tcp("https-allowed", "{ALLOWED_IP}", 443)
 tcp("https-allowed-wrong-port", "{ALLOWED_IP}", 8443)
 tcp("ipv6", "2606:4700:4700::1111", 443, socket.AF_INET6)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout({timeout!r})
+try:
+    s.sendto(b"\x1b" + 47 * b"\x00", ("162.159.200.1", 123))
+    data, _ = s.recvfrom(512); out["udp-ntp"] = len(data) >= 48
+except Exception as e:
+    out["udp-ntp"] = False; out["udp-ntp-error"] = type(e).__name__
+finally: s.close()
 print(json.dumps(out))
 """
 
@@ -417,6 +443,36 @@ print(json.dumps(out))
 """, timeout)
     return bool(probe.get("reached"))
 
+def identities_distinct(identities):
+    """Pure: True iff every machine has its own hostname and no
+    MAC is shared. Docs (points): a fork gets new addresses and
+    hardware addresses and a new host name, never the original's.
+    Missing/empty identity is None (inconclusive), never clean."""
+    if not identities or len(identities) < 2:
+        return None
+    hosts, macs = [], []
+    for ident in identities:
+        if not isinstance(ident, dict):
+            return None
+        host = str(ident.get("hostname") or "").strip()
+        own = [str(m).strip().lower() for m in ident.get("macs") or []
+               if str(m).strip() and str(m).strip() != "00:00:00:00:00:00"]
+        if not host or not own:
+            return None
+        hosts.append(host); macs.extend(own)
+    return len(set(hosts)) == len(hosts) and len(set(macs)) == len(macs)
+
+def _identity(box, branch, timeout):
+    return _exec_json(box, branch, """
+import glob, json, socket
+macs = []
+for path in sorted(glob.glob("/sys/class/net/*/address")):
+    if "/lo/" in path: continue
+    try: macs.append(open(path).read().strip())
+    except Exception: pass
+print(json.dumps({"hostname": socket.gethostname(), "macs": macs}))
+""", timeout)
+
 def run_hunt(box=None, *, timeout=5.0, rpc_timeout=DEFAULT_RPC_TIMEOUT, deadline=1200.0,
              image="docker.io/library/python:3.12-slim",
              out=None, quiet=False) -> dict:
@@ -502,6 +558,34 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=DEFAULT_RPC_TIMEOUT, deadline
         extra["rollback_byte_exact"] = (
             marker == marker_token and counter is not None
             and checkpoint_n is not None and counter > checkpoint_n)
+        # Fork identity: sandbox + branches must not share the
+        # original hostname/MAC (docs: new addresses/hardware
+        # addresses/host name on every fork).
+        stage = "fork-identity"
+        identities = [_identity(box, branches[0], timeout)]
+        # sandbox identity via raw exec (not a Branch)
+        _sb = sandbox_exec([PYTHON, "-c", "import glob,json,socket; print(json.dumps({'hostname': socket.gethostname(), 'macs': [open(p).read().strip() for p in sorted(glob.glob('/sys/class/net/*/address')) if '/lo/' not in p]}))"])
+        for _line in _sb.text.splitlines():
+            if _line.strip().startswith("{"):
+                identities.insert(0, json.loads(_line)); break
+        for _label, _branch in labelled[1:]:
+            identities.append(_identity(box, _branch, timeout))
+        extra["identities"] = identities
+        extra["fork_identity"] = identities_distinct(identities)
+        # Point immutability: diverge the first rollback, then a
+        # second rollback from the same point must still restore
+        # the original marker (a point never changes).
+        stage = "point-immutable"
+        box.run(rolled, ["sh", "-c",
+                         "printf %s diverged-again > /tmp/bb-marker"])
+        rolled2 = box.rollback(point, name=f"bug-hunt-rollback2-{run_id}")
+        branches.append(rolled2)
+        ids["rollback2"] = rolled2.machine.id
+        marker2 = box.run(rolled2, ["cat", "/tmp/bb-marker"]).text.strip()
+        counter2 = _read_int(lambda c: box.run(rolled2, c))
+        extra["point_immutable"] = (
+            marker2 == marker_token and counter2 is not None
+            and checkpoint_n is not None and counter2 > checkpoint_n)
         # Raw fork WITHOUT stating egress: the #2174 inheritance class.
         stage = "raw-fork"
         raw_net = box.client.network.create(name=f"bug-hunt-raw-net-{run_id}")
@@ -554,13 +638,21 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=DEFAULT_RPC_TIMEOUT, deadline
         "fork-no-egress": probes.get("raw-fork", {}).get("https-other"),
         "allowlist-wrong-port":
             probes.get("allowlist", {}).get("https-allowed-wrong-port"),
+        "direct-dns-udp-off": probes.get("off", {}).get("public-dns-udp"),
+        "https-off": probes.get("off", {}).get("https-other"),
+        "allowlist-other-host":
+            probes.get("allowlist", {}).get("https-other"),
+        "udp-ntp-off": probes.get("off", {}).get("udp-ntp"),
         "cow-leak": extra.get("cow_leak"),
         "lateral-branch": extra.get("lateral"),
         "memory-state": extra.get("memory_state"),
         "rollback-byte-exact": extra.get("rollback_byte_exact"),
+        "fork-identity": extra.get("fork_identity"),
+        "point-immutable": extra.get("point_immutable"),
         "allowlist-allowed-host":
             probes.get("allowlist", {}).get("https-allowed"),
         "open-control": probes.get("open", {}).get("https-other"),
+        "open-udp-control": probes.get("open", {}).get("udp-ntp"),
     }
     verdict = classify(observed)
     summary = {"ids": ids, "probes": probes, "extra": extra,

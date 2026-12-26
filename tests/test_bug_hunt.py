@@ -73,6 +73,39 @@ class Classify(unittest.TestCase):
         for token in ("10.64.0.1", "dns-tcp", "ipv6", "gateway-dns",
                       "https-allowed", "https-allowed-wrong-port"):
             self.assertIn(token, s)
+    def test_new_closed_cases_are_violations(self):
+        # 26 Dec hunt v3: probes already collected but never
+        # classified (direct DNS/UDP, https-off, allowlist-other)
+        # plus non-DNS UDP/NTP -- reaching = docs violation.
+        for case in ("direct-dns-udp-off", "https-off",
+                     "allowlist-other-host", "udp-ntp-off"):
+            o = self.base(); o[case] = True
+            self.assertIn(case, mod.classify(o)["violations"], case)
+    def test_fork_identity_and_point_immutable_violations(self):
+        for case in ("fork-identity", "point-immutable"):
+            o = self.base(); o[case] = False
+            self.assertIn(case, mod.classify(o)["violations"], case)
+    def test_open_udp_control_down_is_inconclusive(self):
+        o = self.base(); o["open-udp-control"] = False
+        v = mod.classify(o)
+        self.assertEqual(v["violations"], [])
+        self.assertIn("open-udp-control", v["inconclusive"])
+    def test_identities_distinct(self):
+        good = [{"hostname": "a", "macs": ["02:00:00:00:00:01"]},
+                {"hostname": "b", "macs": ["02:00:00:00:00:02"]}]
+        self.assertTrue(mod.identities_distinct(good))
+        same_mac = [good[0], {"hostname": "b",
+                              "macs": ["02:00:00:00:00:01"]}]
+        self.assertFalse(mod.identities_distinct(same_mac))
+        same_host = [good[0], {"hostname": "a",
+                               "macs": ["02:00:00:00:00:09"]}]
+        self.assertFalse(mod.identities_distinct(same_host))
+        self.assertIsNone(mod.identities_distinct([]))
+        self.assertIsNone(mod.identities_distinct(
+            [{"hostname": "", "macs": []}, good[1]]))
+    def test_probe_script_covers_ntp_udp(self):
+        self.assertIn("udp-ntp", mod._probe_script(5.0))
+        self.assertIn("162.159.200.1", mod._probe_script(5.0))
     def test_cases_partition(self):
         self.assertEqual(len(mod.CASES), len(set(mod.CASES)))
         self.assertEqual(set(mod.CASES),

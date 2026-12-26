@@ -1,7 +1,7 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (297 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   (302 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
    Layout + design rules: docs/TESTING.md.
 2. Prompt-injection harness (fake, no cluster):
    `PYTHONPATH=src python3 examples/prompt_injection_harness.py`
@@ -12,12 +12,14 @@
    (commit, rewind on failure/exception, egress preserved,
    hash-chain tamper detection, async parity).
 5. Positioning vs field incl. same-name entry: docs/POSITIONING.md.
-6. Bug hunt (12 cases incl. memory-state continuity, CoW leak,
-   lateral branch, rollback byte-exact; fork-no-egress #2174 and
+6. Bug hunt (19 cases incl. memory-state continuity, CoW leak,
+   lateral branch, rollback byte-exact, fork-identity,
+   point-immutable, direct-DNS/UDP, HTTPS-off, NTP/UDP; fork-no-egress #2174 and
    gateway-DNS-allowlist #2092 verified 26 Dec as known duplicates
    reported separately, gateway probe parses rcode/ancount so
    documented NXDOMAIN is not a false finding):
-   docs/BUG_HUNT.md; real-cluster run pending, no new bug claimed.
+   docs/BUG_HUNT.md; first real run 26 Dec reproduced only the
+   known duplicates, v3 cases await rerun, no new bug claimed.
 7. Guest/host live-slot proof package: docs/GUEST_HOST_PROOF.md
    (verifier unit-tested, live slot run pending — labelled).
 8. Upstream findings, honestly framed (documented default-allow
@@ -27,8 +29,8 @@
 
 Honest gaps: guest/host runtimes not yet proven in live service
 slots (unix-socket round-trip proven, live slot not yet); bug-hunt
-suite not yet run on a real cluster (instrument + classifier proven,
-no upstream bug claimed from it); PyPI `branchbox` 0.2.0 live
+v3 cases not yet rerun on a real cluster (first run reproduced
+only known duplicates #2174/#2092, no new bug claimed); PyPI `branchbox` 0.2.0 live
 (pip install branchbox); metering is local
 bookkeeping, not cluster billing; the official virtax Python SDK
 now exists, so Branchbox's claim is the sandbox/containment layer
