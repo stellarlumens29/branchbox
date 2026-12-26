@@ -7,59 +7,275 @@ Three modes, one file (so a service image needs only this + the SDK):
   host    run by the worker as a host service; host_service_runtime()
           answers HTTP /whois?address=... on its listen address.
   client  run anywhere with VIRTAX_API/VIRTAX_API_KEY: verify the
-          cluster lists both services, attach the guest service to a
-          fresh machine, call its raw method through Inside.Call, and
-          probe the host service address from inside the machine.
-          Prints GUEST-HOST-PROOF JSON; exit 0 only if every leg
-          passes with exact replies.
+          cluster lists both services (guest with its declared hooks,
+          host at the configured address), attach the guest service to
+          a fresh machine, call its raw method through Inside.Call and
+          require the exact reply, then probe the host service from
+          inside the machine for the machine's own address and require
+          who_is to name that very machine. The machine is always
+          stopped, removed, and confirmed gone.
 
-Cluster config (see docs/GUEST_HOST_PROOF.md for the full recipe):
+The client is fail-closed: it prints exactly one GUEST-HOST-PROOF
+JSON line, and exits 0 only when every leg -- guest_listed,
+host_listed, guest_echo, host_probe, cleanup -- is exactly True.
+Any leg failing, raising, or timing out exits 1 with the partial
+JSON (failed_legs + per-leg errors); bad mode/config exits 2.
+No silent pass, and a leaked proof machine fails the run even when
+both services answered.
 
-  [[cluster.guest_services]]
-  name = "branchbox-echo"
-  image = "python:3.12-slim"
-  command = ["python3", "/opt/branchbox/examples/guest_host_live_slot.py", "guest"]
-  hooks = ["before-capture", "after-start-from-point", "after-wake"]
-
-  [[cluster.host_services]]
-  name = "branchbox-whois"
-  at = "10.64.0.10"
-  image = "python:3.12-slim"
-  command = ["python3", "/opt/branchbox/examples/guest_host_live_slot.py", "host"]
+Client knobs (environment): BRANCHBOX_HOST_AT (host service IP or
+IP:port, default 10.64.0.10), BRANCHBOX_PROOF_IMAGE,
+BRANCHBOX_PROOF_TIMEOUT (overall seconds, default 420),
+BRANCHBOX_PROOF_RPC_TIMEOUT (per-RPC seconds, default 30),
+BRANCHBOX_PROOF_READY_TIMEOUT (guest/host readiness window seconds,
+default 60). Cluster config: see docs/GUEST_HOST_PROOF.md.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import os
 import sys
+import time
+from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 GUEST_NAME = "branchbox-echo"
 HOST_NAME = "branchbox-whois"
-HOST_AT = os.environ.get("BRANCHBOX_HOST_AT", "10.64.0.10")
+DEFAULT_HOST_AT = "10.64.0.10"
 METHOD = "/branchbox.v1.Echo/Ping"
 PING = b"branchbox-ping"
 PONG = b"branchbox-pong:branchbox-ping"
+HOOKS = ("before-capture", "after-start-from-point", "after-wake")
+MACHINE_NAME = "branchbox-guest-host-proof"
+LEGS = ("guest_listed", "host_listed", "guest_echo", "host_probe",
+        "cleanup")
+MODES = ("guest", "host", "client")
+
+
+# -- pure helpers (unit-tested in tests/test_guest_host_proof.py) ----
+
+def evaluate(result: dict) -> dict:
+    """Verdict for a proof result dict. Pure; fail-closed.
+
+    A leg passes only when it is exactly True -- missing, None, or
+    merely truthy values fail, so a half-filled result can never
+    read as a pass.
+    """
+    failed = [leg for leg in LEGS if result.get(leg) is not True]
+    return {"passed": not failed, "failed_legs": failed}
+
+
+def parse_mode(argv) -> tuple[str, list]:
+    """(mode, rest) for argv. Empty argv means client (the operator
+    leg); an unknown first word is an error, never a silent client
+    run against a real cluster. The client takes no arguments --
+    its knobs are environment variables -- so extras are errors too.
+    Guest/host pass their rest through untouched (socket path /
+    --listen=... belong to the runtimes)."""
+    argv = list(argv)
+    if not argv:
+        return "client", []
+    mode, rest = argv[0], argv[1:]
+    if mode not in MODES:
+        raise ValueError(
+            f"unknown mode {mode!r}; expected one of {MODES}")
+    if mode == "client" and rest:
+        raise ValueError(
+            f"client takes no arguments (got {rest!r}); "
+            "configure it via BRANCHBOX_* environment variables")
+    return mode, rest
+
+
+def parse_host_at(value: str) -> tuple[str, int]:
+    """Validate a host-service address: an IP literal, optionally
+    IP:port (default port 80). Hostnames and anything that could
+    break out of the in-machine probe script are rejected."""
+    text = (value or "").strip()
+    host, sep, port_text = text.rpartition(":")
+    if not sep:
+        host, port_text = text, "80"
+    try:
+        ip = ipaddress.IPv4Address(host)
+        port = int(port_text)
+    except ValueError:
+        raise ValueError(
+            f"host address must be an IP or IP:port, got {value!r}"
+        ) from None
+    if not 1 <= port <= 65535:
+        raise ValueError(f"host port out of range in {value!r}")
+    return str(ip), port
+
+
+def parse_listen(listen: str) -> tuple[str, int]:
+    """(bind host, port) for the host runtime's --listen= value.
+    A bare host binds port 80; an empty host binds 0.0.0.0; a
+    non-numeric or out-of-range port is an error, not a guess."""
+    text = (listen or "").strip()
+    if not text:
+        raise ValueError("empty listen address")
+    if text.startswith("["):  # [::1]:8080
+        host, _, rest = text[1:].partition("]")
+        port_text = rest[1:] if rest.startswith(":") else "80"
+        if rest and not rest.startswith(":"):
+            raise ValueError(f"bad listen address {listen!r}")
+    else:
+        host, sep, port_text = text.rpartition(":")
+        if not sep:
+            host, port_text = text, "80"
+    try:
+        port = int(port_text)
+    except ValueError:
+        raise ValueError(
+            f"listen port is not a number in {listen!r}") from None
+    if not 1 <= port <= 65535:
+        raise ValueError(f"listen port out of range in {listen!r}")
+    return host or "0.0.0.0", port
+
+
+def proof_settings(env=None) -> dict:
+    """Validated client settings from the environment. Pure.
+    Raises ValueError on anything unusable -- the client reports
+    that as a config error (exit 2) instead of running half-set."""
+    env = os.environ if env is None else env
+
+    def seconds(name, default):
+        raw = env.get(name)
+        if raw is None or raw == "":
+            return float(default)
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError(f"{name} must be a number, got {raw!r}") \
+                from None
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be > 0, got {raw!r}")
+        return value
+
+    host_ip, host_port = parse_host_at(
+        env.get("BRANCHBOX_HOST_AT") or DEFAULT_HOST_AT)
+    return {
+        "host_ip": host_ip,
+        "host_port": host_port,
+        "image": env.get("BRANCHBOX_PROOF_IMAGE")
+        or "docker.io/library/python:3.12-slim",
+        "overall_timeout": seconds("BRANCHBOX_PROOF_TIMEOUT", 420),
+        "rpc_timeout": seconds("BRANCHBOX_PROOF_RPC_TIMEOUT", 30),
+        "ready_timeout": seconds("BRANCHBOX_PROOF_READY_TIMEOUT", 60),
+    }
+
+
+def whois_response(path: str, who_is) -> tuple[int, bytes]:
+    """(status, JSON body) for one host-service HTTP request. Pure
+    apart from the injected who_is(address) -> machine-or-None.
+    A who_is failure is a 500 with found=false, never a dropped
+    connection the prober could misread."""
+    parsed = urlparse(path)
+    if parsed.path != "/whois":
+        return 404, json.dumps(
+            {"found": False, "error": "not found"}).encode()
+    address = (parse_qs(parsed.query).get("address") or [""])[0]
+    if not address:
+        return 400, json.dumps(
+            {"found": False, "error": "address is required"}).encode()
+    try:
+        machine = who_is(address)
+    except Exception as error:  # noqa: BLE001 - reported, not hidden
+        return 500, json.dumps({
+            "address": address, "machine": None, "found": False,
+            "error": f"{type(error).__name__}: {error}"[:300],
+        }).encode()
+    return 200, json.dumps({
+        "address": address,
+        "machine": getattr(machine, "id", None),
+        "found": machine is not None,
+    }).encode()
+
+
+def probe_script(host_ip: str, host_port: int, timeout: float) -> str:
+    """In-machine probe code. It learns the machine's own source
+    address toward the host service (UDP connect picks the route,
+    sends nothing), asks /whois about that exact address, and
+    prints one JSON envelope {self, whois} so the verifier can
+    bind the answer to this machine. host_ip is re-validated here:
+    it is interpolated into code, so only an IP literal may pass."""
+    ip, _ = parse_host_at(host_ip)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"bad probe timeout {timeout!r}")
+    if not 1 <= int(host_port) <= 65535:
+        raise ValueError(f"bad host port {host_port!r}")
+    return (
+        "import json,socket,urllib.request;"
+        "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);"
+        f"s.connect(({ip!r},{int(host_port)}));"
+        "me=s.getsockname()[0];s.close();"
+        f"body=urllib.request.urlopen("
+        f"'http://{ip}:{int(host_port)}/whois?address='+me,"
+        f"timeout={float(timeout)!r}).read().decode();"
+        "print(json.dumps({'self':me,'whois':json.loads(body)}))"
+    )
+
+
+def parse_probe_reply(text: str, *, expected_machine: str):
+    """Strict verdict on the probe envelope. Returns the parsed
+    envelope only when whois found the machine, names exactly the
+    machine the client created, and echoes the address the machine
+    probed for itself. Anything else -- found=false, another
+    machine, a mismatched echo, non-JSON, extra prose -- is None.
+    (The old check, '"found"' in output, passed on found=false.)"""
+    try:
+        envelope = json.loads((text or "").strip())
+    except ValueError:
+        return None
+    if not isinstance(envelope, dict):
+        return None
+    whois = envelope.get("whois")
+    own = envelope.get("self")
+    if not isinstance(whois, dict) or not isinstance(own, str) \
+            or not own:
+        return None
+    if whois.get("found") is not True:
+        return None
+    if whois.get("machine") != expected_machine:
+        return None
+    if whois.get("address") != own:
+        return None
+    return envelope
+
+
+def _err(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"[:500]
 
 
 class EchoContract:
-    """Guest contract: records init/hook, echoes with a prefix."""
+    """Guest contract: records init/hook, echoes with a prefix.
+    The event log is capped -- a proof service may run for the
+    life of a cluster and must not grow without bound."""
+
+    MAX_EVENTS = 128
 
     def __init__(self):
         self.events = []
 
+    def _record(self, event):
+        self.events.append(event)
+        del self.events[:-self.MAX_EVENTS]
+
     def init(self, *, config, machine, why):
-        self.events.append({"init": why, "machine": machine,
-                            "config": config})
+        self._record({"init": why, "machine": machine,
+                      "config": config})
 
     def hook(self, *, moment):
-        self.events.append({"hook": moment})
+        self._record({"hook": moment})
 
 
 def echo_handler(request: bytes) -> bytes:
     return b"branchbox-pong:" + request
 
+
+# -- guest / host service legs ----------------------------------------
 
 def run_guest(argv):
     from virtax.runtime import serve_guest_service
@@ -68,33 +284,24 @@ def run_guest(argv):
         contract, args=argv, methods={METHOD: echo_handler})
     print(json.dumps({"guest": "serving", "socket": served.socket}),
           flush=True)
-    served.wait()
+    try:
+        served.wait()
+    except KeyboardInterrupt:
+        served.close()
     return 0
 
 
 def run_host(argv):
     from http.server import BaseHTTPRequestHandler, HTTPServer
-    from urllib.parse import parse_qs, urlparse
 
     from virtax.runtime import host_service_runtime
     runtime = host_service_runtime(args=argv)
-    host, _, port = runtime.listen.rpartition(":")
+    host, port = parse_listen(runtime.listen)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            parsed = urlparse(self.path)
-            if parsed.path != "/whois":
-                self.send_response(404)
-                self.end_headers()
-                return
-            address = (parse_qs(parsed.query).get("address") or [""])[0]
-            machine = runtime.who_is(address) if address else None
-            body = json.dumps({
-                "address": address,
-                "machine": getattr(machine, "id", None),
-                "found": machine is not None,
-            }).encode()
-            self.send_response(200)
+            status, body = whois_response(self.path, runtime.who_is)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -103,70 +310,270 @@ def run_host(argv):
         def log_message(self, *args):
             pass
 
-    server = HTTPServer((host or "0.0.0.0", int(port or 80)), Handler)
+    class Server(HTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    server = Server((host, port), Handler)
     print(json.dumps({"host": "serving", "listen": runtime.listen}),
           flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        runtime.close()
     return 0
 
 
-def run_client():
-    from virtax import connect
-    client = connect()
-    result = {"guest_listed": False, "host_listed": False,
-              "guest_echo": False, "host_probe": False, "ids": {}}
-    guests = [s.name for s in client.guest_service.list()]
-    hosts = [s.name for s in client.host_service.list()]
-    result["guest_listed"] = GUEST_NAME in guests
-    result["host_listed"] = HOST_NAME in hosts
-    result["listed"] = {"guest": guests, "host": hosts}
-    if not (result["guest_listed"] and result["host_listed"]):
-        print("GUEST-HOST-PROOF " + json.dumps(result))
-        return 1
-    from virtax import GiB
-    image = client.image.oci(os.environ.get(
-        "BRANCHBOX_PROOF_IMAGE", "docker.io/library/python:3.12-slim"))
-    machine = client.machine.create(
-        name="branchbox-guest-host-proof", from_=image,
-        cpus=1, memory=GiB(1), wait=True, timeout=180)
-    result["ids"]["machine"] = machine.id
+# -- client verifier ---------------------------------------------------
+
+def _retry_until(deadline, attempt, *, now, sleep, pause=2.0):
+    """Run attempt() -> (ok, detail) until ok or the deadline.
+    Returns (ok, attempts, last_detail). Readiness lag (service
+    still starting) is retried; the final answer must still be
+    exact -- retrying never lowers the bar."""
+    attempts = 0
+    while True:
+        attempts += 1
+        ok, detail = attempt()
+        if ok:
+            return True, attempts, detail
+        remaining = deadline - now()
+        if remaining <= 0:
+            return False, attempts, detail
+        sleep(min(pause, remaining))
+
+
+def run_client(client=None, *, env=None, now=time.monotonic,
+               sleep=time.sleep) -> int:
+    """The verifier. Always prints one GUEST-HOST-PROOF JSON line;
+    returns 0 only when every leg in LEGS is exactly True."""
+    result = {leg: False for leg in LEGS}
+    result.update({"ids": {}, "errors": {}})
     try:
-        client.machine.add_service(machine.id, GUEST_NAME,
-                                   config={"proof": True})
-        reply = client.machine.service(machine.id, GUEST_NAME).unary(
-            METHOD, PING)
-        result["guest_echo"] = reply == PONG
-        result["guest_reply"] = reply.decode(errors="replace")
-        probe = client.machine.exec(machine.id, [
-            "python3", "-c",
-            "import urllib.request,sys;"
-            f"print(urllib.request.urlopen('http://{HOST_AT}/whois"
-            "?address=10.64.0.2',timeout=10).read().decode())"])
-        out = probe.text if hasattr(probe, "text") else ""
-        result["host_probe"] = '"found"' in out
-        result["host_reply"] = out.strip()[:500]
+        settings = proof_settings(env)
+    except ValueError as error:
+        result["cleanup"] = True  # nothing was created
+        result["errors"]["config"] = _err(error)
+        result.update(evaluate(result))
+        print("GUEST-HOST-PROOF " + json.dumps(result, sort_keys=True),
+              flush=True)
+        return 2
+    result["host_at"] = f"{settings['host_ip']}:{settings['host_port']}"
+    deadline = now() + settings["overall_timeout"]
+
+    own_client = client is None
+    machine_id = None
+    try:
+        if own_client:
+            from virtax import connect
+            client = connect(timeout=settings["rpc_timeout"])
+
+        # Legs 1-2: both services listed, with the declared shape.
+        try:
+            guests = client.guest_service.list()
+            result["listed_guest"] = [s.name for s in guests]
+            match = [s for s in guests if s.name == GUEST_NAME]
+            if match:
+                hooks = list(getattr(match[0], "hooks", None) or [])
+                result["guest_hooks"] = hooks
+                # Hooks the wire does not report cannot be checked;
+                # hooks it does report must cover the declared set.
+                result["guest_listed"] = \
+                    not hooks or all(h in hooks for h in HOOKS)
+                if not result["guest_listed"]:
+                    result["errors"]["guest_listed"] = \
+                        f"declared hooks {HOOKS} not in listed {hooks}"
+        except Exception as error:  # noqa: BLE001 - leg failure
+            result["errors"]["guest_listed"] = _err(error)
+        try:
+            hosts = client.host_service.list()
+            result["listed_host"] = [s.name for s in hosts]
+            match = [s for s in hosts if s.name == HOST_NAME]
+            if match:
+                address = getattr(match[0], "address", "") or ""
+                result["host_address"] = address
+                result["host_listed"] = \
+                    not address or address == settings["host_ip"]
+                if not result["host_listed"]:
+                    result["errors"]["host_listed"] = (
+                        f"host service listed at {address!r}, "
+                        f"expected {settings['host_ip']!r} "
+                        "(BRANCHBOX_HOST_AT / cluster.toml drift)")
+        except Exception as error:  # noqa: BLE001 - leg failure
+            result["errors"]["host_listed"] = _err(error)
+
+        if result["guest_listed"] and result["host_listed"]:
+            machine_id = _run_machine_legs(
+                client, settings, result, deadline, now=now,
+                sleep=sleep)
+        else:
+            result["cleanup"] = True  # nothing was created
+    except Exception as error:  # noqa: BLE001 - never crash w/o JSON
+        result["errors"]["client"] = _err(error)
+        if machine_id is None:
+            result["cleanup"] = True
     finally:
+        if machine_id is not None:
+            result["cleanup"] = _cleanup(client, machine_id, result)
+        if own_client and client is not None:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001 - close is best-effort
+                pass
+    result.update(evaluate(result))
+    print("GUEST-HOST-PROOF " + json.dumps(result, sort_keys=True),
+          flush=True)
+    return 0 if result["passed"] else 1
+
+
+def _run_machine_legs(client, settings, result, deadline, *,
+                      now, sleep):
+    """Create the proof machine and run the echo + host-probe legs
+    independently (one failing never skips the other). Returns the
+    machine id for cleanup, or None when nothing was created."""
+    # Refuse to pile onto a leaked machine from an earlier run:
+    # its presence means a previous cleanup failed and a human
+    # should look before another proof machine exists.
+    try:
+        existing = client.machine.list(name=MACHINE_NAME)
+    except Exception as error:  # noqa: BLE001 - leg failure
+        result["errors"]["machine_list"] = _err(error)
+        result["cleanup"] = True
+        return None
+    if existing:
+        result["errors"]["machine_list"] = (
+            f"machine named {MACHINE_NAME!r} already exists "
+            f"({[m.id for m in existing]}); remove it first -- "
+            "a previous proof run leaked it")
+        result["cleanup"] = True
+        return None
+
+    from virtax import GiB
+    try:
+        image = client.image.oci(settings["image"])
+        remaining = deadline - now()
+        if remaining <= 0:
+            raise TimeoutError("overall proof deadline exceeded "
+                               "before machine create")
+        machine = client.machine.create(
+            name=MACHINE_NAME, from_=image, cpus=1, memory=GiB(1),
+            wait=True, timeout=max(1, int(min(180, remaining))))
+    except Exception as error:  # noqa: BLE001 - leg failure
+        result["errors"]["machine_create"] = _err(error)
+        result["cleanup"] = True  # no machine id was handed back
+        return None
+    machine_id = machine.id
+    result["ids"]["machine"] = machine_id
+
+    try:
+        client.machine.add_service(machine_id, GUEST_NAME,
+                                   config={"proof": True})
+    except Exception as error:  # noqa: BLE001 - leg failure
+        result["errors"]["guest_echo"] = \
+            f"add_service failed: {_err(error)}"
+    else:
+        def echo_attempt():
+            try:
+                reply = client.machine.service(
+                    machine_id, GUEST_NAME).unary(METHOD, PING)
+            except Exception as error:  # noqa: BLE001 - retry/fail
+                return False, _err(error)
+            if not isinstance(reply, (bytes, bytearray)):
+                return False, f"non-bytes reply {reply!r}"
+            result["guest_reply"] = bytes(reply).decode(
+                errors="replace")
+            return bytes(reply) == PONG, result["guest_reply"]
+
+        ready_by = min(deadline, now() + settings["ready_timeout"])
+        ok, attempts, detail = _retry_until(
+            ready_by, echo_attempt, now=now, sleep=sleep)
+        result["guest_echo"] = ok
+        result["guest_attempts"] = attempts
+        if not ok:
+            result["errors"]["guest_echo"] = (
+                f"no exact {PONG!r} reply in {attempts} attempt(s); "
+                f"last: {detail!r}")
+
+    def probe_attempt():
         try:
-            client.machine.stop(machine.id, force=True, wait=True)
-        except Exception:
-            pass
+            probe = client.machine.exec(
+                machine_id,
+                ["python3", "-c", probe_script(
+                    settings["host_ip"], settings["host_port"], 10)],
+                timeout=30)
+        except Exception as error:  # noqa: BLE001 - retry/fail
+            return False, _err(error)
+        out = probe.text if hasattr(probe, "text") else ""
+        if isinstance(out, (bytes, bytearray)):
+            out = bytes(out).decode(errors="replace")
+        elif not isinstance(out, str):
+            out = str(out)
+        result["host_reply"] = out.strip()[:500]
+        result["host_probe_code"] = getattr(probe, "code", None)
+        if getattr(probe, "code", None) != 0:
+            errors = getattr(probe, "errors", b"") or b""
+            if isinstance(errors, bytes):
+                errors = errors.decode(errors="replace")
+            return False, f"probe exited {probe.code}: {errors[:300]}"
+        envelope = parse_probe_reply(out, expected_machine=machine_id)
+        if envelope is None:
+            return False, f"unacceptable whois reply: {out.strip()[:300]}"
+        result["machine_address"] = envelope["self"]
+        return True, out.strip()
+
+    ready_by = min(deadline, now() + settings["ready_timeout"])
+    ok, attempts, detail = _retry_until(
+        ready_by, probe_attempt, now=now, sleep=sleep)
+    result["host_probe"] = ok
+    result["host_attempts"] = attempts
+    if not ok:
+        result["errors"]["host_probe"] = (
+            f"host service did not name machine {machine_id} in "
+            f"{attempts} attempt(s); last: {detail!r}")
+    return machine_id
+
+
+def _cleanup(client, machine_id, result) -> bool:
+    """Stop, remove, and confirm the proof machine is gone. Every
+    step is attempted even when an earlier one fails; the leg
+    passes only when removal succeeded AND a follow-up get no
+    longer finds the machine."""
+    errors = []
+    try:
+        client.machine.stop(machine_id, force=True, wait=True,
+                            timeout=60)
+    except Exception as error:  # noqa: BLE001 - removal still tried
+        errors.append(f"stop: {_err(error)}")
+    removed = False
+    try:
+        client.machine.remove(machine_id)
+        removed = True
+    except Exception as error:  # noqa: BLE001 - leg failure
+        errors.append(f"remove: {_err(error)}")
+    gone = False
+    if removed:
         try:
-            client.machine.remove(machine.id)
-        except Exception:
-            pass
-    passed = all(result[k] for k in
-                  ("guest_listed", "host_listed", "guest_echo",
-                   "host_probe"))
-    result["passed"] = passed
-    print("GUEST-HOST-PROOF " + json.dumps(result))
-    return 0 if passed else 1
+            client.machine.get(machine_id)
+            errors.append("machine still gettable after remove")
+        except Exception:  # noqa: BLE001 - missing is the goal
+            gone = True
+    if errors:
+        result["errors"]["cleanup"] = "; ".join(errors)
+    return removed and gone
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    mode = argv[0] if argv and argv[0] in ("guest", "host", "client") \
-        else "client"
-    rest = argv[1:] if argv and argv[0] == mode else argv
+    try:
+        mode, rest = parse_mode(argv)
+    except ValueError as error:
+        print(f"guest_host_live_slot: {error}", file=sys.stderr)
+        print("usage: guest_host_live_slot.py [guest|host|client] "
+              "[service args...]", file=sys.stderr)
+        return 2
     if mode == "guest":
         return run_guest(rest)
     if mode == "host":

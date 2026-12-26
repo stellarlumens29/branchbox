@@ -1,6 +1,6 @@
 # Testing
 
-213 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
+245 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
 (`virtax.testing.InMemoryControl`) — no cluster, no network, no
 credentials. The suite runs in a few seconds.
 
@@ -25,6 +25,7 @@ anywhere Python ≥3.10 runs. (pytest discovers it too if you have it.)
 | `tests/test_features.py` | Hibernate-while-deciding, pin, nested fork lineage, idle scale-to-zero, CLI review gate across processes, transport endpoint/plaintext guards. |
 | `tests/test_audit_fixes3.py` | Audit round 3 regressions: rollback identity/TTL/metering preservation, per-branch network lifecycle (named, removed on discard, no fork-failure leak), malformed attestation/dashboard input, non-ASCII auth header, event-journal seq race, raw-egress fail-open, CLI state validation/persistence, endpoint and bytes-input guards. |
 | `tests/test_prompt_injection.py` | Prompt-injection containment harness (`examples/prompt_injection_harness.py`): 8 poisoned fixtures (README/email/tool-output/webpage/calendar/code-comment/PDF/chat) fully obeyed inside egress-off and allowlist branches, 4 exfiltration channels each — nothing leaves the branch, diff exposes the attempt, rollback is byte-exact, canary stays only in its original file; legitimate control kept through the review gate; stale-review control rejected; negative controls (open egress leaks, allowlisted attacker is the documented limitation). See docs/PROMPT_INJECTION.md. |
+| `tests/test_guest_host_proof.py` | Guest/host live-slot proof (`examples/guest_host_live_slot.py`): pure verdict/parsing/whois/probe helpers plus the full client verifier against a fake client — every leg failing, cleanup failure failing the run, leaked-machine refusal. Live recipe in docs/GUEST_HOST_PROOF.md. |
 
 ## Prompt-injection containment harness
 

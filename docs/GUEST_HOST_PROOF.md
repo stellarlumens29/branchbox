@@ -1,16 +1,30 @@
 # Guest/host live-slot proof
 
-Status: proof package ready; live run pending on a cluster whose
-config declares the two services below. The runtimes themselves are
-unit-tested over real unix-socket gRPC round trips
-(`tests/test_runtime_signin.py`); this proof exercises them inside
-actual virtax guest/host service slots.
+Status: proof package ready and unit-tested; live run pending on a
+cluster whose config declares the two services below. The runtimes
+themselves are unit-tested over real unix-socket gRPC round trips
+(`tests/test_runtime_signin.py`), and the verifier's pass/fail logic
+is unit-tested against a fake client (`tests/test_guest_host_proof.py`,
+32 tests) — this proof is the remaining step: exercising both
+runtimes inside actual virtax guest/host service slots. Until a run
+below exits 0 on a real cluster, do not claim the live slot works.
+
+One file, three modes (`examples/guest_host_live_slot.py`): `guest`
+and `host` are the services the cluster starts; `client` is the
+operator-run verifier.
 
 ## Recipe (nested VM on boxd, virtax 0.1.21)
 
-1. Bake the SDK into the service image (or mount the repo at
-   `/opt/branchbox` and `pip install grpcio protobuf` in the image).
-2. Add to `cluster.toml` and restart the cluster:
+1. Make the repo available to the service image at `/opt/branchbox`,
+   preserving the layout (`examples/` next to `src/` — the script
+   puts `../src` on `sys.path` itself), with `grpcio` and `protobuf`
+   installed in the image. Either bake both into a derived image
+   (then use that image name in step 2) or mount the repo into
+   `python:3.12-slim` after `pip install grpcio protobuf`.
+   The client leg needs the same two packages wherever it runs.
+
+2. Add to `cluster.toml` and restart the cluster so both services
+   are declared:
 
 ```toml
 [[cluster.guest_services]]
@@ -26,16 +40,93 @@ image = "python:3.12-slim"
 command = ["python3", "/opt/branchbox/examples/guest_host_live_slot.py", "host"]
 ```
 
-3. Run the client leg:
+   If you change `at`, pass the same address to the client as
+   `BRANCHBOX_HOST_AT` (step 3); the verifier fails the listing leg
+   on drift between the two instead of probing the wrong address.
+
+3. From the repo root, run the client leg:
 
 ```sh
 VIRTAX_API=<cluster> VIRTAX_API_KEY=<key> \
   python3 examples/guest_host_live_slot.py client
+echo "exit=$?"
 ```
 
-Exit 0 and a `GUEST-HOST-PROOF` JSON line with `"passed": true`
-means: both services listed by the cluster, guest service attached
-to a fresh machine and its raw echo method answered exactly through
-Inside.Call, and the host service answered `/whois` from inside the
-machine. Any leg failing exits 1 with the partial JSON — no silent
-pass.
+   Optional knobs (environment): `BRANCHBOX_HOST_AT` (host service
+   IPv4 or IPv4:port, default `10.64.0.10`),
+   `BRANCHBOX_PROOF_IMAGE` (proof machine image, default
+   `docker.io/library/python:3.12-slim`; must contain `python3`),
+   `BRANCHBOX_PROOF_TIMEOUT` (overall seconds, default 420),
+   `BRANCHBOX_PROOF_RPC_TIMEOUT` (per-RPC seconds, default 30),
+   `BRANCHBOX_PROOF_READY_TIMEOUT` (guest/host readiness window
+   seconds, default 60).
+
+## What a pass means
+
+The client prints exactly one `GUEST-HOST-PROOF {json}` line and
+exits 0 only when **every** leg is exactly `true`:
+
+| Leg | Requirement |
+|---|---|
+| `guest_listed` | `branchbox-echo` is listed, and the hooks the cluster reports for it cover all three declared hooks (unreported hooks cannot be checked and are recorded as `guest_hooks: []`). |
+| `host_listed` | `branchbox-whois` is listed, at `BRANCHBOX_HOST_AT` when the cluster reports an address (drift fails the leg). |
+| `guest_echo` | The service is attached to a fresh machine (`branchbox-guest-host-proof`, config `{"proof": true}`) and its raw method `/branchbox.v1.Echo/Ping` answers the exact bytes `branchbox-pong:branchbox-ping` through Inside.Call. |
+| `host_probe` | From inside that machine, a probe learns the machine's own source address toward the host service, asks `GET /whois?address=<own>`, and the reply must have `found: true`, echo that same address, and name **that machine's id** — `found: false`, another machine, or a mismatched echo all fail. |
+| `cleanup` | The proof machine is stopped, removed, and a follow-up get no longer finds it. A leaked machine fails the whole run even if both services answered. |
+
+Readiness lag is retried inside `BRANCHBOX_PROOF_READY_TIMEOUT`
+(attempt counts are reported as `guest_attempts` / `host_attempts`),
+but the final answer must still be exact — retrying never lowers
+the bar. The echo and host-probe legs run independently: one
+failing never skips the other. Every RPC is bounded by
+`BRANCHBOX_PROOF_RPC_TIMEOUT`, machine create by the remaining
+overall deadline (max 180s), and cleanup is always attempted.
+
+Exit codes: `0` all legs passed; `1` a leg failed, raised, or timed
+out (the JSON carries `failed_legs` and per-leg `errors`); `2` bad
+mode or bad `BRANCHBOX_*` config (nothing was run). There is no
+silent pass and no traceback-only failure: every client outcome is
+the one JSON line.
+
+## Failure handling
+
+- **`machine_list` error "already exists"**: a previous run leaked
+  its proof machine (its `cleanup` leg failed). Inspect and remove
+  the machine named `branchbox-guest-host-proof` manually, then
+  re-run. The verifier refuses to pile a second proof machine onto
+  a leak, and never deletes a machine it did not create.
+- **`guest_listed` / `host_listed` false**: the cluster config was
+  not applied or the cluster was not restarted after editing
+  `cluster.toml`; check `listed_guest` / `listed_host` in the JSON
+  for what the cluster actually declares.
+- **`guest_echo` false**: read `errors.guest_echo` (attach failure,
+  last reply, or last RPC error) and the guest service's own log —
+  on start it prints `{"guest": "serving", "socket": ...}`.
+- **`host_probe` false**: read `errors.host_probe` and `host_reply`;
+  the host service prints `{"host": "serving", "listen": ...}` on
+  start and answers `/whois` with 400 (no address), 404 (wrong
+  path), or 500 JSON (`found: false`) when its worker lookup fails,
+  so the reply body says which side broke.
+- **`cleanup` false**: the machine id is in `ids.machine`; remove it
+  manually before re-running (see the leak case above).
+
+## What this proof does not show
+
+Hook *delivery* inside the guest (before-capture / after-wake
+actually firing) is recorded by the guest contract but not observed
+by the client — the client only verifies the declared hooks are
+listed. Proving delivery needs a capture/wake cycle against the
+attached machine and a way to read the guest's event log back; that
+is a follow-up, not part of this package's pass claim.
+
+## Unit tests (no cluster)
+
+```sh
+PYTHONPATH=src python3 -m unittest tests.test_guest_host_proof -v
+```
+
+32 tests: the pure helpers (verdict, mode/address/listen parsing,
+settings validation, whois responses, probe script, strict probe
+reply parsing, retry deadline) and the full client verifier against
+a fake client (happy path, each leg failing, cleanup failure
+failing the run, leaked-machine refusal, config errors).

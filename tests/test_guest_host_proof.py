@@ -1,6 +1,19 @@
+"""Guest/host live-slot proof: pure helpers + verifier failure modes.
+
+The live run needs a cluster whose config declares the two services
+(docs/GUEST_HOST_PROOF.md); everything that decides pass/fail is
+tested here first, including a fake-client run of the whole client
+verifier, so a measured run's verdict logic is already verified
+before it ever runs for real. The verifier is fail-closed: exit 0
+only when every leg is exactly True, cleanup included.
+"""
+import contextlib
 import importlib.util
+import io
+import json
 import pathlib
 import unittest
+from types import SimpleNamespace
 
 PATH = pathlib.Path(__file__).parent.parent / "examples" / \
     "guest_host_live_slot.py"
@@ -8,20 +21,484 @@ spec = importlib.util.spec_from_file_location("guest_host_live_slot", PATH)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
+MACHINE = "mch_proof1"
+ENVELOPE = {"self": "10.64.0.2",
+            "whois": {"address": "10.64.0.2", "machine": MACHINE,
+                      "found": True}}
 
-class GuestHostProofTest(unittest.TestCase):
+
+class PureHelperTests(unittest.TestCase):
     def test_echo_exact(self):
         self.assertEqual(mod.echo_handler(mod.PING), mod.PONG)
+        self.assertEqual(mod.echo_handler(b""), b"branchbox-pong:")
+        self.assertEqual(mod.echo_handler(b"\x00\xff"),
+                         b"branchbox-pong:\x00\xff")
 
-    def test_contract_records(self):
+    def test_contract_records_and_caps(self):
         c = mod.EchoContract()
         c.init(config={"proof": True}, machine="mch_x", why="started")
         c.hook(moment="before-capture")
         self.assertEqual(len(c.events), 2)
+        for i in range(mod.EchoContract.MAX_EVENTS + 50):
+            c.hook(moment=f"hook-{i}")
+        self.assertEqual(len(c.events), mod.EchoContract.MAX_EVENTS)
+        self.assertEqual(c.events[-1]["hook"],
+                         f"hook-{mod.EchoContract.MAX_EVENTS + 49}")
 
-    def test_names(self):
+    def test_names_and_hooks(self):
         self.assertEqual(mod.GUEST_NAME, "branchbox-echo")
         self.assertEqual(mod.HOST_NAME, "branchbox-whois")
+        self.assertEqual(mod.HOOKS, ("before-capture",
+                                     "after-start-from-point",
+                                     "after-wake"))
+
+    def test_evaluate_all_true_passes(self):
+        verdict = mod.evaluate({leg: True for leg in mod.LEGS})
+        self.assertEqual(verdict, {"passed": True, "failed_legs": []})
+
+    def test_evaluate_fails_closed(self):
+        for leg in mod.LEGS:
+            for bad in (False, None, 1, "yes"):
+                result = {name: True for name in mod.LEGS}
+                result[leg] = bad
+                verdict = mod.evaluate(result)
+                self.assertFalse(verdict["passed"], (leg, bad))
+                self.assertEqual(verdict["failed_legs"], [leg])
+            result = {name: True for name in mod.LEGS if name != leg}
+            self.assertEqual(mod.evaluate(result)["failed_legs"], [leg])
+        self.assertFalse(mod.evaluate({})["passed"])
+
+    def test_parse_mode(self):
+        self.assertEqual(mod.parse_mode([]), ("client", []))
+        self.assertEqual(mod.parse_mode(["client"]), ("client", []))
+        self.assertEqual(mod.parse_mode(["guest", "/run/g.sock"]),
+                         ("guest", ["/run/g.sock"]))
+        self.assertEqual(
+            mod.parse_mode(["host", "--listen=10.64.0.10:80"]),
+            ("host", ["--listen=10.64.0.10:80"]))
+        # A typo must never silently become a client run.
+        with self.assertRaises(ValueError):
+            mod.parse_mode(["guestt"])
+        with self.assertRaises(ValueError):
+            mod.parse_mode(["client", "--fast"])
+
+    def test_parse_host_at(self):
+        self.assertEqual(mod.parse_host_at("10.64.0.10"),
+                         ("10.64.0.10", 80))
+        self.assertEqual(mod.parse_host_at("10.64.0.10:8080"),
+                         ("10.64.0.10", 8080))
+        for bad in ("", "whois.internal", "10.64.0.10:0",
+                    "10.64.0.10:65536", "10.64.0.10:http",
+                    "10.64.0.10';import os#", "[::1]:80", "999.0.0.1"):
+            with self.assertRaises(ValueError, msg=bad):
+                mod.parse_host_at(bad)
+
+    def test_parse_listen(self):
+        self.assertEqual(mod.parse_listen("10.64.0.10:8080"),
+                         ("10.64.0.10", 8080))
+        self.assertEqual(mod.parse_listen("10.64.0.10"),
+                         ("10.64.0.10", 80))
+        self.assertEqual(mod.parse_listen(":8080"), ("0.0.0.0", 8080))
+        self.assertEqual(mod.parse_listen("[::1]:8080"), ("::1", 8080))
+        for bad in ("", "10.64.0.10:http", "10.64.0.10:0",
+                    "10.64.0.10:70000"):
+            with self.assertRaises(ValueError, msg=bad):
+                mod.parse_listen(bad)
+
+    def test_proof_settings(self):
+        settings = mod.proof_settings({})
+        self.assertEqual(settings["host_ip"], "10.64.0.10")
+        self.assertEqual(settings["host_port"], 80)
+        self.assertGreater(settings["overall_timeout"], 0)
+        settings = mod.proof_settings({
+            "BRANCHBOX_HOST_AT": "10.64.0.99:9000",
+            "BRANCHBOX_PROOF_TIMEOUT": "120",
+            "BRANCHBOX_PROOF_IMAGE": "example/img:1"})
+        self.assertEqual((settings["host_ip"], settings["host_port"]),
+                         ("10.64.0.99", 9000))
+        self.assertEqual(settings["overall_timeout"], 120.0)
+        self.assertEqual(settings["image"], "example/img:1")
+        for env in ({"BRANCHBOX_PROOF_TIMEOUT": "soon"},
+                    {"BRANCHBOX_PROOF_TIMEOUT": "0"},
+                    {"BRANCHBOX_PROOF_RPC_TIMEOUT": "-5"},
+                    {"BRANCHBOX_PROOF_READY_TIMEOUT": "inf"},
+                    {"BRANCHBOX_PROOF_TIMEOUT": "nan"},
+                    {"BRANCHBOX_HOST_AT": "not-an-ip"}):
+            with self.assertRaises(ValueError, msg=str(env)):
+                mod.proof_settings(env)
+
+    def test_whois_response(self):
+        machine = SimpleNamespace(id=MACHINE)
+        status, body = mod.whois_response(
+            "/whois?address=10.64.0.2", lambda a: machine)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body),
+                         {"address": "10.64.0.2", "machine": MACHINE,
+                          "found": True})
+        status, body = mod.whois_response(
+            "/whois?address=10.64.0.9", lambda a: None)
+        self.assertEqual((status, json.loads(body)["found"]),
+                         (200, False))
+        self.assertEqual(
+            mod.whois_response("/whois", lambda a: machine)[0], 400)
+        self.assertEqual(
+            mod.whois_response("/other?address=x",
+                               lambda a: machine)[0], 404)
+
+        def boom(address):
+            raise RuntimeError("worker socket gone")
+
+        status, body = mod.whois_response("/whois?address=10.64.0.2",
+                                          boom)
+        self.assertEqual(status, 500)
+        payload = json.loads(body)
+        self.assertIs(payload["found"], False)
+        self.assertIn("worker socket gone", payload["error"])
+
+    def test_probe_script(self):
+        script = mod.probe_script("10.64.0.10", 8080, 10)
+        compile(script, "<probe>", "exec")  # syntactically valid
+        self.assertIn("10.64.0.10", script)
+        self.assertIn("8080", script)
+        self.assertIn("getsockname", script)
+        for bad in ("whois.internal", "10.64.0.10';evil#"):
+            with self.assertRaises(ValueError, msg=bad):
+                mod.probe_script(bad, 80, 10)
+        with self.assertRaises(ValueError):
+            mod.probe_script("10.64.0.10", 0, 10)
+        with self.assertRaises(ValueError):
+            mod.probe_script("10.64.0.10", 80, float("nan"))
+
+    def test_parse_probe_reply_strict(self):
+        ok = mod.parse_probe_reply(json.dumps(ENVELOPE),
+                                   expected_machine=MACHINE)
+        self.assertEqual(ok, ENVELOPE)
+        # Regression: the old '"found" in output' check passed this.
+        not_found = {"self": "10.64.0.2",
+                     "whois": {"address": "10.64.0.2", "machine": None,
+                               "found": False}}
+        cases = [
+            json.dumps(not_found),
+            json.dumps({"self": "10.64.0.2", "whois": {
+                "address": "10.64.0.2", "machine": "mch_other",
+                "found": True}}),
+            json.dumps({"self": "10.64.0.2", "whois": {
+                "address": "10.64.0.7", "machine": MACHINE,
+                "found": True}}),
+            json.dumps({"whois": ENVELOPE["whois"]}),
+            "found " + json.dumps(ENVELOPE),
+            "not json at all",
+            "",
+        ]
+        for text in cases:
+            self.assertIsNone(
+                mod.parse_probe_reply(text, expected_machine=MACHINE),
+                text)
+
+    def test_retry_until(self):
+        clock = FakeClock()
+        outcomes = iter([(False, "a"), (False, "b"), (True, "c")])
+        ok, attempts, detail = mod._retry_until(
+            60, lambda: next(outcomes), now=clock.now,
+            sleep=clock.sleep)
+        self.assertEqual((ok, attempts, detail), (True, 3, "c"))
+
+        clock = FakeClock()
+        ok, attempts, detail = mod._retry_until(
+            5, lambda: (False, "never"), now=clock.now,
+            sleep=clock.sleep)
+        self.assertFalse(ok)
+        self.assertEqual(attempts, 4)  # t=0,2,4,5 then deadline
+        self.assertEqual(detail, "never")
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+
+class FakeClient:
+    """Configurable stand-in for the SDK client; records calls."""
+
+    def __init__(self, **knobs):
+        self.knobs = knobs
+        self.calls = []
+        self.removed = False
+        outer = self
+
+        class GuestNS:
+            def list(self):
+                outer.calls.append("guest.list")
+                if outer.knobs.get("guest_list_error"):
+                    raise RuntimeError("guest list unavailable")
+                return outer.knobs.get("guests", [SimpleNamespace(
+                    name=mod.GUEST_NAME, hooks=list(mod.HOOKS))])
+
+        class HostNS:
+            def list(self):
+                outer.calls.append("host.list")
+                return outer.knobs.get("hosts", [SimpleNamespace(
+                    name=mod.HOST_NAME, address="10.64.0.10")])
+
+        class ImageNS:
+            def oci(self, reference):
+                outer.calls.append(("image.oci", reference))
+                return SimpleNamespace(reference=reference)
+
+        class MachineNS:
+            def list(self, name=None):
+                outer.calls.append(("machine.list", name))
+                return outer.knobs.get("existing", [])
+
+            def create(self, **kwargs):
+                outer.calls.append(("machine.create", kwargs))
+                if outer.knobs.get("create_error"):
+                    raise RuntimeError("no capacity")
+                return SimpleNamespace(id=MACHINE)
+
+            def add_service(self, machine, service, config=None):
+                outer.calls.append(
+                    ("machine.add_service", machine, service, config))
+                if outer.knobs.get("add_service_error"):
+                    raise RuntimeError("guest service refused")
+
+            def service(self, machine, service):
+                outer.calls.append(("machine.service", machine, service))
+                replies = outer.knobs.get("echo_replies", [mod.PONG])
+
+                class Channel:
+                    def unary(self, method, request):
+                        outer.calls.append(("unary", method, request))
+                        reply = replies.pop(0) if len(replies) > 1 \
+                            else replies[0]
+                        if isinstance(reply, Exception):
+                            raise reply
+                        return reply
+
+                return Channel()
+
+            def exec(self, machine, command, timeout=None):
+                outer.calls.append(("machine.exec", machine, command,
+                                    timeout))
+                if outer.knobs.get("exec_error"):
+                    raise RuntimeError("exec channel closed")
+                return SimpleNamespace(
+                    code=outer.knobs.get("exec_code", 0),
+                    text=outer.knobs.get(
+                        "exec_text", json.dumps(ENVELOPE)),
+                    errors=outer.knobs.get("exec_errors", b""))
+
+            def stop(self, machine, **kwargs):
+                outer.calls.append(("machine.stop", machine, kwargs))
+                if outer.knobs.get("stop_error"):
+                    raise RuntimeError("stop timed out")
+
+            def remove(self, machine):
+                outer.calls.append(("machine.remove", machine))
+                if outer.knobs.get("remove_error"):
+                    raise RuntimeError("remove refused")
+                outer.removed = True
+
+            def get(self, machine):
+                outer.calls.append(("machine.get", machine))
+                if outer.removed and not outer.knobs.get("still_there"):
+                    raise RuntimeError("missing")
+                return SimpleNamespace(id=machine)
+
+        self.guest_service = GuestNS()
+        self.host_service = HostNS()
+        self.image = ImageNS()
+        self.machine = MachineNS()
+
+    def called(self, name):
+        return [c for c in self.calls
+                if c == name or (isinstance(c, tuple) and c[0] == name)]
+
+
+def run_verifier(client, env=None):
+    clock = FakeClock()
+    env = {"BRANCHBOX_PROOF_READY_TIMEOUT": "5", **(env or {})}
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = mod.run_client(client, env=env, now=clock.now,
+                              sleep=clock.sleep)
+    lines = [line for line in out.getvalue().splitlines() if line]
+    assert len(lines) == 1 and lines[0].startswith("GUEST-HOST-PROOF ")
+    return code, json.loads(lines[0].split(" ", 1)[1])
+
+
+class ClientVerifierTests(unittest.TestCase):
+    def test_happy_path_passes_and_cleans_up(self):
+        client = FakeClient()
+        code, result = run_verifier(client)
+        self.assertEqual(code, 0)
+        self.assertIs(result["passed"], True)
+        self.assertEqual(result["failed_legs"], [])
+        for leg in mod.LEGS:
+            self.assertIs(result[leg], True, leg)
+        self.assertEqual(result["ids"]["machine"], MACHINE)
+        self.assertEqual(result["machine_address"], "10.64.0.2")
+        create = client.called("machine.create")[0][1]
+        self.assertEqual(create["name"], mod.MACHINE_NAME)
+        self.assertTrue(create["wait"])
+        self.assertEqual(
+            client.called("machine.add_service")[0][3],
+            {"proof": True})
+        self.assertEqual(client.called("unary")[0][1:], (mod.METHOD,
+                                                         mod.PING))
+        script = client.called("machine.exec")[0][2][2]
+        self.assertIn("10.64.0.10", script)
+        self.assertTrue(client.called("machine.stop"))
+        self.assertTrue(client.called("machine.remove"))
+        self.assertTrue(client.called("machine.get"))
+
+    def test_guest_not_listed_creates_nothing(self):
+        client = FakeClient(guests=[])
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIs(result["passed"], False)
+        self.assertIn("guest_listed", result["failed_legs"])
+        self.assertIs(result["cleanup"], True)
+        self.assertEqual(client.called("machine.create"), [])
+
+    def test_guest_hooks_missing_fails_listing(self):
+        client = FakeClient(guests=[SimpleNamespace(
+            name=mod.GUEST_NAME, hooks=["before-capture"])])
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIs(result["guest_listed"], False)
+        self.assertIn("hooks", result["errors"]["guest_listed"])
+        self.assertEqual(client.called("machine.create"), [])
+
+    def test_host_address_drift_fails_listing(self):
+        client = FakeClient(hosts=[SimpleNamespace(
+            name=mod.HOST_NAME, address="10.64.0.77")])
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIs(result["host_listed"], False)
+        self.assertIn("drift", result["errors"]["host_listed"])
+        self.assertEqual(client.called("machine.create"), [])
+
+    def test_list_error_still_reports_other_leg(self):
+        client = FakeClient(guest_list_error=True)
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIs(result["guest_listed"], False)
+        self.assertIs(result["host_listed"], True)
+        self.assertIn("guest list unavailable",
+                      result["errors"]["guest_listed"])
+
+    def test_wrong_echo_fails_but_host_leg_still_runs(self):
+        client = FakeClient(echo_replies=[b"branchbox-pong:other"])
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIs(result["guest_echo"], False)
+        self.assertIs(result["host_probe"], True)
+        self.assertIs(result["cleanup"], True)
+        self.assertGreater(result["guest_attempts"], 1)
+
+    def test_echo_ready_after_retry_passes(self):
+        client = FakeClient(echo_replies=[
+            RuntimeError("guest not up yet"), mod.PONG])
+        code, result = run_verifier(client)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["guest_attempts"], 2)
+
+    def test_add_service_failure_still_probes_host(self):
+        client = FakeClient(add_service_error=True)
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIs(result["guest_echo"], False)
+        self.assertIn("add_service", result["errors"]["guest_echo"])
+        self.assertIs(result["host_probe"], True)
+        self.assertIs(result["cleanup"], True)
+
+    def test_host_found_false_fails(self):
+        # Regression for the old substring check.
+        text = json.dumps({"self": "10.64.0.2", "whois": {
+            "address": "10.64.0.2", "machine": None, "found": False}})
+        client = FakeClient(exec_text=text)
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIs(result["host_probe"], False)
+        self.assertIs(result["guest_echo"], True)
+
+    def test_host_wrong_machine_fails(self):
+        text = json.dumps({"self": "10.64.0.2", "whois": {
+            "address": "10.64.0.2", "machine": "mch_someone_else",
+            "found": True}})
+        code, result = run_verifier(FakeClient(exec_text=text))
+        self.assertEqual(code, 1)
+        self.assertIs(result["host_probe"], False)
+
+    def test_probe_nonzero_exit_fails(self):
+        client = FakeClient(exec_code=1,
+                            exec_errors=b"Connection refused")
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIs(result["host_probe"], False)
+        self.assertIn("exited 1", result["errors"]["host_probe"])
+
+    def test_cleanup_remove_failure_fails_whole_run(self):
+        client = FakeClient(remove_error=True)
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIs(result["passed"], False)
+        self.assertEqual(result["failed_legs"], ["cleanup"])
+        self.assertIn("remove", result["errors"]["cleanup"])
+
+    def test_machine_still_there_after_remove_fails_cleanup(self):
+        code, result = run_verifier(FakeClient(still_there=True))
+        self.assertEqual(code, 1)
+        self.assertEqual(result["failed_legs"], ["cleanup"])
+
+    def test_stop_failure_but_removed_still_passes(self):
+        code, result = run_verifier(FakeClient(stop_error=True))
+        self.assertEqual(code, 0)
+        self.assertIs(result["cleanup"], True)
+        self.assertIn("stop", result["errors"]["cleanup"])
+
+    def test_leaked_machine_blocks_new_run(self):
+        client = FakeClient(
+            existing=[SimpleNamespace(id="mch_leaked")])
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIn("already exists",
+                      result["errors"]["machine_list"])
+        self.assertEqual(client.called("machine.create"), [])
+        self.assertEqual(client.called("machine.remove"), [])
+
+    def test_create_failure_reports_and_cleans_nothing(self):
+        client = FakeClient(create_error=True)
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIn("no capacity", result["errors"]["machine_create"])
+        self.assertIs(result["cleanup"], True)
+        self.assertEqual(client.called("machine.stop"), [])
+
+    def test_non_bytes_echo_reply_fails_cleanly(self):
+        code, result = run_verifier(
+            FakeClient(echo_replies=["branchbox-pong:branchbox-ping"]))
+        self.assertEqual(code, 1)
+        self.assertIs(result["guest_echo"], False)
+
+    def test_config_error_exits_2_with_json(self):
+        code, result = run_verifier(
+            FakeClient(), env={"BRANCHBOX_HOST_AT": "not-an-ip"})
+        self.assertEqual(code, 2)
+        self.assertIs(result["passed"], False)
+        self.assertIn("config", result["errors"])
+
+    def test_main_unknown_mode_exits_2(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mod.main(["bogus"]), 2)
+            self.assertEqual(mod.main(["client", "extra"]), 2)
 
 
 if __name__ == "__main__":
