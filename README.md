@@ -18,6 +18,27 @@ claim to be the official virtax package):
   per-branch egress rules, meter locally, keep the winner, discard or roll
   back the rest.
 
+## Proof at a glance
+
+Measured, fake-tested, and not-yet-proven are labelled as such; the
+linked page is the evidence, this table is only the index. Gaps are
+spelled out in [Status / honesty box](#status--honesty-box) below.
+
+| Claim | Evidence | Where |
+|---|---|---|
+| Python SDK namespace parity | 177/177 methods, sync **and** async, mirroring the TypeScript SDK surface | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/API.md](docs/API.md) |
+| Control-API coverage in the fake | 155/155 control RPCs have in-memory fake handlers (`virtax.testing`) | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md) |
+| Unit suite | 216 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
+| Egress actually filters (positive control) | Real cluster with outside NAT: off reached nothing, allowlist reached only the allowed host, open reached everything, `positive_control: true` — virtax 0.1.19, re-verified on 0.1.21 | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
+| Upstream findings | Allow rules alone do not close egress (measured on a real cluster, fixed with deny catch-alls and refused in code); fork/rollback egress non-inheritance (#2174) and gateway-DNS-under-egress-off defended explicitly | [docs/UPSTREAM_FINDINGS.md](docs/UPSTREAM_FINDINGS.md) |
+| Prompt-injection containment | 16/16 runs contained, 64/64 channel attempts blocked against the fake (wire config evaluated; the fake does not enforce policy), plus 8/8 runs / 32/32 channels in real machines on CI | [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
+| Checkpoint / fork speed | Checkpoint mean 0.112 s, fork 1/2/4/8 mean 0.134/0.227/0.434/0.883 s (n=3, boxd host, 16 vCPU; nested-VM 0.1.21 checkpoint mean was 0.314 s) | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
+| Transactional steps | `run_transactional`: checkpoint → commit on exit 0, rewind to the pre-step point on failure/exception, egress preset preserved, never silently widened | [docs/API.md](docs/API.md), `tests/test_transactional.py` |
+| Attestation | `attestation(branch)` hash-chained timeline bundle; `verify_attestation` fails a tampered or reordered step | [docs/API.md](docs/API.md), `tests/test_transactional.py` |
+| Dashboard / metrics | Stdlib-only read-only dashboard (`branchbox.server`): KPI/SVG panels, branch + timeline + attestation views, live SSE event stream, Prometheus `/metrics`; loopback by default, token required off-loopback | [docs/API.md](docs/API.md), [docs/DOSSIER.md](docs/DOSSIER.md) |
+| Guest/host service runtimes | `serve_guest_service` / `host_service_runtime` unit-tested over real unix-socket gRPC round trips; live service-slot proof package is ready, live run **pending — not yet proven** | [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) |
+| Human review gate | `review()` binds both filesystems' fingerprints into a digest; `keep_approved(..., approved_by=...)` recomputes it, so a branch changed after review cannot ride the old approval | [docs/API.md](docs/API.md), [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
+
 ## Quick start (SDK)
 
 ```python
@@ -159,7 +180,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 213 unit
+  and async, 155/155 control RPCs with in-memory fake handlers, 216 unit
   tests (see ARCHITECTURE.md for the exact inventory,
   docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the
@@ -203,6 +224,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 
 ## License
 
-Apache-2.0, same as the virtax SDKs and API.
+Apache-2.0, same as the virtax SDKs and API. Full text in
+[LICENSE](LICENSE); bundled-descriptor attribution in [NOTICE](NOTICE).
 
 Audit hardening (0.2.0, see CHANGELOG.md): egress actions/protocols are canonicalised and split catch-all allow unions are rejected across ports/protocols, IPv4-embedded IPv6 included; checkpoints write a random marker and forks are only verified when it stream-hashes back intact; unverified branches cannot be kept/discarded without force; snapshots stream-hash files with directory/depth/total-byte bounds, fingerprint dirs/modes, and never follow symlinks or read special files. Candidates can be held hibernated while a human decides (`hold_for_review`), points can be pinned for warm forks, and branches can fork nested attempts with lineage. Field map and named gaps: [docs/POSITIONING.md](docs/POSITIONING.md).
