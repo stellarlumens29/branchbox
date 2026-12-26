@@ -4,7 +4,7 @@
 # host_probe. Build from the repo root and push to a registry the
 # cluster can pull (a local registry on the nested VM works):
 #   docker build -f examples/Dockerfile.guest-host-proof \
-#     -t <registry>/branchbox-proof:2 .
+#     -t <registry>/branchbox-proof:3 .
 # Then use that image in cluster.toml (guest + host services, via
 # the /branchbox-service launcher below) and as
 # BRANCHBOX_PROOF_IMAGE for the client leg. Bump the tag on every
@@ -35,4 +35,5 @@ RUN /usr/local/bin/python3 -c "import virtax, grpc, google.protobuf" \
  && /usr/local/bin/python3 -c "import importlib.util; spec=importlib.util.spec_from_file_location('gh','/opt/branchbox/examples/guest_host_live_slot.py'); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); assert m.parse_mode(['guest','/run/g.sock'])[0]=='guest'; assert m.parse_mode(['host','--listen=10.64.0.10:80'])[0]=='host'" \
  && sh -n /branchbox-service \
  && BRANCHBOX_SERVICE_DRY_RUN=1 /branchbox-service guest /run/g.sock \
- && BRANCHBOX_SERVICE_DRY_RUN=1 /branchbox-service host --listen=10.64.0.10
+ && BRANCHBOX_SERVICE_DRY_RUN=1 /branchbox-service host --listen=10.64.0.10 \
+ && BRANCHBOX_SERVICE_DRY_RUN=1 /branchbox-service host --listen=10.64.0.10 | grep -q "loader=/lib/"

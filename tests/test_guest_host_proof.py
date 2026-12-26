@@ -673,7 +673,8 @@ class ServiceLauncherTests(unittest.TestCase):
             "#!/bin/sh\n"
             "echo \"FAKE-PYTHON args=$*\"\n"
             "echo \"LD_LIBRARY_PATH=$LD_LIBRARY_PATH\"\n"
-            "echo \"PYTHONPATH=$PYTHONPATH\"\n")
+            "echo \"PYTHONPATH=$PYTHONPATH\"\n"
+            "echo \"PYTHONHOME=$PYTHONHOME\"\n")
         fake.chmod(0o755)
         launcher = root / "branchbox-service"
         shutil.copy(pathlib.Path(__file__).parent.parent /
@@ -724,6 +725,43 @@ class ServiceLauncherTests(unittest.TestCase):
             self.assertIn(f"LD_LIBRARY_PATH={root}/usr/local/lib",
                           run.stdout)
 
+    def test_image_loader_exec_with_library_path(self):
+        # The program loads its libraries from the worker/machine,
+        # not its image (docs "Build the image"): the launcher must
+        # exec the image's own loader over the image's lib dirs,
+        # with PYTHONHOME pinned (under an explicit loader
+        # /proc/self/exe is the loader, not python).
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, launcher = self._layout(tmp)
+            ld_dir = root / "lib/x86_64-linux-gnu"
+            ld_dir.mkdir(parents=True)
+            loader = ld_dir / "ld-linux-x86-64.so.2"
+            loader.write_text(
+                "#!/bin/sh\n"
+                "echo \"FAKE-LOADER args=$*\"\n"
+                "echo \"PYTHONHOME=$PYTHONHOME\"\n")
+            loader.chmod(0o755)
+            run = self._run(
+                [str(launcher), "host", "--listen=10.64.0.10",
+                 "--config=/cfg.json", "--worker=/w.sock"],
+                cwd=tmp)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("FAKE-LOADER args=--library-path "
+                          f"{root}/usr/local/lib:"
+                          f"{root}/usr/lib/x86_64-linux-gnu:",
+                          run.stdout)
+            self.assertIn(
+                f"{root}/usr/local/bin/python3 "
+                f"{root}/opt/branchbox/examples/"
+                "guest_host_live_slot.py host "
+                "--listen=10.64.0.10", run.stdout)
+            self.assertIn(f"PYTHONHOME={root}/usr/local",
+                          run.stdout)
+            self.assertIn("branchbox-service: mode=host "
+                          f"root={root} loader={loader}",
+                          run.stderr)
+
     def test_missing_layout_fails_loud_not_silent(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -752,4 +790,4 @@ class ServiceLauncherTests(unittest.TestCase):
                       "/branchbox-service", dockerfile)
         self.assertIn("RUN chmod 755 /branchbox-service",
                       dockerfile)
-        self.assertIn("branchbox-proof:2", dockerfile)
+        self.assertIn("branchbox-proof:3", dockerfile)

@@ -20,8 +20,8 @@ operator-run verifier.
 
 ```sh
 docker build -f examples/Dockerfile.guest-host-proof \
-  -t <registry>/branchbox-proof:2 .
-docker push <registry>/branchbox-proof:2
+  -t <registry>/branchbox-proof:3 .
+docker push <registry>/branchbox-proof:3
 ```
 
    The image carries the repo at `/opt/branchbox` (layout
@@ -42,14 +42,14 @@ docker push <registry>/branchbox-proof:2
 ```toml
 [[cluster.guest_services]]
 name = "branchbox-echo"
-image = "<registry>/branchbox-proof:2"
+image = "<registry>/branchbox-proof:3"
 command = ["/branchbox-service", "guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 
 [[cluster.host_services]]
 name = "branchbox-whois"
 at = "10.64.0.10"
-image = "<registry>/branchbox-proof:2"
+image = "<registry>/branchbox-proof:3"
 command = ["/branchbox-service", "host"]
 ```
 
@@ -209,5 +209,40 @@ cannot find exits 127 with the reason on stderr (host log:
 worker). The host bind also no longer falls back to 0.0.0.0:
 the contract is listen at the service address and nowhere else,
 and a wildcard bind would expose `/whois` on worker interfaces.
-Live re-run must rebuild/push tag `:2`, apply it in
+Live re-run must rebuild/push tag `:3`, apply it in
 `cluster.toml`, and restart via `up` before the client leg.
+
+Still-refused diagnosis (27 Dec 2026, launcher tag `:2` run): both
+legs refused again. The first launcher fixed the script path but
+left the library closure to the ambient root:
+`LD_LIBRARY_PATH=usr/local/lib` covers libpython only, while the
+stdlib extension modules and grpcio also need the image's
+libssl/libcrypto/libexpat/libstdc++ from its multiarch lib dir --
+and that dir cannot simply join `LD_LIBRARY_PATH`, because it
+also holds the image's libc (Debian trixie, newer than the Ubuntu
+nested worker's), which the ambient loader must never load. That
+is exactly upstream's warning that the program loads its
+libraries from the worker/machine and a static program is the
+easy shape. Fix in tag `:3`: `/branchbox-service` canonicalises
+the files root to an absolute path and execs the image's own
+dynamic loader (`lib/<triplet>/ld-linux-*.so.*` under the root,
+never the `lib64/` symlink, whose target may escape to the
+ambient root) with `--library-path` over the image's
+`usr/local/lib` + multiarch lib dirs, on the image's python and
+script, with `PYTHONHOME=<root>/usr/local` pinned (under an
+explicit loader `/proc/self/exe` is the loader, so prefix
+detection cannot be trusted). The whole closure -- loader, libc,
+libpython, extension deps, grpcio -- is then the image's, as
+inside the container, with no chroot. No image loader present
+(fake layout / static image) falls back to direct exec. The
+launcher also prints one startup line (`mode/root/loader/python`)
+to stderr, so the host log
+(`/var/lib/virtax/services/host/branchbox-whois/log`) shows which
+root and loader actually ran. Tag bumped `:2` -> `:3` on purpose:
+the worker keeps a host service whose image/command/config match
+its configuration, so reusing `:2` could keep the old process and
+files and refuse identically. Live re-run must rebuild/push
+`:3`, apply it in `cluster.toml` for both services and
+`BRANCHBOX_PROOF_IMAGE`, restart via `up`, then run the client
+leg; if a leg still refuses, read the startup line in the host
+log before changing anything else.
