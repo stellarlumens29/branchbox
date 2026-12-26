@@ -20,13 +20,18 @@ operator-run verifier.
 
 ```sh
 docker build -f examples/Dockerfile.guest-host-proof \
-  -t <registry>/branchbox-proof:1 .
-docker push <registry>/branchbox-proof:1
+  -t <registry>/branchbox-proof:2 .
+docker push <registry>/branchbox-proof:2
 ```
 
    The image carries the repo at `/opt/branchbox` (layout
    preserved: `examples/` next to `src/`) plus `grpcio` and
    `protobuf`, and fails its own build if the SDK cannot import.
+   Bump the tag on every rebuild: the worker keeps a host service
+   it finds matching its configuration, so a same-tag rebuild may
+   never restart it. The service command is the image-root
+   launcher `/branchbox-service`, never python + an absolute
+   script path -- see the no-chroot diagnosis below.
    Use it for both services in step 2 and as
    `BRANCHBOX_PROOF_IMAGE` in step 3. The client leg needs the
    same two packages wherever it runs.
@@ -37,15 +42,15 @@ docker push <registry>/branchbox-proof:1
 ```toml
 [[cluster.guest_services]]
 name = "branchbox-echo"
-image = "<registry>/branchbox-proof:1"
-command = ["/usr/local/bin/python3", "/opt/branchbox/examples/guest_host_live_slot.py", "guest"]
+image = "<registry>/branchbox-proof:2"
+command = ["/branchbox-service", "guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 
 [[cluster.host_services]]
 name = "branchbox-whois"
 at = "10.64.0.10"
-image = "<registry>/branchbox-proof:1"
-command = ["/usr/local/bin/python3", "/opt/branchbox/examples/guest_host_live_slot.py", "host"]
+image = "<registry>/branchbox-proof:2"
+command = ["/branchbox-service", "host"]
 ```
 
    If you change `at`, pass the same address to the client as
@@ -166,7 +171,7 @@ image as committed could not build at all — fixed with
 a build check that also loads the proof script in guest/host
 shape. The host service now retries binding its listen address
 (the worker may start it before 10.64.0.10 is assigned, dying
-EADDRNOTAVAIL) and falls back to 0.0.0.0 on the same port;
+EADDRNOTAVAIL), retrying the exact address only;
 privileged-port PermissionError is diagnosed, not retried.
 `who_is` and each echo attempt are time-bounded (10s / 15s) so a
 still-starting service retries inside the readiness window
@@ -175,3 +180,34 @@ envelope (connection refused / timed out verbatim), a failed leg
 captures the machine log tail before cleanup deletes it, and the
 guest runtime creates its socket parent directory. Live re-run
 with a freshly built proof image is still required.
+
+Connection-refused diagnosis (26 Dec 2026, both legs refused
+while both services listed): neither the worker nor init changes
+the program's root (docs.virtax.dev/setup/services, "Build the
+image"). Host image files land in
+`/var/lib/virtax/services/host/NAME/files` and run as a plain
+process on the worker; guest files land in
+`/virtax/services/NAME/` inside the machine. Only the command
+path is taken inside the image's files -- every other absolute
+path in argv resolves in the worker/machine root. The old recipe
+`["/usr/local/bin/python3",
+"/opt/branchbox/examples/guest_host_live_slot.py", ...]`
+therefore started the image's python on a script path that does
+not exist in that root: python exited immediately, init/worker
+restarted it with backoff (up to 30s), and callers saw exactly
+connection refused -- guest socket unanswered, host address RST
+-- while listing legs stayed green. The slot environment also
+holds PATH/variables only, so the image's ENV (PYTHONPATH,
+LD_LIBRARY_PATH) never applied. Fix: `/branchbox-service`
+(`examples/branchbox-service.sh`, image root, mode 755) locates
+the service-files root (cwd, its own directory, the documented
+absolute locations, then container root), exports the image's
+`usr/local/lib` + site-packages + `opt/branchbox/src`, and execs
+the image's python on the script under that root; a layout it
+cannot find exits 127 with the reason on stderr (host log:
+`/var/lib/virtax/services/host/branchbox-whois/log` on the
+worker). The host bind also no longer falls back to 0.0.0.0:
+the contract is listen at the service address and nowhere else,
+and a wildcard bind would expose `/whois` on worker interfaces.
+Live re-run must rebuild/push tag `:2`, apply it in
+`cluster.toml`, and restart via `up` before the client leg.

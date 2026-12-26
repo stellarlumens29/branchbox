@@ -316,8 +316,10 @@ def bind_host_server(server_cls, handler, host, port, *,
     races: the service address (10.64.0.10) may not be assigned to
     an interface yet when the worker starts this process, so an
     immediate bind dies EADDRNOTAVAIL and every probe is refused.
-    Retry the exact address, then fall back to 0.0.0.0 on the same
-    port (routing still delivers only via the service address).
+    Retry the exact address only -- never a wildcard fallback:
+    the worker contract is "listen there and nowhere else"
+    (docs.virtax.dev/setup/services), and 0.0.0.0 on the worker
+    would also expose /whois on the worker's own interfaces.
     PermissionError (privileged port, non-root) is not retried --
     it will not heal -- and is re-raised with that diagnosis.
     Returns (server, bound_host)."""
@@ -334,11 +336,6 @@ def bind_host_server(server_cls, handler, host, port, *,
             last = error
             if attempt + 1 < attempts:
                 sleep(pause)
-    if host not in ("0.0.0.0", "::", ""):
-        try:
-            return server_cls(("0.0.0.0", port), handler), "0.0.0.0"
-        except OSError:
-            pass
     raise last
 
 

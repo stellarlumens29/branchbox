@@ -582,15 +582,22 @@ class WorkerInitDiagnosisTests(unittest.TestCase):
         self.assertEqual(bound, "10.64.0.10")
         self.assertEqual(len(made), 3)
 
-    def test_bind_falls_back_to_wildcard(self):
+    def test_bind_never_falls_back_to_wildcard(self):
+        # Worker contract: listen at the service address and
+        # nowhere else. A wildcard bind would expose /whois on
+        # the worker's own interfaces, so exhausting the retries
+        # must raise, never widen.
+        tried = []
+
         class Picky:
             def __init__(self, addr, handler):
-                if addr[0] != "0.0.0.0":
-                    raise OSError(99, "Cannot assign requested address")
-        server, bound = mod.bind_host_server(
-            Picky, object(), "10.64.0.10", 80,
-            attempts=2, pause=0, sleep=lambda _: None)
-        self.assertEqual(bound, "0.0.0.0")
+                tried.append(addr)
+                raise OSError(99, "Cannot assign requested address")
+        with self.assertRaises(OSError):
+            mod.bind_host_server(
+                Picky, object(), "10.64.0.10", 80,
+                attempts=3, pause=0, sleep=lambda _: None)
+        self.assertEqual(tried, [("10.64.0.10", 80)] * 3)
 
     def test_bind_permission_error_diagnosed_not_retried(self):
         calls = []
@@ -640,3 +647,109 @@ class QueueCollectTimeoutTests(unittest.TestCase):
         with self.assertRaises(VirtaxError) as ctx:
             _QueueIterable().collect(timeout=0.05)
         self.assertEqual(ctx.exception.failure.code, "timed-out")
+
+
+class ServiceLauncherTests(unittest.TestCase):
+    """examples/branchbox-service.sh: neither the worker nor init
+    chroots into the service image files, so the launcher must
+    locate the files root itself and exec the image's python on
+    the script under it. Simulated layout, fake python."""
+
+    def _layout(self, tmp):
+        import os
+        import shutil
+        root = pathlib.Path(tmp) / "files"
+        (root / "opt/branchbox/examples").mkdir(parents=True)
+        (root / "opt/branchbox/src/virtax").mkdir(parents=True)
+        (root / "usr/local/bin").mkdir(parents=True)
+        (root / "usr/local/lib/python3.12/site-packages").mkdir(
+            parents=True)
+        (root / "opt/branchbox/examples/"
+         "guest_host_live_slot.py").write_text("# proof\n")
+        (root / "opt/branchbox/src/virtax/"
+         "descriptor.bin").write_bytes(b"\x00")
+        fake = root / "usr/local/bin/python3"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "echo \"FAKE-PYTHON args=$*\"\n"
+            "echo \"LD_LIBRARY_PATH=$LD_LIBRARY_PATH\"\n"
+            "echo \"PYTHONPATH=$PYTHONPATH\"\n")
+        fake.chmod(0o755)
+        launcher = root / "branchbox-service"
+        shutil.copy(pathlib.Path(__file__).parent.parent /
+                    "examples" / "branchbox-service.sh", launcher)
+        launcher.chmod(0o755)
+        return root, launcher
+
+    def _run(self, argv, cwd, env=None):
+        import os
+        import subprocess
+        clean = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        clean.update(env or {})
+        return subprocess.run(argv, cwd=cwd, env=clean,
+                              capture_output=True, text=True,
+                              timeout=30)
+
+    def test_guest_shape_resolves_from_files_cwd(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, launcher = self._layout(tmp)
+            # Init: cwd is the service files dir, socket appended.
+            run = self._run([str(launcher), "guest",
+                             "/run/virtax/services/x.sock"],
+                            cwd=root)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn(
+                "opt/branchbox/examples/guest_host_live_slot.py "
+                "guest /run/virtax/services/x.sock", run.stdout)
+            self.assertIn("usr/local/lib", run.stdout)
+            self.assertIn("site-packages", run.stdout)
+
+    def test_host_shape_resolves_from_own_dir_elsewhere(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, launcher = self._layout(tmp)
+            # Worker: cwd may not be the files dir; $0 locates it,
+            # and --listen/--config/--worker pass through intact.
+            run = self._run(
+                [str(launcher), "host", "--listen=10.64.0.10",
+                 "--config=/cfg.json", "--worker=/w.sock"],
+                cwd=tmp)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn(
+                f"{root}/opt/branchbox/examples/"
+                "guest_host_live_slot.py host "
+                "--listen=10.64.0.10 --config=/cfg.json "
+                "--worker=/w.sock", run.stdout)
+            self.assertIn(f"LD_LIBRARY_PATH={root}/usr/local/lib",
+                          run.stdout)
+
+    def test_missing_layout_fails_loud_not_silent(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = pathlib.Path(tmp) / "branchbox-service"
+            import shutil
+            shutil.copy(pathlib.Path(__file__).parent.parent /
+                        "examples" / "branchbox-service.sh",
+                        launcher)
+            launcher.chmod(0o755)
+            run = self._run([str(launcher), "guest", "/run/x.sock"],
+                            cwd=tmp)
+            self.assertEqual(run.returncode, 127)
+            self.assertIn("cannot locate proof image files",
+                          run.stderr)
+
+    def test_bad_mode_and_dockerfile_launcher(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, launcher = self._layout(tmp)
+            run = self._run([str(launcher), "client"], cwd=root)
+            self.assertEqual(run.returncode, 2)
+        dockerfile = (pathlib.Path(__file__).parent.parent /
+                      "examples" / "Dockerfile.guest-host-proof"
+                      ).read_text()
+        self.assertIn("COPY examples/branchbox-service.sh "
+                      "/branchbox-service", dockerfile)
+        self.assertIn("RUN chmod 755 /branchbox-service",
+                      dockerfile)
+        self.assertIn("branchbox-proof:2", dockerfile)
