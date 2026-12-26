@@ -19,8 +19,8 @@ operator-run verifier.
    26 Dec 2026 boxd run failed `guest_echo`/`host_probe`:
 
 ```sh
-sh examples/push_proof_image.sh <registry>/branchbox-proof:6
-# must print: PROOF-IMAGE-RESULT ... manifest=ok digest=sha256:... tags=ok
+sh examples/push_proof_image.sh <registry>/branchbox-proof:7
+# must print: PROOF-IMAGE-RESULT ... manifest=ok digest=sha256:... blobs=N tags=ok
 ```
 
    The image carries the repo at `/opt/branchbox` (layout
@@ -32,14 +32,19 @@ sh examples/push_proof_image.sh <registry>/branchbox-proof:6
    Bump the tag on every rebuild: the worker keeps a host service
    it finds matching its configuration, so a same-tag rebuild may
    never restart it. The push script is fail-closed: single
-   platform, no provenance/SBOM attestation index (one plain
-   manifest per tag), then it reads the registry manifest
-   endpoint for the exact tag and requires HTTP 200, a
-   `Docker-Content-Digest`, and the tag in `tags/list` -- a
-   tags list alone never proved a manifest exists. Do not
-   touch `cluster.toml` or restart until it prints
-   `manifest=ok`; `manifest=missing` names the failing stage
-   (build / push / manifest / manifest-auth / tags). One exact
+   platform, `oci-mediatypes=true`, no provenance/SBOM
+   attestation index (one plain OCI manifest per tag), then it
+   reads the registry manifest endpoint for the exact tag and
+   requires HTTP 200, a `Docker-Content-Digest` matching the
+   served bytes, one OCI image manifest (not index/list, not
+   Docker media types), fetchable config + layer blobs (config
+   platform checked, layers Range-fetched), and the tag in
+   `tags/list` -- a tags list alone never proved a manifest
+   exists, and a manifest alone never proved blobs fetch. Do
+   not touch `cluster.toml` or restart until it prints
+   `manifest=ok ... blobs=N`; `manifest=missing` names the
+   failing stage (build-push / manifest / manifest-auth /
+   manifest-parse / blob / config-platform / tags). One exact
    cluster-facing reference everywhere: the string pushed and
    verified must be byte-identical in `cluster.toml` (both
    services) and `BRANCHBOX_PROOF_IMAGE`. Loopback references
@@ -49,12 +54,12 @@ sh examples/push_proof_image.sh <registry>/branchbox-proof:6
    and to a worker localhost is the worker itself. On the
    nested boxd setup, run the push script inside the nested
    guest with the guest-facing reference (e.g.
-   `10.0.2.15:5000/branchbox-proof:6`) and make sure the
+   `10.0.2.15:5000/branchbox-proof:7`) and make sure the
    registry there binds `0.0.0.0:5000`, not `127.0.0.1` -- a
    loopback-bound registry serves the tunnel and refuses the
    cluster. If the image was pushed some other way, run
    `sh examples/push_proof_image.sh --verify-only
-   <registry>/branchbox-proof:6` from inside the guest and
+   <registry>/branchbox-proof:7` from inside the guest and
    require `manifest=ok` on that exact reference first. The service
    command is the image-root launcher `/branchbox-service`, never python + an absolute
    script path -- see the no-chroot diagnosis below.
@@ -68,14 +73,14 @@ sh examples/push_proof_image.sh <registry>/branchbox-proof:6
 ```toml
 [[cluster.guest_services]]
 name = "branchbox-echo"
-image = "<registry>/branchbox-proof:6"
+image = "<registry>/branchbox-proof:7"
 command = ["/branchbox-service", "guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 
 [[cluster.host_services]]
 name = "branchbox-whois"
 at = "10.64.0.10"
-image = "<registry>/branchbox-proof:6"
+image = "<registry>/branchbox-proof:7"
 command = ["/branchbox-service", "host"]
 ```
 
@@ -235,7 +240,7 @@ cannot find exits 127 with the reason on stderr (host log:
 worker). The host bind also no longer falls back to 0.0.0.0:
 the contract is listen at the service address and nowhere else,
 and a wildcard bind would expose `/whois` on worker interfaces.
-Live re-run must rebuild/push the current tag (`:6`, see
+Live re-run must rebuild/push the current tag (`:7`, see
 address-mismatch diagnosis below), apply it in `cluster.toml`,
 and restart via `up` before the client leg.
 
@@ -269,7 +274,7 @@ root and loader actually ran. Tag bumped `:2` -> `:3` on purpose:
 the worker keeps a host service whose image/command/config match
 its configuration, so reusing `:2` could keep the old process and
 files and refuse identically. Live re-run must rebuild/push
-the current tag (`:6`), apply it in `cluster.toml` for both
+the current tag (`:7`), apply it in `cluster.toml` for both
 services and `BRANCHBOX_PROOF_IMAGE`, restart via `up`, then
 run the client leg; if a leg still refuses, read the startup
 line in the host log before changing anything else.
@@ -293,7 +298,7 @@ image whose deps are not vendored cannot build. The launcher startup
 line now also prints `pythonpath=`, so the host log shows the exact
 search path a refused leg ran with. Tag bumped `:3` -> `:4` on
 purpose (worker keeps a matching host service). Superseded by
-`:6` below; until a client leg exits 0 the live slot is still
+`:7` below; until a client leg exits 0 the live slot is still
 not claimed.
 
 Manifest-missing diagnosis (27 Dec 2026): a live run reached the
@@ -314,7 +319,7 @@ as missing) and the tag appears in `tags/list`, printing one
 `PROOF-IMAGE-RESULT ... manifest=ok digest=sha256:...` line.
 Tag bumped `:4` -> `:5` on purpose: `:4` is the tag with the
 missing manifest, and the worker keeps a matching host
-service. Superseded by `:6` below; until a client leg exits 0
+service. Superseded by `:7` below; until a client leg exits 0
 the live slot is still not claimed.
 
 Address-mismatch diagnosis (27 Dec 2026): tag `:5` verified
@@ -336,7 +341,7 @@ inside the guest before any restart. Tag bumped `:5` -> `:6`
 on purpose (worker keeps a matching host service). Live
 re-run: registry in the nested guest bound to `0.0.0.0:5000`,
 push script run inside the guest for
-`10.0.2.15:5000/branchbox-proof:6` (or `--verify-only` that
+`10.0.2.15:5000/branchbox-proof:7` (or `--verify-only` that
 exact reference there) with `manifest=ok`, only then apply
 `:6` in `cluster.toml` for both services and
 `BRANCHBOX_PROOF_IMAGE`, restart via `up`, then run the

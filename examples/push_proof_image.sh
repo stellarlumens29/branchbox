@@ -11,19 +11,28 @@
 # This script is fail-closed: it exits non-zero and prints
 # manifest=missing unless the registry answers the manifest
 # endpoint for the exact tag with HTTP 200 and a
-# Docker-Content-Digest, and the tag appears in tags/list.
-# Only then may cluster.toml point at the image and `up` run.
+# Docker-Content-Digest, the tag appears in tags/list, the
+# manifest is one OCI image manifest (not an index/list), and
+# every config/layer blob it names can actually be fetched
+# from that registry. Only then may cluster.toml point at the
+# image and `up` run. A live tag :6 run verified manifest=ok
+# while the worker repeated GET manifests/<tag> and never
+# fetched a blob: manifest presence alone does not prove the
+# puller can get config/layers, so blobs are verified too.
 #
-# The build is also pinned to one plain manifest: single
-# platform, no provenance/SBOM attestation index. An attestation
-# index makes the tag resolve to a manifest list whose entries
-# a small local registry (or the virtax puller) may not serve
-# the way a plain image manifest is served; the proof needs
-# exactly one pullable manifest per tag, nothing fancier.
+# The build is also pinned to one plain OCI manifest: single
+# platform, oci-mediatypes=true, no provenance/SBOM attestation
+# index. An attestation index makes the tag resolve to a
+# manifest list whose entries a small local registry (or the
+# virtax puller) may not serve the way a plain image manifest
+# is served; the proof needs exactly one pullable OCI manifest
+# per tag, with OCI config/layer media types, nothing fancier.
+# Docker-media-type manifests are rejected at verify time for
+# the same reason: the worker is an OCI puller.
 #
 # Usage (repo root, registry reachable from here AND the cluster):
-#   sh examples/push_proof_image.sh <registry>/branchbox-proof:6
-#   sh examples/push_proof_image.sh --verify-only <registry>/branchbox-proof:6
+#   sh examples/push_proof_image.sh <registry>/branchbox-proof:7
+#   sh examples/push_proof_image.sh --verify-only <registry>/branchbox-proof:7
 #
 # ONE exact cluster-facing reference everywhere: the string pushed
 # and verified here must be byte-identical to the image in
@@ -68,10 +77,11 @@ fail() {
 # --- validate the reference: explicit registry + explicit tag ---
 case "$IMAGE" in
   */*) ;;
-  *) echo "usage: sh examples/push_proof_image.sh [--verify-only] <registry>/branchbox-proof:6" >&2; exit 2 ;;
+  *) echo "usage: sh examples/push_proof_image.sh [--verify-only] <registry>/branchbox-proof:7" >&2; exit 2 ;;
 esac
 case "$IMAGE" in
-  *@*) echo "digest references cannot be pushed as a tag: $IMAGE" >&2; exit 2 ;;
+  *@*|*,*|*' '*)
+    echo "image reference must be one plain registry/repo:tag: $IMAGE" >&2; exit 2 ;;
 esac
 REGISTRY="${IMAGE%%/*}"
 REST="${IMAGE#*/}"
@@ -84,7 +94,7 @@ esac
 # cluster.toml it would point each worker at itself.
 case "$REGISTRY" in
   '[::1]'*|localhost|localhost:*|127.*|0.0.0.0|0.0.0.0:*)
-    echo "loopback registry reference cannot be pulled by the cluster: $IMAGE (use the exact cluster-facing reference, e.g. 10.0.2.15:5000/branchbox-proof:6, run inside the guest)" >&2
+    echo "loopback registry reference cannot be pulled by the cluster: $IMAGE (use the exact cluster-facing reference, e.g. 10.0.2.15:5000/branchbox-proof:7, run inside the guest)" >&2
     exit 2 ;;
 esac
 case "$REST" in
@@ -103,25 +113,6 @@ fi
 cd "$(dirname "$0")/.." || exit 1
 : >"$LOG" || exit 1
 
-if [ "$VERIFY_ONLY" -eq 0 ]; then
-# --- build: one platform, one plain manifest, no attestations ---
-PLATFORM="${PROOF_IMAGE_PLATFORM:-linux/amd64}"
-if docker buildx version >>"$LOG" 2>&1; then
-  docker buildx build --platform "$PLATFORM" \
-    --provenance=false --sbom=false --load \
-    -f examples/Dockerfile.guest-host-proof -t "$IMAGE" . \
-    >>"$LOG" 2>&1 || fail build -
-else
-  docker build -f examples/Dockerfile.guest-host-proof \
-    -t "$IMAGE" . >>"$LOG" 2>&1 || fail build -
-fi
-docker image inspect "$IMAGE" >>"$LOG" 2>&1 || fail inspect -
-
-# --- push ---
-docker push "$IMAGE" >>"$LOG" 2>&1 || fail push -
-fi
-
-# --- verify the registry serves THIS tag's manifest ---
 HOST="${REGISTRY%%:*}"
 SCHEME="${PROOF_REGISTRY_SCHEME:-}"
 if [ -z "$SCHEME" ]; then
@@ -134,22 +125,49 @@ if [ -z "$SCHEME" ]; then
 fi
 case "$SCHEME" in http|https) ;; *) fail scheme - ;; esac
 
+if [ "$VERIFY_ONLY" -eq 0 ]; then
+# --- build: one platform, one plain manifest, no attestations ---
+PLATFORM="${PROOF_IMAGE_PLATFORM:-linux/amd64}"
+if docker buildx version >>"$LOG" 2>&1; then
+  # Push straight from buildx with OCI media types pinned: a
+  # --load + docker push round trip can re-emit Docker media
+  # types, which the OCI puller then refuses before blobs.
+  INSECURE=""
+  [ "$SCHEME" = "http" ] && INSECURE=",registry.insecure=true"
+  docker buildx build --platform "$PLATFORM" \
+    --provenance=false --sbom=false \
+    --output "type=image,name=$IMAGE,push=true,oci-mediatypes=true$INSECURE" \
+    -f examples/Dockerfile.guest-host-proof . \
+    >>"$LOG" 2>&1 || fail build-push -
+else
+  docker build -f examples/Dockerfile.guest-host-proof \
+    -t "$IMAGE" . >>"$LOG" 2>&1 || fail build -
+  docker image inspect "$IMAGE" >>"$LOG" 2>&1 || fail inspect -
+  docker push "$IMAGE" >>"$LOG" 2>&1 || fail push -
+fi
+fi
+
+# --- verify the registry serves THIS tag manifest + blobs ---
+
 ACCEPT="application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json"
 
 # curl with optional registry auth via config on stdin, so the
 # password never appears in argv or the terminal.
 registry_get() {
-  # $1 url, $2 body file, $3 headers file; prints HTTP code
+  # $1 url, $2 body file, $3 headers file, $4 optional Range;
+  # prints HTTP code
+  RANGE_ARGS=""
+  [ -n "${4:-}" ] && RANGE_ARGS="-H Range:$4"
   if [ -n "${PROOF_REGISTRY_USERNAME:-}" ]; then
     # Escape for curl config syntax; a quote/backslash/newline in
     # a credential must not become extra curl options.
     esc_user="$(printf '%s' "$PROOF_REGISTRY_USERNAME" | tr -d '\n\r' | sed 's/\\/\\\\/g; s/"/\\"/g')"
     esc_pass="$(printf '%s' "${PROOF_REGISTRY_PASSWORD:-}" | tr -d '\n\r' | sed 's/\\/\\\\/g; s/"/\\"/g')"
     printf 'user = "%s:%s"\n' "$esc_user" "$esc_pass" | \
-      curl -sS -K - -H "Accept: $ACCEPT" \
+      curl -sS -K - -H "Accept: $ACCEPT" $RANGE_ARGS \
         -o "$2" -D "$3" -w '%{http_code}' "$1" 2>>"$LOG"
   else
-    curl -sS -H "Accept: $ACCEPT" \
+    curl -sS -H "Accept: $ACCEPT" $RANGE_ARGS \
       -o "$2" -D "$3" -w '%{http_code}' "$1" 2>>"$LOG"
   fi
 }
@@ -190,6 +208,77 @@ if [ "$CODE" != "200" ] || [ -z "$DIGEST" ]; then
   fail manifest "${CODE:-000}"
 fi
 
+# Manifest digest must match the bytes served, and the manifest
+# must be one OCI image manifest naming fetchable blobs. The
+# worker repeating GET manifest without a blob fetch is the
+# failure this closes: prove config + every layer can be
+# fetched (first byte, Range) from the cluster-facing registry,
+# and the config blob says the expected os/architecture.
+command -v python3 >/dev/null 2>&1 || fail manifest-parse -
+BLOBS="$(python3 - "$TMPDIR_WORK/manifest.json" "$DIGEST" <<'PYEOF'
+import hashlib, json, re, sys
+path, digest = sys.argv[1], sys.argv[2]
+raw = open(path, "rb").read()
+if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
+    sys.exit(3)
+try:
+    m = json.loads(raw)
+except Exception:
+    sys.exit(4)
+if m.get("mediaType") != "application/vnd.oci.image.manifest.v1+json":
+    sys.exit(5)
+if "manifests" in m:
+    sys.exit(6)
+config = m.get("config") or {}
+layers = m.get("layers") or []
+if config.get("mediaType") != "application/vnd.oci.image.config.v1+json":
+    sys.exit(7)
+if not layers:
+    sys.exit(8)
+digests = [config.get("digest", "")]
+for layer in layers:
+    if not str(layer.get("mediaType", "")).startswith(
+            "application/vnd.oci.image.layer.v1.tar"):
+        sys.exit(9)
+    digests.append(layer.get("digest", ""))
+for d in digests:
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", d or ""):
+        sys.exit(10)
+print("\n".join(digests))
+PYEOF
+)" || fail manifest-parse -
+BLOB_COUNT=0
+CONFIG_DIGEST=""
+for blob in $BLOBS; do
+  BLOB_COUNT=$((BLOB_COUNT + 1))
+  [ -z "$CONFIG_DIGEST" ] && CONFIG_DIGEST="$blob"
+  BLOB_URL="$SCHEME://$REGISTRY/v2/$REPO/blobs/$blob"
+  if [ "$BLOB_COUNT" -eq 1 ]; then
+    # Config blob: fetch whole (small) and check platform.
+    CODE="$(registry_get "$BLOB_URL" \
+      "$TMPDIR_WORK/config.json" "$TMPDIR_WORK/blob.headers")" || CODE="000"
+    case "$CODE" in 200|206) ;; *) fail blob "${CODE:-000}" ;; esac
+    python3 - "$TMPDIR_WORK/config.json" \
+        "${PROOF_IMAGE_PLATFORM:-linux/amd64}" <<'PYEOF' || fail config-platform -
+import json, sys
+try:
+    c = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+want_os, _, want_arch = sys.argv[2].partition("/")
+if c.get("os") != want_os or c.get("architecture") != want_arch:
+    sys.exit(2)
+PYEOF
+  else
+    CODE="$(registry_get "$BLOB_URL" \
+      "$TMPDIR_WORK/blob.bin" "$TMPDIR_WORK/blob.headers" \
+      "bytes=0-0")" || CODE="000"
+    case "$CODE" in 200|206) ;; *) fail blob "${CODE:-000}" ;; esac
+    [ -s "$TMPDIR_WORK/blob.bin" ] || fail blob-empty -
+  fi
+done
+[ "$BLOB_COUNT" -ge 2 ] || fail blob-count -
+
 TAGS_URL="$SCHEME://$REGISTRY/v2/$REPO/tags/list"
 CODE="$(registry_get "$TAGS_URL" \
   "$TMPDIR_WORK/tags.json" "$TMPDIR_WORK/tags.headers")" || CODE="000"
@@ -198,5 +287,5 @@ if [ "$CODE" != "200" ] || \
   fail tags "${CODE:-000}"
 fi
 
-echo "PROOF-IMAGE-RESULT image=$IMAGE manifest=ok digest=$DIGEST tags=ok verify_only=$VERIFY_ONLY log=$LOG"
+echo "PROOF-IMAGE-RESULT image=$IMAGE manifest=ok digest=$DIGEST blobs=$BLOB_COUNT tags=ok verify_only=$VERIFY_ONLY log=$LOG"
 exit 0

@@ -127,9 +127,9 @@ class PureHelperTests(unittest.TestCase):
                     # Address mismatch: cluster pulls the image,
                     # loopback points each worker at itself.
                     {"BRANCHBOX_PROOF_IMAGE":
-                     "localhost:5000/branchbox-proof:6"},
+                     "localhost:5000/branchbox-proof:7"},
                     {"BRANCHBOX_PROOF_IMAGE":
-                     "127.0.0.1:5000/branchbox-proof:6"}):
+                     "127.0.0.1:5000/branchbox-proof:7"}):
             with self.assertRaises(ValueError, msg=str(env)):
                 mod.proof_settings(env)
 
@@ -800,7 +800,7 @@ class ServiceLauncherTests(unittest.TestCase):
                       "/branchbox-service", dockerfile)
         self.assertIn("RUN chmod 755 /branchbox-service",
                       dockerfile)
-        self.assertIn("branchbox-proof:6", dockerfile)
+        self.assertIn("branchbox-proof:7", dockerfile)
 
     def test_grpcio_vendored_not_site_packages_only(self):
         # Slot run reported grpcio missing although the image
@@ -816,7 +816,7 @@ class ServiceLauncherTests(unittest.TestCase):
         self.assertIn("python3 -S -c", dockerfile)
         self.assertIn("grpc.__file__.startswith("
                       "'/opt/branchbox/vendor/')", dockerfile)
-        self.assertIn("branchbox-proof:6", dockerfile)
+        self.assertIn("branchbox-proof:7", dockerfile)
         launcher = (pathlib.Path(__file__).parent.parent /
                     "examples" / "branchbox-service.sh").read_text()
         self.assertIn('opt/branchbox/src:$prefix/opt/branchbox/vendor',
@@ -828,7 +828,7 @@ class PushProofImageTests(unittest.TestCase):
     """Registry tag manifest missing: the push must verify the
     registry serves the exact tag's manifest, fail-closed."""
 
-    def _run_script(self, tmp, image, manifest_code="200", extra=()):
+    def _run_script(self, tmp, image, manifest_code="200", extra=(), blob_code="200"):
         import os
         import subprocess
         import tempfile  # noqa: F401  (tmp is a TemporaryDirectory)
@@ -856,17 +856,25 @@ class PushProofImageTests(unittest.TestCase):
             "done\n"
             'case "$url" in\n'
             "  */tags/list)\n"
-            "    printf '{\"tags\":[\"6\"]}' >\"$body\"\n"
+            "    printf '{\"tags\":[\"7\"]}' >\"$body\"\n"
             "    printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' >\"$headers\"\n"
             "    printf '200' ;;\n"
+            "  */blobs/sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)\n"
+            "    code=\"${FAKE_BLOB_CODE:-200}\"\n"
+            "    printf '{\"os\":\"linux\",\"architecture\":\"amd64\"}' >\"$body\"\n"
+            "    printf 'HTTP/1.1 %s\\r\\n\\r\\n' \"$code\" >\"$headers\"\n"
+            "    printf '%s' \"$code\" ;;\n"
+            "  */blobs/*)\n"
+            "    code=\"${FAKE_BLOB_CODE:-200}\"\n"
+            "    printf 'x' >\"$body\"\n"
+            "    printf 'HTTP/1.1 %s\\r\\n\\r\\n' \"$code\" >\"$headers\"\n"
+            "    printf '%s' \"$code\" ;;\n"
             "  *)\n"
             '    code="${FAKE_MANIFEST_CODE:-200}"\n'
-            "    printf '{}' >\"$body\"\n"
+            '    printf \'%s\' \'{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":42},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","size":123}]}\' >"$body"\n'
             "    if [ \"$code\" = 200 ]; then\n"
             "      printf 'HTTP/1.1 200 OK\\r\\nDocker-Content-Digest: "
-            "sha256:%s\\r\\n\\r\\n' "
-            "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "
-            ">\"$headers\"\n"
+            "sha256:2baa7be591cbb927c69a065c3bf691befdbf3867aa1194070ea096a50df65ea0\\r\\n\\r\\n' >\"$headers\"\n"
             "    else\n"
             "      printf 'HTTP/1.1 %s\\r\\n\\r\\n' \"$code\" >\"$headers\"\n"
             "    fi\n"
@@ -878,6 +886,7 @@ class PushProofImageTests(unittest.TestCase):
         env["PATH"] = f"{bindir}:{env['PATH']}"
         env["FAKE_LOG"] = str(log)
         env["FAKE_MANIFEST_CODE"] = manifest_code
+        env["FAKE_BLOB_CODE"] = blob_code
         env["PROOF_MANIFEST_ATTEMPTS"] = "1"
         env["PROOF_PUSH_LOG"] = str(pathlib.Path(tmp) / "push.log")
         root = pathlib.Path(__file__).parent.parent
@@ -892,18 +901,23 @@ class PushProofImageTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             run, log = self._run_script(
-                tmp, "10.0.2.15:5000/branchbox-proof:6")
+                tmp, "10.0.2.15:5000/branchbox-proof:7")
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("manifest=ok", run.stdout)
-            self.assertIn("digest=sha256:" + "a" * 64, run.stdout)
+            self.assertIn("digest=sha256:2baa7be591cbb927c69a065c3bf691befdbf3867aa1194070ea096a50df65ea0", run.stdout)
+            self.assertIn("blobs=2", run.stdout)
             self.assertIn("tags=ok", run.stdout)
             # One plain manifest: no attestation index.
             self.assertIn("--provenance=false", log)
             self.assertIn("--sbom=false", log)
-            self.assertIn("docker push 10.0.2.15:5000/branchbox-proof:6",
+            self.assertIn("oci-mediatypes=true", log)
+            self.assertIn("push=true", log)
+            self.assertIn("/v2/branchbox-proof/blobs/sha256:" + "b" * 64,
+                          log)
+            self.assertIn("/v2/branchbox-proof/blobs/sha256:" + "c" * 64,
                           log)
             self.assertIn(
-                "http://10.0.2.15:5000/v2/branchbox-proof/manifests/6",
+                "http://10.0.2.15:5000/v2/branchbox-proof/manifests/7",
                 log)
             self.assertIn("/v2/branchbox-proof/tags/list", log)
 
@@ -911,7 +925,7 @@ class PushProofImageTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             run, _ = self._run_script(
-                tmp, "10.0.2.15:5000/branchbox-proof:6",
+                tmp, "10.0.2.15:5000/branchbox-proof:7",
                 manifest_code="404")
             self.assertEqual(run.returncode, 1)
             self.assertIn("manifest=missing stage=manifest http=404",
@@ -921,15 +935,28 @@ class PushProofImageTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             run, _ = self._run_script(
-                tmp, "10.0.2.15:5000/branchbox-proof:6",
+                tmp, "10.0.2.15:5000/branchbox-proof:7",
                 manifest_code="401")
             self.assertEqual(run.returncode, 1)
             self.assertIn("stage=manifest-auth http=401", run.stdout)
 
+    def test_blob_404_fails_closed(self):
+        # Tag :6 manifest=ok while worker never fetched a blob:
+        # manifest presence must not pass without fetchable
+        # config/layer blobs.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            run, _ = self._run_script(
+                tmp, "10.0.2.15:5000/branchbox-proof:7",
+                blob_code="404")
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("manifest=missing stage=blob http=404",
+                          run.stdout)
+
     def test_bad_references_rejected(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            for image in ("branchbox-proof:6",
+            for image in ("branchbox-proof:7",
                           "10.0.2.15:5000/branchbox-proof",
                           "10.0.2.15:5000/branchbox-proof:latest"):
                 run, log = self._run_script(tmp, image)
@@ -943,10 +970,10 @@ class PushProofImageTests(unittest.TestCase):
         # references must never reach build/push/verify.
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            for image in ("localhost:5000/branchbox-proof:6",
-                          "127.0.0.1:5000/branchbox-proof:6",
-                          "[::1]:5000/branchbox-proof:6",
-                          "0.0.0.0:5000/branchbox-proof:6"):
+            for image in ("localhost:5000/branchbox-proof:7",
+                          "127.0.0.1:5000/branchbox-proof:7",
+                          "[::1]:5000/branchbox-proof:7",
+                          "0.0.0.0:5000/branchbox-proof:7"):
                 run, log = self._run_script(tmp, image)
                 self.assertEqual(run.returncode, 2, image)
                 self.assertIn("loopback", run.stderr)
@@ -957,7 +984,7 @@ class PushProofImageTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             run, log = self._run_script(
-                tmp, "10.0.2.15:5000/branchbox-proof:6",
+                tmp, "10.0.2.15:5000/branchbox-proof:7",
                 extra=("--verify-only",))
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("manifest=ok", run.stdout)
@@ -965,24 +992,24 @@ class PushProofImageTests(unittest.TestCase):
             self.assertNotIn("docker push", log)
             self.assertNotIn("docker build", log)
             self.assertIn(
-                "http://10.0.2.15:5000/v2/branchbox-proof/manifests/6",
+                "http://10.0.2.15:5000/v2/branchbox-proof/manifests/7",
                 log)
             run, _ = self._run_script(
-                tmp, "10.0.2.15:5000/branchbox-proof:6",
+                tmp, "10.0.2.15:5000/branchbox-proof:7",
                 manifest_code="404", extra=("--verify-only",))
             self.assertEqual(run.returncode, 1)
             self.assertIn("manifest=missing stage=manifest http=404",
                           run.stdout)
 
-    def test_tag_six_consistent_everywhere(self):
+    def test_tag_seven_consistent_everywhere(self):
         root = pathlib.Path(__file__).parent.parent
         dockerfile = (root / "examples" /
                       "Dockerfile.guest-host-proof").read_text()
         docs = (root / "docs" / "GUEST_HOST_PROOF.md").read_text()
-        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:6",
+        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:7",
                       dockerfile)
-        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:6",
+        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:7",
                       docs)
-        self.assertIn('image = "<registry>/branchbox-proof:6"', docs)
-        self.assertNotIn('image = "<registry>/branchbox-proof:5"', docs)
+        self.assertIn('image = "<registry>/branchbox-proof:7"', docs)
+        self.assertNotIn('image = "<registry>/branchbox-proof:6"', docs)
         self.assertIn("--verify-only", docs)
