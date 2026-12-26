@@ -50,6 +50,14 @@ PING = b"branchbox-ping"
 PONG = b"branchbox-pong:branchbox-ping"
 HOOKS = ("before-capture", "after-start-from-point", "after-wake")
 MACHINE_NAME = "branchbox-guest-host-proof"
+NETWORK_NAME = "branchbox-guest-host-proof-net"
+# Absolute interpreter path: virtax init does not resolve a bare
+# "python3" for service/machine commands (measured on boxd,
+# 26 Dec 2026 -- relative command was not found).
+PYTHON = "/usr/local/bin/python3"
+# 1 GiB was too small for the service assets ("assets no room",
+# measured on boxd 26 Dec 2026); 4 GiB is the proven floor.
+MEMORY_GIB = 4
 LEGS = ("guest_listed", "host_listed", "guest_echo", "host_probe",
         "cleanup")
 MODES = ("guest", "host", "client")
@@ -366,6 +374,7 @@ def run_client(client=None, *, env=None, now=time.monotonic,
 
     own_client = client is None
     machine_id = None
+    network_id = None
     try:
         if own_client:
             from virtax import connect
@@ -406,7 +415,7 @@ def run_client(client=None, *, env=None, now=time.monotonic,
             result["errors"]["host_listed"] = _err(error)
 
         if result["guest_listed"] and result["host_listed"]:
-            machine_id = _run_machine_legs(
+            machine_id, network_id = _run_machine_legs(
                 client, settings, result, deadline, now=now,
                 sleep=sleep)
         else:
@@ -416,8 +425,9 @@ def run_client(client=None, *, env=None, now=time.monotonic,
         if machine_id is None:
             result["cleanup"] = True
     finally:
-        if machine_id is not None:
-            result["cleanup"] = _cleanup(client, machine_id, result)
+        if machine_id is not None or network_id is not None:
+            result["cleanup"] = _cleanup(
+                client, machine_id, result, network_id=network_id)
         if own_client and client is not None:
             try:
                 client.close()
@@ -442,29 +452,42 @@ def _run_machine_legs(client, settings, result, deadline, *,
     except Exception as error:  # noqa: BLE001 - leg failure
         result["errors"]["machine_list"] = _err(error)
         result["cleanup"] = True
-        return None
+        return None, None
     if existing:
         result["errors"]["machine_list"] = (
             f"machine named {MACHINE_NAME!r} already exists "
             f"({[m.id for m in existing]}); remove it first -- "
             "a previous proof run leaked it")
         result["cleanup"] = True
-        return None
+        return None, None
 
     from virtax import GiB
+    network_id = None
     try:
         image = client.image.oci(settings["image"])
         remaining = deadline - now()
         if remaining <= 0:
             raise TimeoutError("overall proof deadline exceeded "
                                "before machine create")
+        # Own network, attached as a create-time device. The old
+        # shape created the machine with no network at all (host
+        # probe could never route) and a later add_net failure
+        # leaked the named machine (measured on boxd 26 Dec 2026).
+        network = client.network.create(name=NETWORK_NAME)
+        network_id = getattr(network, "id", network)
+        result["ids"]["network"] = network_id
         machine = client.machine.create(
-            name=MACHINE_NAME, from_=image, cpus=1, memory=GiB(1),
+            name=MACHINE_NAME, from_=image, cpus=1,
+            memory=GiB(MEMORY_GIB),
+            command=[PYTHON],
+            args=["-c", "import time; time.sleep(86400)"],
+            devices=[client.machine.net(network)],
             wait=True, timeout=max(1, int(min(180, remaining))))
     except Exception as error:  # noqa: BLE001 - leg failure
         result["errors"]["machine_create"] = _err(error)
-        result["cleanup"] = True  # no machine id was handed back
-        return None
+        # No machine id was handed back; the network (if created)
+        # still goes through cleanup so it cannot leak either.
+        return None, network_id
     machine_id = machine.id
     result["ids"]["machine"] = machine_id
 
@@ -501,7 +524,7 @@ def _run_machine_legs(client, settings, result, deadline, *,
         try:
             probe = client.machine.exec(
                 machine_id,
-                ["python3", "-c", probe_script(
+                [PYTHON, "-c", probe_script(
                     settings["host_ip"], settings["host_port"], 10)],
                 timeout=30)
         except Exception as error:  # noqa: BLE001 - retry/fail
@@ -533,36 +556,47 @@ def _run_machine_legs(client, settings, result, deadline, *,
         result["errors"]["host_probe"] = (
             f"host service did not name machine {machine_id} in "
             f"{attempts} attempt(s); last: {detail!r}")
-    return machine_id
+    return machine_id, network_id
 
 
-def _cleanup(client, machine_id, result) -> bool:
-    """Stop, remove, and confirm the proof machine is gone. Every
-    step is attempted even when an earlier one fails; the leg
-    passes only when removal succeeded AND a follow-up get no
-    longer finds the machine."""
+def _cleanup(client, machine_id, result, *, network_id=None) -> bool:
+    """Stop, remove, and confirm the proof machine is gone, then
+    remove its network. Every step is attempted even when an
+    earlier one fails; the leg passes only when removal succeeded
+    AND a follow-up get no longer finds the machine AND the
+    network (when one was created) was removed."""
     errors = []
-    try:
-        client.machine.stop(machine_id, force=True, wait=True,
-                            timeout=60)
-    except Exception as error:  # noqa: BLE001 - removal still tried
-        errors.append(f"stop: {_err(error)}")
-    removed = False
-    try:
-        client.machine.remove(machine_id)
-        removed = True
-    except Exception as error:  # noqa: BLE001 - leg failure
-        errors.append(f"remove: {_err(error)}")
-    gone = False
-    if removed:
+    removed = machine_id is None
+    gone = machine_id is None
+    if machine_id is not None:
         try:
-            client.machine.get(machine_id)
-            errors.append("machine still gettable after remove")
-        except Exception:  # noqa: BLE001 - missing is the goal
-            gone = True
+            client.machine.stop(machine_id, force=True, wait=True,
+                                timeout=60)
+        except Exception as error:  # noqa: BLE001 - removal tried
+            errors.append(f"stop: {_err(error)}")
+        removed = False
+        try:
+            client.machine.remove(machine_id)
+            removed = True
+        except Exception as error:  # noqa: BLE001 - leg failure
+            errors.append(f"remove: {_err(error)}")
+        gone = False
+        if removed:
+            try:
+                client.machine.get(machine_id)
+                errors.append("machine still gettable after remove")
+            except Exception:  # noqa: BLE001 - missing is the goal
+                gone = True
+    net_removed = network_id is None
+    if network_id is not None:
+        try:
+            client.network.remove(network_id)
+            net_removed = True
+        except Exception as error:  # noqa: BLE001 - leg failure
+            errors.append(f"network remove: {_err(error)}")
     if errors:
         result["errors"]["cleanup"] = "; ".join(errors)
-    return removed and gone
+    return removed and gone and net_removed
 
 
 def main(argv=None):

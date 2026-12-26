@@ -262,6 +262,10 @@ class FakeClient:
                     raise RuntimeError("no capacity")
                 return SimpleNamespace(id=MACHINE)
 
+            def net(self, network, **kwargs):
+                outer.calls.append(("machine.net", network))
+                return SimpleNamespace(kind="net", network=network)
+
             def add_service(self, machine, service, config=None):
                 outer.calls.append(
                     ("machine.add_service", machine, service, config))
@@ -311,6 +315,19 @@ class FakeClient:
                     raise RuntimeError("missing")
                 return SimpleNamespace(id=machine)
 
+        class NetworkNS:
+            def create(self, name=None):
+                outer.calls.append(("network.create", name))
+                if outer.knobs.get("network_create_error"):
+                    raise RuntimeError("no network capacity")
+                return SimpleNamespace(id="net-proof")
+
+            def remove(self, network):
+                outer.calls.append(("network.remove", network))
+                if outer.knobs.get("network_remove_error"):
+                    raise RuntimeError("network remove refused")
+
+        self.network = NetworkNS()
         self.guest_service = GuestNS()
         self.host_service = HostNS()
         self.image = ImageNS()
@@ -503,3 +520,36 @@ class ClientVerifierTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BoxdRegressionTests(unittest.TestCase):
+    """26 Dec 2026 boxd run: stock image, relative python3, 1 GiB,
+    no network, add_net leak. Each fix is pinned here."""
+
+    def test_machine_shape_network_memory_command(self):
+        client = FakeClient()
+        code, result = run_verifier(client)
+        self.assertEqual(code, 0)
+        create = client.called("machine.create")[0][1]
+        self.assertEqual(create["memory"], 4 * 1024 ** 3)
+        self.assertEqual(create["command"], ["/usr/local/bin/python3"])
+        self.assertEqual(len(create["devices"]), 1)
+        self.assertTrue(client.called("network.create"))
+        self.assertEqual(client.called("network.remove"),
+                         [("network.remove", "net-proof")])
+        exec_cmd = client.called("machine.exec")[0][2]
+        self.assertEqual(exec_cmd[0], "/usr/local/bin/python3")
+
+    def test_create_failure_removes_network_no_leak(self):
+        client = FakeClient(create_error=True)
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertTrue(result["cleanup"])
+        self.assertEqual(client.called("network.remove"),
+                         [("network.remove", "net-proof")])
+
+    def test_network_remove_failure_fails_cleanup(self):
+        client = FakeClient(network_remove_error=True)
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertFalse(result["cleanup"])

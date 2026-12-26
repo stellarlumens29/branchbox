@@ -15,13 +15,22 @@ operator-run verifier.
 
 ## Recipe (nested VM on boxd, virtax 0.1.21)
 
-1. Make the repo available to the service image at `/opt/branchbox`,
-   preserving the layout (`examples/` next to `src/` — the script
-   puts `../src` on `sys.path` itself), with `grpcio` and `protobuf`
-   installed in the image. Either bake both into a derived image
-   (then use that image name in step 2) or mount the repo into
-   `python:3.12-slim` after `pip install grpcio protobuf`.
-   The client leg needs the same two packages wherever it runs.
+1. Build the proof image — stock `python:3.12-slim` has neither
+   the repo nor `grpcio`/`protobuf`, which is exactly why the
+   26 Dec 2026 boxd run failed `guest_echo`/`host_probe`:
+
+```sh
+docker build -f examples/Dockerfile.guest-host-proof \
+  -t <registry>/branchbox-proof:1 .
+docker push <registry>/branchbox-proof:1
+```
+
+   The image carries the repo at `/opt/branchbox` (layout
+   preserved: `examples/` next to `src/`) plus `grpcio` and
+   `protobuf`, and fails its own build if the SDK cannot import.
+   Use it for both services in step 2 and as
+   `BRANCHBOX_PROOF_IMAGE` in step 3. The client leg needs the
+   same two packages wherever it runs.
 
 2. Add to `cluster.toml` and restart the cluster so both services
    are declared:
@@ -29,15 +38,15 @@ operator-run verifier.
 ```toml
 [[cluster.guest_services]]
 name = "branchbox-echo"
-image = "python:3.12-slim"
-command = ["python3", "/opt/branchbox/examples/guest_host_live_slot.py", "guest"]
+image = "<registry>/branchbox-proof:1"
+command = ["/usr/local/bin/python3", "/opt/branchbox/examples/guest_host_live_slot.py", "guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 
 [[cluster.host_services]]
 name = "branchbox-whois"
 at = "10.64.0.10"
-image = "python:3.12-slim"
-command = ["python3", "/opt/branchbox/examples/guest_host_live_slot.py", "host"]
+image = "<registry>/branchbox-proof:1"
+command = ["/usr/local/bin/python3", "/opt/branchbox/examples/guest_host_live_slot.py", "host"]
 ```
 
    If you change `at`, pass the same address to the client as
@@ -54,8 +63,9 @@ echo "exit=$?"
 
    Optional knobs (environment): `BRANCHBOX_HOST_AT` (host service
    IPv4 or IPv4:port, default `10.64.0.10`),
-   `BRANCHBOX_PROOF_IMAGE` (proof machine image, default
-   `docker.io/library/python:3.12-slim`; must contain `python3`),
+   `BRANCHBOX_PROOF_IMAGE` (proof machine image; use the image
+   from step 1 — the default stock slim image lacks the repo and
+   deps),
    `BRANCHBOX_PROOF_TIMEOUT` (overall seconds, default 420),
    `BRANCHBOX_PROOF_RPC_TIMEOUT` (per-RPC seconds, default 30),
    `BRANCHBOX_PROOF_READY_TIMEOUT` (guest/host readiness window
@@ -107,8 +117,19 @@ the one JSON line.
   start and answers `/whois` with 400 (no address), 404 (wrong
   path), or 500 JSON (`found: false`) when its worker lookup fails,
   so the reply body says which side broke.
-- **`cleanup` false**: the machine id is in `ids.machine`; remove it
-  manually before re-running (see the leak case above).
+- **`cleanup` false**: the machine id is in `ids.machine` and the
+  network id in `ids.network`; remove both manually before
+  re-running (see the leak case above).
+
+Measured on boxd 26 Dec 2026 (virtax 0.1.21, `passed=false`):
+guest/host listed, echo/probe failed because the stock image had
+no repo/deps, the service command used a relative `python3`
+(virtax init does not resolve it — use `/usr/local/bin/python3`),
+1 GiB was too small for the service assets, and the proof machine
+had no network attached. All four are fixed in the package: proof
+Dockerfile, absolute interpreter path, 4 GiB machine, own network
+attached as a create-time device and removed in cleanup. A re-run
+exiting 0 is still required before claiming the live slot works.
 
 ## What this proof does not show
 
@@ -125,7 +146,7 @@ is a follow-up, not part of this package's pass claim.
 PYTHONPATH=src python3 -m unittest tests.test_guest_host_proof -v
 ```
 
-32 tests: the pure helpers (verdict, mode/address/listen parsing,
+Tests: the pure helpers (verdict, mode/address/listen parsing,
 settings validation, whois responses, probe script, strict probe
 reply parsing, retry deadline) and the full client verifier against
 a fake client (happy path, each leg failing, cleanup failure

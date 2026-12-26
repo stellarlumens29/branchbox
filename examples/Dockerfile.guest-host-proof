@@ -1,0 +1,15 @@
+# Guest/host live-slot proof image.
+# Stock python:3.12-slim has neither the repo nor grpcio/protobuf,
+# which is exactly why the 26 Dec 2026 boxd run failed guest_echo /
+# host_probe. Build from the repo root and push to a registry the
+# cluster can pull (a local registry on the nested VM works):
+#   docker build -f examples/Dockerfile.guest-host-proof \
+#     -t <registry>/branchbox-proof:1 .
+# Then use that image in cluster.toml (guest + host services) and
+# as BRANCHBOX_PROOF_IMAGE for the client leg.
+FROM python:3.12-slim
+RUN pip install --no-cache-dir grpcio protobuf
+COPY examples/guest_host_live_slot.py /opt/branchbox/examples/guest_host_live_slot.py
+COPY src /opt/branchbox/src
+# Fail the build, not the proof, if the SDK cannot import.
+RUN /usr/local/bin/python3 -c "import virtax, grpc, google.protobuf"
