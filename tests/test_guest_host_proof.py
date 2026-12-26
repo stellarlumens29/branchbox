@@ -123,7 +123,13 @@ class PureHelperTests(unittest.TestCase):
                     {"BRANCHBOX_PROOF_RPC_TIMEOUT": "-5"},
                     {"BRANCHBOX_PROOF_READY_TIMEOUT": "inf"},
                     {"BRANCHBOX_PROOF_TIMEOUT": "nan"},
-                    {"BRANCHBOX_HOST_AT": "not-an-ip"}):
+                    {"BRANCHBOX_HOST_AT": "not-an-ip"},
+                    # Address mismatch: cluster pulls the image,
+                    # loopback points each worker at itself.
+                    {"BRANCHBOX_PROOF_IMAGE":
+                     "localhost:5000/branchbox-proof:6"},
+                    {"BRANCHBOX_PROOF_IMAGE":
+                     "127.0.0.1:5000/branchbox-proof:6"}):
             with self.assertRaises(ValueError, msg=str(env)):
                 mod.proof_settings(env)
 
@@ -794,7 +800,7 @@ class ServiceLauncherTests(unittest.TestCase):
                       "/branchbox-service", dockerfile)
         self.assertIn("RUN chmod 755 /branchbox-service",
                       dockerfile)
-        self.assertIn("branchbox-proof:5", dockerfile)
+        self.assertIn("branchbox-proof:6", dockerfile)
 
     def test_grpcio_vendored_not_site_packages_only(self):
         # Slot run reported grpcio missing although the image
@@ -810,7 +816,7 @@ class ServiceLauncherTests(unittest.TestCase):
         self.assertIn("python3 -S -c", dockerfile)
         self.assertIn("grpc.__file__.startswith("
                       "'/opt/branchbox/vendor/')", dockerfile)
-        self.assertIn("branchbox-proof:5", dockerfile)
+        self.assertIn("branchbox-proof:6", dockerfile)
         launcher = (pathlib.Path(__file__).parent.parent /
                     "examples" / "branchbox-service.sh").read_text()
         self.assertIn('opt/branchbox/src:$prefix/opt/branchbox/vendor',
@@ -822,7 +828,7 @@ class PushProofImageTests(unittest.TestCase):
     """Registry tag manifest missing: the push must verify the
     registry serves the exact tag's manifest, fail-closed."""
 
-    def _run_script(self, tmp, image, manifest_code="200"):
+    def _run_script(self, tmp, image, manifest_code="200", extra=()):
         import os
         import subprocess
         import tempfile  # noqa: F401  (tmp is a TemporaryDirectory)
@@ -850,7 +856,7 @@ class PushProofImageTests(unittest.TestCase):
             "done\n"
             'case "$url" in\n'
             "  */tags/list)\n"
-            "    printf '{\"tags\":[\"5\"]}' >\"$body\"\n"
+            "    printf '{\"tags\":[\"6\"]}' >\"$body\"\n"
             "    printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' >\"$headers\"\n"
             "    printf '200' ;;\n"
             "  *)\n"
@@ -877,7 +883,7 @@ class PushProofImageTests(unittest.TestCase):
         root = pathlib.Path(__file__).parent.parent
         run = subprocess.run(
             ["sh", str(root / "examples" / "push_proof_image.sh"),
-             image],
+             *extra, image],
             capture_output=True, text=True, env=env, cwd=tmp,
             timeout=60)
         return run, log.read_text() if log.exists() else ""
@@ -886,7 +892,7 @@ class PushProofImageTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             run, log = self._run_script(
-                tmp, "10.0.2.15:5000/branchbox-proof:5")
+                tmp, "10.0.2.15:5000/branchbox-proof:6")
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("manifest=ok", run.stdout)
             self.assertIn("digest=sha256:" + "a" * 64, run.stdout)
@@ -894,10 +900,10 @@ class PushProofImageTests(unittest.TestCase):
             # One plain manifest: no attestation index.
             self.assertIn("--provenance=false", log)
             self.assertIn("--sbom=false", log)
-            self.assertIn("docker push 10.0.2.15:5000/branchbox-proof:5",
+            self.assertIn("docker push 10.0.2.15:5000/branchbox-proof:6",
                           log)
             self.assertIn(
-                "http://10.0.2.15:5000/v2/branchbox-proof/manifests/5",
+                "http://10.0.2.15:5000/v2/branchbox-proof/manifests/6",
                 log)
             self.assertIn("/v2/branchbox-proof/tags/list", log)
 
@@ -905,7 +911,7 @@ class PushProofImageTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             run, _ = self._run_script(
-                tmp, "10.0.2.15:5000/branchbox-proof:5",
+                tmp, "10.0.2.15:5000/branchbox-proof:6",
                 manifest_code="404")
             self.assertEqual(run.returncode, 1)
             self.assertIn("manifest=missing stage=manifest http=404",
@@ -915,7 +921,7 @@ class PushProofImageTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             run, _ = self._run_script(
-                tmp, "10.0.2.15:5000/branchbox-proof:5",
+                tmp, "10.0.2.15:5000/branchbox-proof:6",
                 manifest_code="401")
             self.assertEqual(run.returncode, 1)
             self.assertIn("stage=manifest-auth http=401", run.stdout)
@@ -923,21 +929,60 @@ class PushProofImageTests(unittest.TestCase):
     def test_bad_references_rejected(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            for image in ("branchbox-proof:5",
+            for image in ("branchbox-proof:6",
                           "10.0.2.15:5000/branchbox-proof",
                           "10.0.2.15:5000/branchbox-proof:latest"):
                 run, log = self._run_script(tmp, image)
                 self.assertEqual(run.returncode, 2, image)
                 self.assertNotIn("docker push", log)
 
-    def test_tag_five_consistent_everywhere(self):
+    def test_loopback_registry_rejected(self):
+        # Verified via an operator tunnel (localhost:5000) the
+        # manifest was ok while the cluster-facing pull
+        # (10.0.2.15:5000) got "no such image": loopback
+        # references must never reach build/push/verify.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for image in ("localhost:5000/branchbox-proof:6",
+                          "127.0.0.1:5000/branchbox-proof:6",
+                          "[::1]:5000/branchbox-proof:6",
+                          "0.0.0.0:5000/branchbox-proof:6"):
+                run, log = self._run_script(tmp, image)
+                self.assertEqual(run.returncode, 2, image)
+                self.assertIn("loopback", run.stderr)
+                self.assertNotIn("docker push", log)
+                self.assertNotIn("curl", log)
+
+    def test_verify_only_checks_cluster_reference(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            run, log = self._run_script(
+                tmp, "10.0.2.15:5000/branchbox-proof:6",
+                extra=("--verify-only",))
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("manifest=ok", run.stdout)
+            self.assertIn("verify_only=1", run.stdout)
+            self.assertNotIn("docker push", log)
+            self.assertNotIn("docker build", log)
+            self.assertIn(
+                "http://10.0.2.15:5000/v2/branchbox-proof/manifests/6",
+                log)
+            run, _ = self._run_script(
+                tmp, "10.0.2.15:5000/branchbox-proof:6",
+                manifest_code="404", extra=("--verify-only",))
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("manifest=missing stage=manifest http=404",
+                          run.stdout)
+
+    def test_tag_six_consistent_everywhere(self):
         root = pathlib.Path(__file__).parent.parent
         dockerfile = (root / "examples" /
                       "Dockerfile.guest-host-proof").read_text()
         docs = (root / "docs" / "GUEST_HOST_PROOF.md").read_text()
-        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:5",
+        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:6",
                       dockerfile)
-        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:5",
+        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:6",
                       docs)
-        self.assertIn('image = "<registry>/branchbox-proof:5"', docs)
-        self.assertNotIn('image = "<registry>/branchbox-proof:4"', docs)
+        self.assertIn('image = "<registry>/branchbox-proof:6"', docs)
+        self.assertNotIn('image = "<registry>/branchbox-proof:5"', docs)
+        self.assertIn("--verify-only", docs)

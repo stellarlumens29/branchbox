@@ -164,11 +164,26 @@ def proof_settings(env=None) -> dict:
 
     host_ip, host_port = parse_host_at(
         env.get("BRANCHBOX_HOST_AT") or DEFAULT_HOST_AT)
+    image = env.get("BRANCHBOX_PROOF_IMAGE") or ""
+    # Address-mismatch guard: the cluster pulls this image, so a
+    # loopback registry reference points each worker at itself.
+    # A manifest verified through an operator tunnel
+    # (localhost:5000) proved nothing about the cluster-facing
+    # pull (10.0.2.15:5000 got "no such image", 27 Dec 2026).
+    registry_host = image.split("/", 1)[0].split(":")[0].lower() \
+        if "/" in image else ""
+    if registry_host in ("localhost", "::1", "[::1]", "[",
+                         "0.0.0.0") or \
+            registry_host.startswith("127.") or \
+            image.lower().startswith("[::1]"):
+        raise ValueError(
+            "BRANCHBOX_PROOF_IMAGE must use the exact "
+            "cluster-facing registry reference, not loopback: "
+            f"{image!r}")
     return {
         "host_ip": host_ip,
         "host_port": host_port,
-        "image": env.get("BRANCHBOX_PROOF_IMAGE")
-        or "docker.io/library/python:3.12-slim",
+        "image": image or "docker.io/library/python:3.12-slim",
         "overall_timeout": seconds("BRANCHBOX_PROOF_TIMEOUT", 420),
         "rpc_timeout": seconds("BRANCHBOX_PROOF_RPC_TIMEOUT", 30),
         "ready_timeout": seconds("BRANCHBOX_PROOF_READY_TIMEOUT", 120),

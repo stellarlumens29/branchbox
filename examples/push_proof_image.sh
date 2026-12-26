@@ -22,7 +22,24 @@
 # exactly one pullable manifest per tag, nothing fancier.
 #
 # Usage (repo root, registry reachable from here AND the cluster):
-#   sh examples/push_proof_image.sh <registry>/branchbox-proof:5
+#   sh examples/push_proof_image.sh <registry>/branchbox-proof:6
+#   sh examples/push_proof_image.sh --verify-only <registry>/branchbox-proof:6
+#
+# ONE exact cluster-facing reference everywhere: the string pushed
+# and verified here must be byte-identical to the image in
+# cluster.toml (both services) and BRANCHBOX_PROOF_IMAGE. A live
+# run verified manifest=ok through an operator tunnel address
+# (localhost:5000) while the cluster pulled the guest-facing
+# address (10.0.2.15:5000) and got "no such image": the registry
+# bound to loopback inside the guest serves the tunnel and
+# refuses the cluster, so tunnel-side verification proves
+# nothing about the cluster pull. Loopback registry references
+# are therefore rejected outright -- to a worker, localhost is
+# the worker itself. On the nested boxd setup run this script
+# INSIDE the nested guest with the guest-facing reference (the
+# registry must bind 0.0.0.0:5000 there, not 127.0.0.1), or push
+# however you like and then --verify-only the cluster-facing
+# reference from inside the guest before touching cluster.toml.
 # Optional env: PROOF_REGISTRY_SCHEME=http|https (default: http
 # for loopback/private registry hosts, https otherwise),
 # PROOF_REGISTRY_USERNAME / PROOF_REGISTRY_PASSWORD (only if the
@@ -33,6 +50,11 @@
 set +x
 umask 077
 
+VERIFY_ONLY=0
+if [ "${1:-}" = "--verify-only" ]; then
+  VERIFY_ONLY=1
+  shift
+fi
 IMAGE="${1:-}"
 LOG="${PROOF_PUSH_LOG:-./proof-image-push.log}"
 case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
@@ -46,7 +68,7 @@ fail() {
 # --- validate the reference: explicit registry + explicit tag ---
 case "$IMAGE" in
   */*) ;;
-  *) echo "usage: sh examples/push_proof_image.sh <registry>/branchbox-proof:5" >&2; exit 2 ;;
+  *) echo "usage: sh examples/push_proof_image.sh [--verify-only] <registry>/branchbox-proof:6" >&2; exit 2 ;;
 esac
 case "$IMAGE" in
   *@*) echo "digest references cannot be pushed as a tag: $IMAGE" >&2; exit 2 ;;
@@ -56,6 +78,14 @@ REST="${IMAGE#*/}"
 case "$REGISTRY" in
   *.*|*:*|localhost) ;;
   *) echo "first component is not a registry host: $REGISTRY" >&2; exit 2 ;;
+esac
+# Loopback is the address-mismatch trap: verified via an operator
+# tunnel it says nothing about the cluster-facing pull, and in
+# cluster.toml it would point each worker at itself.
+case "$REGISTRY" in
+  '[::1]'*|localhost|localhost:*|127.*|0.0.0.0|0.0.0.0:*)
+    echo "loopback registry reference cannot be pulled by the cluster: $IMAGE (use the exact cluster-facing reference, e.g. 10.0.2.15:5000/branchbox-proof:6, run inside the guest)" >&2
+    exit 2 ;;
 esac
 case "$REST" in
   *:*)
@@ -73,6 +103,7 @@ fi
 cd "$(dirname "$0")/.." || exit 1
 : >"$LOG" || exit 1
 
+if [ "$VERIFY_ONLY" -eq 0 ]; then
 # --- build: one platform, one plain manifest, no attestations ---
 PLATFORM="${PROOF_IMAGE_PLATFORM:-linux/amd64}"
 if docker buildx version >>"$LOG" 2>&1; then
@@ -88,6 +119,7 @@ docker image inspect "$IMAGE" >>"$LOG" 2>&1 || fail inspect -
 
 # --- push ---
 docker push "$IMAGE" >>"$LOG" 2>&1 || fail push -
+fi
 
 # --- verify the registry serves THIS tag's manifest ---
 HOST="${REGISTRY%%:*}"
@@ -166,5 +198,5 @@ if [ "$CODE" != "200" ] || \
   fail tags "${CODE:-000}"
 fi
 
-echo "PROOF-IMAGE-RESULT image=$IMAGE manifest=ok digest=$DIGEST tags=ok log=$LOG"
+echo "PROOF-IMAGE-RESULT image=$IMAGE manifest=ok digest=$DIGEST tags=ok verify_only=$VERIFY_ONLY log=$LOG"
 exit 0
