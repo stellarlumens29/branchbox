@@ -19,7 +19,7 @@ operator-run verifier.
    26 Dec 2026 boxd run failed `guest_echo`/`host_probe`:
 
 ```sh
-sh examples/push_proof_image.sh <registry>/branchbox-proof:7
+sh examples/push_proof_image.sh <registry>/branchbox-proof:8
 # must print: PROOF-IMAGE-RESULT ... manifest=ok digest=sha256:... blobs=N tags=ok
 ```
 
@@ -54,12 +54,12 @@ sh examples/push_proof_image.sh <registry>/branchbox-proof:7
    and to a worker localhost is the worker itself. On the
    nested boxd setup, run the push script inside the nested
    guest with the guest-facing reference (e.g.
-   `10.0.2.15:5000/branchbox-proof:7`) and make sure the
+   `10.0.2.15:5000/branchbox-proof:8`) and make sure the
    registry there binds `0.0.0.0:5000`, not `127.0.0.1` -- a
    loopback-bound registry serves the tunnel and refuses the
    cluster. If the image was pushed some other way, run
    `sh examples/push_proof_image.sh --verify-only
-   <registry>/branchbox-proof:7` from inside the guest and
+   <registry>/branchbox-proof:8` from inside the guest and
    require `manifest=ok` on that exact reference first. The service
    command is the image-root launcher `/branchbox-service`, never python + an absolute
    script path -- see the no-chroot diagnosis below.
@@ -73,14 +73,14 @@ sh examples/push_proof_image.sh <registry>/branchbox-proof:7
 ```toml
 [[cluster.guest_services]]
 name = "branchbox-echo"
-image = "<registry>/branchbox-proof:7"
+image = "<registry>/branchbox-proof:8"
 command = ["/branchbox-service", "guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 
 [[cluster.host_services]]
 name = "branchbox-whois"
 at = "10.64.0.10"
-image = "<registry>/branchbox-proof:7"
+image = "<registry>/branchbox-proof:8"
 command = ["/branchbox-service", "host"]
 ```
 
@@ -109,7 +109,11 @@ echo "exit=$?"
 
 ## What a pass means
 
-The client prints exactly one `GUEST-HOST-PROOF {json}` line and
+The client prints one short `BRANCHBOX-PROOF-RESULT ...` line
+(verdict, failed legs, exact classified `guest_reason` /
+`host_reason`, attempts, cleanup — no ids, no raw log text, no
+secrets) followed by one `GUEST-HOST-PROOF {json}` line
+(`BRANCHBOX_PROOF_QUIET=1` prints only the short line), and
 exits 0 only when **every** leg is exactly `true`:
 
 | Leg | Requirement |
@@ -132,7 +136,7 @@ Exit codes: `0` all legs passed; `1` a leg failed, raised, or timed
 out (the JSON carries `failed_legs` and per-leg `errors`); `2` bad
 mode or bad `BRANCHBOX_*` config (nothing was run). There is no
 silent pass and no traceback-only failure: every client outcome is
-the one JSON line.
+the short line plus the JSON line.
 
 ## Failure handling
 
@@ -145,14 +149,18 @@ the one JSON line.
   not applied or the cluster was not restarted after editing
   `cluster.toml`; check `listed_guest` / `listed_host` in the JSON
   for what the cluster actually declares.
-- **`guest_echo` false**: read `errors.guest_echo` (attach failure,
-  last reply, or last RPC error) and the guest service's own log —
-  on start it prints `{"guest": "serving", "socket": ...}`.
-- **`host_probe` false**: read `errors.host_probe` and `host_reply`;
-  the host service prints `{"host": "serving", "listen": ...}` on
-  start and answers `/whois` with 400 (no address), 404 (wrong
-  path), or 500 JSON (`found: false`) when its worker lookup fails,
-  so the reply body says which side broke.
+- **`guest_echo` false**: read `guest_reason` in the short line
+  (exact classified startup stage+reason, e.g.
+  `bind:cannot-bind`, `launcher:module-not-found:grpc`) and
+  `diag` in the JSON (guest stage/reason/exit plus layout, socket
+  and process booleans read back from inside the machine). No
+  service-log reading is needed or wanted.
+- **`host_probe` false**: read `host_reason` in the short line
+  and `diag.host` in the JSON (the host `/diag` answer: stage,
+  reason, bound port). `/whois` answers 503 JSON (`found: false`,
+  classified `error`) until the runtime is up, then 400 (no
+  address), 404 (wrong path), or 500 JSON when its worker lookup
+  fails, so the reply body says which side broke.
 - **`cleanup` false**: the machine id is in `ids.machine` and the
   network id in `ids.network`; remove both manually before
   re-running (see the leak case above).
@@ -240,7 +248,7 @@ cannot find exits 127 with the reason on stderr (host log:
 worker). The host bind also no longer falls back to 0.0.0.0:
 the contract is listen at the service address and nowhere else,
 and a wildcard bind would expose `/whois` on worker interfaces.
-Live re-run must rebuild/push the current tag (`:7`, see
+Live re-run must rebuild/push the current tag (`:8`, see
 address-mismatch diagnosis below), apply it in `cluster.toml`,
 and restart via `up` before the client leg.
 
@@ -274,7 +282,7 @@ root and loader actually ran. Tag bumped `:2` -> `:3` on purpose:
 the worker keeps a host service whose image/command/config match
 its configuration, so reusing `:2` could keep the old process and
 files and refuse identically. Live re-run must rebuild/push
-the current tag (`:7`), apply it in `cluster.toml` for both
+the current tag (`:8`), apply it in `cluster.toml` for both
 services and `BRANCHBOX_PROOF_IMAGE`, restart via `up`, then
 run the client leg; if a leg still refuses, read the startup
 line in the host log before changing anything else.
@@ -319,7 +327,7 @@ as missing) and the tag appears in `tags/list`, printing one
 `PROOF-IMAGE-RESULT ... manifest=ok digest=sha256:...` line.
 Tag bumped `:4` -> `:5` on purpose: `:4` is the tag with the
 missing manifest, and the worker keeps a matching host
-service. Superseded by `:7` below; until a client leg exits 0
+service. Superseded by `:8` below; until a client leg exits 0
 the live slot is still not claimed.
 
 Address-mismatch diagnosis (27 Dec 2026): tag `:5` verified
@@ -341,9 +349,65 @@ inside the guest before any restart. Tag bumped `:5` -> `:6`
 on purpose (worker keeps a matching host service). Live
 re-run: registry in the nested guest bound to `0.0.0.0:5000`,
 push script run inside the guest for
-`10.0.2.15:5000/branchbox-proof:7` (or `--verify-only` that
+`10.0.2.15:5000/branchbox-proof:8` (or `--verify-only` that
 exact reference there) with `manifest=ok`, only then apply
-`:6` in `cluster.toml` for both services and
+`:8` in `cluster.toml` for both services and
 `BRANCHBOX_PROOF_IMAGE`, restart via `up`, then run the
 client leg; until that exits 0 the live slot is still not
 claimed.
+
+Blob-fetch + blind-reason diagnosis (27 Dec 2026): tag `:6`
+verified `manifest=ok` yet the worker repeated
+`GET manifests/6` without fetching any blob, so manifest
+presence never proved the OCI puller could reach config/layers.
+Fix in tag `:7`: buildx pushes directly with
+`oci-mediatypes=true`, verification requires the served manifest
+bytes to match `Docker-Content-Digest`, exactly one OCI image
+manifest with OCI config/layer media types, the config blob
+fetched whole with platform checked, and every layer
+Range-fetched (`blobs=N`). Tag `:7` then measured on boxd:
+`PUSH=0`, `VERIFY=0`, `blobs=11`, guest/host listed, but
+`guest_echo` (no exact pong in 18 attempts) and `host_probe`
+still failed, cleanup true. The exact startup reason never
+reached the client: the guest diagnostic was raw machine-log
+lines inside one long JSON line, and the host log lives on the
+worker (`/var/lib/virtax/services/host/branchbox-whois/log`),
+unreachable from the proof machine. Both legs refused is a
+symptom, not a diagnosis, and re-running blind only repeats it.
+
+Fix in tag `:8` -- in-band classified diagnosis, no raw logs:
+the guest service writes a diag JSON (`mode/stage/reason/exit`,
+sanitized tokens only) to `/tmp` inside the machine at
+starting/serving/failed, and `/branchbox-service` no longer
+`exec`s its child: it captures stderr, and on a nonzero exit
+classifies the failure (module-not-found:<name>,
+shared-library:<lib>, layout-not-found, permission-denied,
+address-not-available, no-such-file:<basename>, exit-<code>,
+...) into the same diag file plus one
+`BRANCHBOX-SERVICE-RESULT` log line, exiting with the child's
+code so init/worker restart is unchanged. The host service
+binds HTTP first and answers `GET /diag` with stage+reason even
+when the runtime import/init fails (`/whois` stays 503
+`found=false`, never a fake pass); if the declared port itself
+cannot be bound, it serves diag-only on port 8080 at the same
+address, and if the host child dies before any endpoint exists
+the launcher re-serves the classified reason via the
+stdlib-only `diag-host` mode for a bounded TTL, then exits with
+the child's code. On a failed leg the client runs one bounded
+exec inside the proof machine that reads the guest diag file,
+layout/socket/process booleans, and the host `/diag` answer
+(declared port, then 8080), re-sanitizes everything client-side,
+and prints the short line first, e.g.
+`BRANCHBOX-PROOF-RESULT passed=false failed=guest_echo,host_probe guest_stage=failed guest_reason=launcher:module-not-found:grpc host_stage=failed host_reason=bind:permission-denied guest_attempts=18 host_attempts=56 cleanup=true`.
+Machine log lines are classified to reason codes only
+(`machine_log_reasons`); raw log text, config values, and
+secrets never enter the result. Tag bumped `:7` -> `:8` on
+purpose (worker keeps a matching host service; the diag
+behaviour is in the image). Live re-run: push `:8` with the
+exact cluster-facing reference and require
+`manifest=ok ... blobs=N`, apply `:8` in `cluster.toml` for
+both services and `BRANCHBOX_PROOF_IMAGE`, restart via `up`,
+run the client leg, and capture only the
+`BRANCHBOX-PROOF-RESULT` line plus exit code. Until that exits
+0 the live slot is still not claimed -- but the next failure,
+if any, names its exact startup stage and reason.

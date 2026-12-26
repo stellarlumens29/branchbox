@@ -225,3 +225,55 @@ def ebpf_loader_plan(interface: str) -> list[str]:
             f"tc filter show dev {interface} egress",
             "probe allowed host succeeds and non-allowed host fails (positive control)",
             f"tc filter del dev {interface} egress"]
+
+
+# --- Live proof packages: fail-closed leg evaluation -----------------
+# The example runners (examples/postgres_fork_live.py,
+# examples/ebpf_host_load_proof.py) fill these legs from a real
+# cluster / real host. A leg passes only when exactly True, so a
+# half-filled or merely truthy result can never read as a pass,
+# and cleanup is a leg: a leaked machine/filter fails the run.
+POSTGRES_FORK_LEGS = ("source_ready", "seed_written", "checkpoint",
+                      "fork_created", "branch_ready",
+                      "marker_present", "divergence_isolated",
+                      "evidence", "cleanup")
+EBPF_LOAD_LEGS = ("preflight", "source_verified", "compiled",
+                  "attached", "filter_visible", "allowed_probe",
+                  "denied_probe", "detached", "cleanup")
+
+
+def evaluate_legs(result: dict, legs) -> dict:
+    failed = [leg for leg in legs if result.get(leg) is not True]
+    return {"passed": not failed, "failed_legs": failed}
+
+
+def postgres_fork_evidence(result: dict) -> dict:
+    """Judge-ready summary of a live Postgres fork run. Only the
+    validated legs + LSN survive; connection strings and machine
+    ids are the caller's to publish behind the review gate."""
+    verdict = evaluate_legs(result, POSTGRES_FORK_LEGS)
+    lsn = result.get("lsn")
+    return {**verdict,
+            "legs": {leg: result.get(leg) is True
+                     for leg in POSTGRES_FORK_LEGS},
+            "lsn": lsn if PostgresBranchPlan.valid_lsn(lsn or "")
+            else None,
+            "connection_published": verdict["passed"]}
+
+
+def ebpf_load_evidence(result: dict, src: str) -> dict:
+    """Judge-ready summary of a live eBPF host-load run, bound to
+    the exact classifier source by sha256 so the loaded program
+    cannot silently differ from the verified one."""
+    verdict = evaluate_legs(result, EBPF_LOAD_LEGS)
+    verified = verify_ebpf_source(src)
+    passed = verdict["passed"] and verified["passed"] and \
+        result.get("source_sha256") == verified["sha256"]
+    return {"passed": passed,
+            "failed_legs": verdict["failed_legs"] +
+            ([] if verified["passed"] else ["source_verified"]) +
+            ([] if result.get("source_sha256") ==
+             verified["sha256"] else ["source_sha256"]),
+            "legs": {leg: result.get(leg) is True
+                     for leg in EBPF_LOAD_LEGS},
+            "sha256": verified["sha256"]}

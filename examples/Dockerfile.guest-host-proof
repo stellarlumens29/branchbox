@@ -3,7 +3,7 @@
 # which is exactly why the 26 Dec 2026 boxd run failed guest_echo /
 # host_probe. Build from the repo root and push to a registry the
 # cluster can pull (a local registry on the nested VM works):
-#   sh examples/push_proof_image.sh <registry>/branchbox-proof:7
+#   sh examples/push_proof_image.sh <registry>/branchbox-proof:8
 # (builds one plain manifest, pushes, and verifies the registry
 # serves that exact tag's manifest + digest before any cluster
 # restart -- a bare build/push once left a tag with no manifest,
@@ -34,7 +34,10 @@ COPY src /opt/branchbox/src
 # resolves in the worker/machine root and does not exist there --
 # python exits, the slot restarts it with backoff, and callers see
 # connection refused. /branchbox-service locates the files root
-# and execs the image's python on the script under it.
+# and runs the image's python on the script under it, capturing
+# the child's exit so a startup death is classified into the
+# diag file / /diag endpoint the client reads in-band (tag :8:
+# tag :7 blobs verified, both legs refused, reason unreachable).
 COPY examples/branchbox-service.sh /branchbox-service
 RUN chmod 755 /branchbox-service
 # Src layout: without PYTHONPATH the build check below (and any
@@ -45,7 +48,7 @@ ENV PYTHONPATH=/opt/branchbox/src:/opt/branchbox/vendor
 # proof script cannot load in guest/host mode shape, or the
 # launcher cannot resolve this image's own layout.
 RUN /usr/local/bin/python3 -S -c "import virtax, grpc, google.protobuf; assert grpc.__file__.startswith('/opt/branchbox/vendor/'), grpc.__file__; assert google.protobuf.__file__.startswith('/opt/branchbox/vendor/'), google.protobuf.__file__" \
- && /usr/local/bin/python3 -c "import importlib.util; spec=importlib.util.spec_from_file_location('gh','/opt/branchbox/examples/guest_host_live_slot.py'); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); assert m.parse_mode(['guest','/run/g.sock'])[0]=='guest'; assert m.parse_mode(['host','--listen=10.64.0.10:80'])[0]=='host'" \
+ && /usr/local/bin/python3 -c "import importlib.util; spec=importlib.util.spec_from_file_location('gh','/opt/branchbox/examples/guest_host_live_slot.py'); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); assert m.parse_mode(['guest','/run/g.sock'])[0]=='guest'; assert m.parse_mode(['host','--listen=10.64.0.10:80'])[0]=='host'; assert m.parse_mode(['diag-host','--listen=10.64.0.10'])[0]=='diag-host'; assert m.classify_startup_error(ModuleNotFoundError(\"No module named 'grpc'\"))=='module-not-found:grpc'; assert 'abc123' not in m.sanitize_message('token=abc123secretvalue')" \
  && sh -n /branchbox-service \
  && BRANCHBOX_SERVICE_DRY_RUN=1 /branchbox-service guest /run/g.sock \
  && BRANCHBOX_SERVICE_DRY_RUN=1 /branchbox-service host --listen=10.64.0.10 \

@@ -304,6 +304,16 @@ class FakeClient:
                                     timeout))
                 if outer.knobs.get("exec_error"):
                     raise RuntimeError("exec channel closed")
+                # The diag reader is a second, distinct exec: it
+                # gets the diag envelope, never the whois one.
+                if len(command) > 2 and \
+                        "branchbox-guest-diag" in command[2]:
+                    return SimpleNamespace(
+                        code=0,
+                        text=outer.knobs.get("diag_text", json.dumps({
+                            "guest": None, "host": None,
+                            "layout": {}})),
+                        errors=b"")
                 return SimpleNamespace(
                     code=outer.knobs.get("exec_code", 0),
                     text=outer.knobs.get(
@@ -350,7 +360,11 @@ class FakeClient:
                 if c == name or (isinstance(c, tuple) and c[0] == name)]
 
 
+LAST_SHORT = ""
+
+
 def run_verifier(client, env=None):
+    global LAST_SHORT
     clock = FakeClock()
     env = {"BRANCHBOX_PROOF_READY_TIMEOUT": "5", **(env or {})}
     out = io.StringIO()
@@ -358,8 +372,12 @@ def run_verifier(client, env=None):
         code = mod.run_client(client, env=env, now=clock.now,
                               sleep=clock.sleep)
     lines = [line for line in out.getvalue().splitlines() if line]
-    assert len(lines) == 1 and lines[0].startswith("GUEST-HOST-PROOF ")
-    return code, json.loads(lines[0].split(" ", 1)[1])
+    # Short classified line first, then the full JSON line.
+    assert len(lines) == 2, lines
+    assert lines[0].startswith("BRANCHBOX-PROOF-RESULT "), lines[0]
+    assert lines[1].startswith("GUEST-HOST-PROOF "), lines[1]
+    LAST_SHORT = lines[0]
+    return code, json.loads(lines[1].split(" ", 1)[1])
 
 
 class ClientVerifierTests(unittest.TestCase):
@@ -627,12 +645,17 @@ class WorkerInitDiagnosisTests(unittest.TestCase):
         script = mod.probe_script("10.64.0.10", 80, 10)
         self.assertIn("error", script)
 
-    def test_failed_leg_captures_log_tail(self):
+    def test_failed_leg_captures_classified_diag_not_raw_log(self):
+        # Tag :7: raw log tail in one long JSON line never gave
+        # the operator the startup reason. Now: classified diag
+        # + log reason codes only, no raw lines anywhere.
         client = FakeClient(echo_replies=[b"branchbox-pong:other"])
         code, result = run_verifier(client)
         self.assertEqual(code, 1)
-        self.assertEqual(result["machine_log_tail"],
-                         ["guest serving", "host serving"])
+        self.assertNotIn("machine_log_tail", result)
+        self.assertEqual(result["machine_log_lines"], 2)
+        self.assertIn("diag", result)
+        self.assertIn("guest_reason", result)
 
     def test_dockerfile_pythonpath_and_pinned_deps(self):
         dockerfile = (pathlib.Path(__file__).parent.parent /
@@ -800,7 +823,7 @@ class ServiceLauncherTests(unittest.TestCase):
                       "/branchbox-service", dockerfile)
         self.assertIn("RUN chmod 755 /branchbox-service",
                       dockerfile)
-        self.assertIn("branchbox-proof:7", dockerfile)
+        self.assertIn("branchbox-proof:8", dockerfile)
 
     def test_grpcio_vendored_not_site_packages_only(self):
         # Slot run reported grpcio missing although the image
@@ -816,7 +839,7 @@ class ServiceLauncherTests(unittest.TestCase):
         self.assertIn("python3 -S -c", dockerfile)
         self.assertIn("grpc.__file__.startswith("
                       "'/opt/branchbox/vendor/')", dockerfile)
-        self.assertIn("branchbox-proof:7", dockerfile)
+        self.assertIn("branchbox-proof:8", dockerfile)
         launcher = (pathlib.Path(__file__).parent.parent /
                     "examples" / "branchbox-service.sh").read_text()
         self.assertIn('opt/branchbox/src:$prefix/opt/branchbox/vendor',
@@ -1001,15 +1024,266 @@ class PushProofImageTests(unittest.TestCase):
             self.assertIn("manifest=missing stage=manifest http=404",
                           run.stdout)
 
-    def test_tag_seven_consistent_everywhere(self):
+    def test_tag_eight_consistent_everywhere(self):
         root = pathlib.Path(__file__).parent.parent
         dockerfile = (root / "examples" /
                       "Dockerfile.guest-host-proof").read_text()
         docs = (root / "docs" / "GUEST_HOST_PROOF.md").read_text()
-        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:7",
+        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:8",
                       dockerfile)
-        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:7",
+        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:8",
                       docs)
-        self.assertIn('image = "<registry>/branchbox-proof:7"', docs)
-        self.assertNotIn('image = "<registry>/branchbox-proof:6"', docs)
+        self.assertIn('image = "<registry>/branchbox-proof:8"', docs)
+        self.assertNotIn('image = "<registry>/branchbox-proof:7"', docs)
         self.assertIn("--verify-only", docs)
+
+
+class TagSevenDiagTests(unittest.TestCase):
+    """Tag :7 blobs=11 verified, both legs refused, exact startup
+    reason unreachable (raw guest log tail + worker-side host
+    log). Tag :8 captures it in-band, classified, short."""
+
+    def test_classify_exact_reasons(self):
+        cases = [
+            (ModuleNotFoundError("No module named 'grpc'"),
+             "module-not-found:grpc"),
+            (OSError(13, "Permission denied"), "permission-denied"),
+            (OSError(99, "Cannot assign requested address"),
+             "address-not-available"),
+            (OSError(98, "Address already in use"),
+             "address-in-use"),
+            (OSError(111, "Connection refused"),
+             "connection-refused"),
+            ("error while loading shared libraries: "
+             "libssl.so.3: cannot open shared object file",
+             "shared-library:libssl.so.3"),
+            ("cannot locate proof image files (cwd=/x)",
+             "layout-not-found"),
+            ("exec format error", "exec-format"),
+            (FileNotFoundError(
+                2, "No such file or directory: "
+                "'/opt/branchbox/examples/guest_host_live_slot.py'"),
+             "no-such-file:guest_host_live_slot.py"),
+            ("not-a-host-service: started by worker",
+             "not-a-host-service"),
+        ]
+        for error, expected in cases:
+            self.assertEqual(mod.classify_startup_error(error),
+                             expected, repr(error))
+        self.assertEqual(
+            mod.startup_reason("bind", OSError(13, "denied")),
+            "bind:permission-denied")
+
+    def test_sanitizer_never_carries_secrets(self):
+        text = ("token=supersecretvalue123 api_key: abcdef123456 "
+                "Authorization Bearer xyz987longtokenvalue "
+                + "a" * 64)
+        clean = mod.sanitize_message(text)
+        for secret in ("supersecretvalue123", "abcdef123456",
+                       "xyz987longtokenvalue", "a" * 64):
+            self.assertNotIn(secret, clean)
+        token = mod.sanitize_token("Bind: Permission Denied!! "
+                                   "token=supersecretvalue123")
+        self.assertNotIn("supersecret", token)
+        self.assertRegex(token, r"^[a-z0-9:._-]+$")
+
+    def test_short_result_no_ids_no_json_no_secrets(self):
+        result = {"passed": False,
+                  "failed_legs": ["guest_echo", "host_probe"],
+                  "guest_stage": "failed",
+                  "guest_reason": "launcher:module-not-found:grpc",
+                  "host_stage": "failed",
+                  "host_reason": "bind:permission-denied",
+                  "guest_attempts": 18, "host_attempts": 56,
+                  "cleanup": True,
+                  "ids": {"machine": "mch_secretid"}}
+        line = mod.short_result(result)
+        self.assertIn("guest_reason=launcher:module-not-found:grpc",
+                      line)
+        self.assertIn("host_reason=bind:permission-denied", line)
+        self.assertNotIn("mch_secretid", line)
+        self.assertNotIn("{", line)
+        self.assertLessEqual(len(line), 260)
+
+    def test_diag_write_parse_roundtrip_drops_extra_fields(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(pathlib.Path(tmp) / "diag.json")
+            self.assertEqual(mod.write_diag(
+                "guest", "failed", "bind:cannot-bind", 1,
+                paths=[path]), 1)
+            parsed = mod.parse_diag_payload(
+                pathlib.Path(path).read_text())
+            self.assertEqual(parsed, {
+                "mode": "guest", "stage": "failed",
+                "reason": "bind:cannot-bind", "exit": 1})
+        hostile = json.dumps({
+            "mode": "guest", "stage": "failed",
+            "reason": "x token=supersecretvalue123",
+            "exit": 1, "config": {"api_key": "supersecretvalue123"}})
+        parsed = mod.parse_diag_payload(hostile)
+        self.assertNotIn("supersecret", json.dumps(parsed))
+        self.assertNotIn("config", parsed)
+        self.assertIsNone(mod.parse_diag_payload("not json"))
+        self.assertIsNone(mod.parse_diag_payload(
+            json.dumps({"mode": "evil", "stage": "failed"})))
+
+    def test_diag_script_compiles_and_reply_sanitizes(self):
+        script = mod.diag_script("10.64.0.10", 80)
+        compile(script, "<diag>", "exec")
+        self.assertIn("branchbox-guest-diag", script)
+        self.assertIn("/diag", script)
+        reply = json.dumps({
+            "guest": {"mode": "guest", "stage": "failed",
+                      "reason": "launcher:module-not-found:grpc",
+                      "exit": 1, "raw": "token=supersecretvalue"},
+            "host": {"mode": "host", "stage": "failed",
+                     "reason": "bind:permission-denied",
+                     "bound_port": 8080},
+            "layout": {"guest_dir": True, "guest_socket": False,
+                       "evil": True},
+            "host_error": "ConnectionRefusedError"})
+        parsed = mod.parse_diag_reply(reply)
+        self.assertEqual(parsed["guest"]["reason"],
+                         "launcher:module-not-found:grpc")
+        self.assertEqual(parsed["host"]["bound_port"], 8080)
+        self.assertEqual(parsed["layout"],
+                         {"guest_dir": True, "guest_socket": False})
+        self.assertNotIn("supersecret", json.dumps(parsed))
+        with self.assertRaises(ValueError):
+            mod.diag_script("whois.internal", 80)
+
+    def test_client_failure_captures_exact_diag_reasons(self):
+        diag = json.dumps({
+            "guest": {"mode": "guest", "stage": "failed",
+                      "reason": "launcher:module-not-found:grpc",
+                      "exit": 1},
+            "host": {"mode": "host", "stage": "failed",
+                     "reason": "bind:permission-denied",
+                     "bound_port": 8080},
+            "layout": {"guest_dir": True, "guest_socket": False,
+                       "guest_proc": False}})
+        client = FakeClient(
+            echo_replies=[RuntimeError("connection refused")],
+            exec_text=json.dumps(
+                {"self": "10.64.0.2",
+                 "error": "URLError: Connection refused"}),
+            diag_text=diag)
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["guest_reason"],
+                         "launcher:module-not-found:grpc")
+        self.assertEqual(result["host_reason"],
+                         "bind:permission-denied")
+        self.assertEqual(result["guest_stage"], "failed")
+        self.assertIn("guest_reason=launcher:module-not-found:grpc",
+                      LAST_SHORT)
+        self.assertIn("host_reason=bind:permission-denied",
+                      LAST_SHORT)
+        self.assertNotIn(MACHINE, LAST_SHORT)
+        self.assertNotIn("machine_log_tail", result)
+
+    def test_quiet_prints_only_short_line(self):
+        clock = FakeClock()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = mod.run_client(
+                FakeClient(),
+                env={"BRANCHBOX_PROOF_READY_TIMEOUT": "5",
+                     "BRANCHBOX_PROOF_QUIET": "1"},
+                now=clock.now, sleep=clock.sleep)
+        lines = [line for line in out.getvalue().splitlines() if line]
+        self.assertEqual(code, 0)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith(
+            "BRANCHBOX-PROOF-RESULT passed=true"))
+
+    def test_host_handler_diag_and_whois_fail_closed(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        state = {"stage": "failed",
+                 "reason": "import-runtime:no-grpcio",
+                 "runtime": None, "bound_port": 8080}
+        server = mod._host_server_cls()(
+            ("127.0.0.1", 0), mod._host_handler(state))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        try:
+            body = json.loads(urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/diag",
+                timeout=5).read())
+            self.assertEqual(body["reason"],
+                             "import-runtime:no-grpcio")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/whois?address=10.0.0.2",
+                    timeout=5)
+            self.assertEqual(ctx.exception.code, 503)
+            payload = json.loads(ctx.exception.read())
+            self.assertIs(payload["found"], False)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_diag_host_serves_reason_then_exits_child_code(self):
+        import socket
+        import threading
+        import urllib.request
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        outcome = {}
+
+        def serve():
+            outcome["code"] = mod.run_diag_host([
+                f"--listen=127.0.0.1:{port}",
+                "--reason=launcher:exit-3", "--exit=3",
+                "--ttl=2"])
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        body = None
+        for _ in range(50):
+            try:
+                body = json.loads(urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/diag",
+                    timeout=2).read())
+                break
+            except Exception:
+                thread.join(timeout=0.1)
+        self.assertIsNotNone(body)
+        self.assertEqual(body["reason"], "launcher:exit-3")
+        thread.join(timeout=5)
+        self.assertEqual(outcome.get("code"), 3)
+
+    def test_launcher_child_failure_classifies_and_writes_diag(self):
+        import tempfile
+        layout = ServiceLauncherTests()
+        with tempfile.TemporaryDirectory() as tmp:
+            root, launcher = layout._layout(tmp)
+            fake = root / "usr/local/bin/python3"
+            fake.write_text(
+                "#!/bin/sh\n"
+                "echo \"ModuleNotFoundError: No module named "
+                "'grpc' token=supersecretvalue123\" >&2\n"
+                "exit 3\n")
+            fake.chmod(0o755)
+            run = layout._run(
+                [str(launcher), "guest", "/run/x.sock"], cwd=root)
+            self.assertEqual(run.returncode, 3, run.stderr)
+            self.assertIn(
+                "BRANCHBOX-SERVICE-RESULT mode=guest stage=failed "
+                "reason=launcher:module-not-found:grpc exit=3",
+                run.stderr)
+            diag = mod.parse_diag_payload(
+                pathlib.Path(
+                    "/tmp/branchbox-guest-diag.json").read_text())
+            self.assertEqual(diag["reason"],
+                             "launcher:module-not-found:grpc")
+            self.assertNotIn(
+                "supersecret",
+                pathlib.Path(
+                    "/tmp/branchbox-guest-diag.json").read_text())

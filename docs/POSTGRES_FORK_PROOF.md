@@ -1,0 +1,67 @@
+# Postgres fork live proof
+
+Status: proof package ready and unit-tested against a fake
+Branchbox; live run pending on a real cluster. Until a run
+below exits 0 there, do not claim a live Postgres fork.
+
+## What it proves (one virtax point, database lane)
+
+`examples/postgres_fork_live.py` boots a Postgres source machine
+(egress off, own network, unix-socket-only trust auth — no
+password, nothing on TCP), seeds a marker row, `CHECKPOINT`s,
+captures a virtax point (memory + disk), forks one branch
+machine from that point on its own isolated network, and
+requires every leg exactly true:
+
+| Leg | Requirement |
+|---|---|
+| `source_ready` | `pg_isready` accepting + `SELECT 1` on the source |
+| `seed_written` | marker row `(1, 'pre-fork')` written and read back |
+| `checkpoint` | virtax point captured from the running source |
+| `fork_created` | branch machine forked from that point, egress off |
+| `branch_ready` | `pg_isready` accepting + `SELECT 1` on the branch |
+| `marker_present` | pre-fork marker row present on the branch |
+| `divergence_isolated` | branch-only row present on branch, absent on source |
+| `evidence` | fail-closed bundle: plan valid, accepting, WAL replay complete (`pg_is_in_recovery() = f`), valid `pg_current_wal_lsn()`, `SELECT 1` |
+| `cleanup` | branch, source, and point all removed |
+
+## Run (real cluster)
+
+```sh
+VIRTAX_API=<cluster> VIRTAX_API_KEY=<key> \
+  python3 examples/postgres_fork_live.py
+echo "exit=$?"
+```
+
+Capture only the first line plus exit code:
+
+```
+POSTGRES-FORK-RESULT passed=true failed=none lsn=0/16B3748 cleanup=true
+```
+
+On failure the short line names the exact stage and classified
+reason, e.g. `reason=source-ready:timed-out` or
+`reason=fork:no-such-image`; the following
+`POSTGRES-FORK-PROOF {json}` line carries per-leg errors
+(sanitized, no raw log text, no secrets).
+`BRANCHBOX_PG_QUIET=1` prints only the short line.
+
+Knobs: `BRANCHBOX_PG_IMAGE` (default
+`docker.io/library/postgres:17-alpine`; the image must carry
+`initdb`/`postgres`/`psql`/`pg_isready` on PATH),
+`BRANCHBOX_PG_TIMEOUT` (overall seconds, default 600),
+`BRANCHBOX_PG_READY_TIMEOUT` (per-machine readiness, default
+180). Exit codes: `0` all legs passed; `1` a leg failed;
+`2` bad config (nothing was created).
+
+## Honesty boundary
+
+This is a point fork of a running Postgres machine, not a
+reimplementation of Postgres storage and not WAL-shipping
+branching: the branch carries on from the captured memory+disk
+instant on an isolated network, governed by the same
+egress/review/attestation layer as an agent branch. Scale-to-zero
+is the Branchbox hibernate/wake path, not measured by this
+proof. The local evidence shape is judge-runnable without a
+cluster via `examples/systems_proof.py`; that command does not
+claim a live fork.

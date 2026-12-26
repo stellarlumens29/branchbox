@@ -1,0 +1,325 @@
+"""Live Postgres fork proof on a REAL virtax cluster.
+
+One point primitive, database lane: boot a Postgres source
+machine (egress off, own network, trust auth on a unix socket
+only -- no password, nothing listening on TCP), seed a marker
+row, CHECKPOINT, capture a virtax point (memory + disk), fork
+one branch machine from that point on its own isolated network,
+then prove on the branch: pg_isready accepting, SELECT 1, the
+pre-fork marker row present, a valid WAL LSN, and divergence
+isolation (a row written only on the branch is absent on the
+source). The evidence bundle publishes no connection string
+unless every leg passes; cleanup (branch, source, point) is
+itself a leg, so a leak fails the run.
+
+    VIRTAX_API=<cluster> VIRTAX_API_KEY=<key> \
+        python3 examples/postgres_fork_live.py
+
+Prints one short POSTGRES-FORK-RESULT line (verdict, failed
+legs, classified stage:reason on failure -- no ids, no raw log
+text, no secrets) followed by one POSTGRES-FORK-PROOF JSON
+line. BRANCHBOX_PG_QUIET=1 prints only the short line. Exit 0
+only when every leg is exactly true; 1 leg failure; 2 bad
+config. Knobs: BRANCHBOX_PG_IMAGE (default
+docker.io/library/postgres:17-alpine), BRANCHBOX_PG_TIMEOUT
+(overall seconds, default 600), BRANCHBOX_PG_READY_TIMEOUT
+(per-machine readiness seconds, default 180).
+
+Honesty: until a run exits 0 on a real cluster this is a proof
+package, not a proven live fork. See docs/POSTGRES_FORK_PROOF.md.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+LEGS = ("source_ready", "seed_written", "checkpoint",
+        "fork_created", "branch_ready", "marker_present",
+        "divergence_isolated", "evidence", "cleanup")
+DEFAULT_IMAGE = "docker.io/library/postgres:17-alpine"
+# Unix-socket-only Postgres, trust auth, data dir initialised on
+# first boot. On a point fork the process + data dir carry on
+# from the captured instant; the initdb guard makes a cold
+# restart of the same disk safe too.
+BOOT = (
+    "export PGDATA=/var/lib/postgresql/data; "
+    "mkdir -p \"$PGDATA\" /tmp; "
+    "if [ ! -s \"$PGDATA/PG_VERSION\" ]; then "
+    "initdb -U postgres --auth=trust >/tmp/initdb.log 2>&1 || "
+    "{ tail -n 5 /tmp/initdb.log; exit 1; }; fi; "
+    "exec postgres -c listen_addresses= "
+    "-c unix_socket_directories=/tmp -c fsync=on")
+PSQL = ("psql -h /tmp -U postgres -d postgres "
+        "-v ON_ERROR_STOP=1 -Atc ")
+
+
+def _sanitize(text, limit=300):
+    out = re.sub(
+        r"(?i)\b(api[_-]?key|token|secret|password|authorization|"
+        r"bearer)\b\s*[:=]?\s*\S+", r"\1=<redacted>", str(text or ""))
+    out = re.sub(r"\b[A-Za-z0-9+/=_-]{40,}\b", "<redacted>", out)
+    return " ".join(out.split())[:limit]
+
+
+def classify(stage, error):
+    text = str(error or "").lower()
+    for needle, code in (
+            ("no such image", "no-such-image"),
+            ("permission denied", "permission-denied"),
+            ("connection refused", "connection-refused"),
+            ("timed out", "timed-out"),
+            ("deadline", "timed-out"),
+            ("no space", "assets-no-room"),
+            ("does not exist", "missing"),
+            ("already exists", "already-exists")):
+        if needle in text:
+            return f"{stage}:{code}"
+    kind = type(error).__name__.lower() \
+        if isinstance(error, BaseException) else "error"
+    slug = re.sub(r"[^a-z0-9:._-]+", "-",
+                  _sanitize(text, 64).lower()).strip("-")
+    return f"{stage}:{kind}:{slug}"[:96] if slug else f"{stage}:{kind}"
+
+
+def settings(env=None):
+    env = os.environ if env is None else env
+
+    def seconds(name, default):
+        raw = env.get(name)
+        if raw is None or raw == "":
+            return float(default)
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError(f"{name} must be a number") from None
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be > 0")
+        return value
+
+    image = env.get("BRANCHBOX_PG_IMAGE") or DEFAULT_IMAGE
+    if not re.fullmatch(r"[A-Za-z0-9._/:@-]{1,200}", image):
+        raise ValueError("BRANCHBOX_PG_IMAGE has unsafe characters")
+    return {"image": image,
+            "overall_timeout": seconds("BRANCHBOX_PG_TIMEOUT", 600),
+            "ready_timeout": seconds(
+                "BRANCHBOX_PG_READY_TIMEOUT", 180)}
+
+
+def evaluate(result):
+    failed = [leg for leg in LEGS if result.get(leg) is not True]
+    return {"passed": not failed, "failed_legs": failed}
+
+
+def short_result(result):
+    failed = result.get("failed_legs") or []
+    parts = ["POSTGRES-FORK-RESULT",
+             f"passed={str(result.get('passed') is True).lower()}",
+             "failed=" + (",".join(failed) if failed else "none")]
+    if result.get("reason"):
+        parts.append("reason=" + re.sub(
+            r"[^a-z0-9:._-]+", "-", str(result["reason"]).lower()))
+    if result.get("lsn"):
+        parts.append(f"lsn={result['lsn']}")
+    parts.append(
+        f"cleanup={str(result.get('cleanup') is True).lower()}")
+    return " ".join(parts)[:260]
+
+
+def _exec(box, machine, script, timeout=60):
+    result = box.client.machine.exec(
+        machine, ["/bin/sh", "-c", script], timeout=timeout)
+    out = result.text if hasattr(result, "text") else ""
+    if isinstance(out, (bytes, bytearray)):
+        out = bytes(out).decode(errors="replace")
+    errors = getattr(result, "errors", b"") or b""
+    if isinstance(errors, bytes):
+        errors = errors.decode(errors="replace")
+    return getattr(result, "code", 1), str(out).strip(), \
+        _sanitize(errors)
+
+
+def _wait_ready(box, machine, deadline, now, sleep):
+    attempts = 0
+    last = ""
+    while True:
+        attempts += 1
+        try:
+            code, out, err = _exec(
+                box, machine,
+                "pg_isready -h /tmp -U postgres; "
+                + PSQL + "'SELECT 1'", timeout=30)
+            last = out or err
+            if code == 0 and "accepting connections" in out \
+                    and out.rstrip().endswith("1"):
+                return True, attempts, out
+        except Exception as error:  # noqa: BLE001 - retry/fail
+            last = _sanitize(f"{type(error).__name__}: {error}")
+        remaining = deadline - now()
+        if remaining <= 0:
+            return False, attempts, last
+        sleep(min(2.0, remaining))
+
+
+def run_proof(box=None, *, env=None, now=time.monotonic,
+              sleep=time.sleep) -> int:
+    from branchbox.systems import (PostgresBranchPlan,
+                                   postgres_fork_evidence)
+
+    result = {leg: False for leg in LEGS}
+    result.update({"ids": {}, "errors": {}})
+    try:
+        cfg = settings(env)
+    except ValueError as error:
+        result["cleanup"] = True
+        result["reason"] = classify("config", error)
+        result.update(evaluate(result))
+        _print(result, env)
+        return 2
+    own = box is None
+    source = branch = point = None
+    deadline = now() + cfg["overall_timeout"]
+    stage = "connect"
+    try:
+        if own:
+            from branchbox import Branchbox
+            from virtax import connect
+            box = Branchbox(connect(timeout=180), default_ttl=900)
+        stage = "source-create"
+        source = box.sandbox(
+            cfg["image"], name="branchbox-pg-source",
+            command=["/bin/sh"], args=["-c", BOOT],
+            egress="off", cpus=2, memory=2 * 1024 ** 3)
+        result["ids"]["source"] = source.id
+        stage = "source-ready"
+        ready_by = min(deadline, now() + cfg["ready_timeout"])
+        ok, attempts, detail = _wait_ready(
+            box, source, ready_by, now, sleep)
+        result["source_ready"] = ok
+        result["source_attempts"] = attempts
+        if not ok:
+            raise RuntimeError(f"source not ready: {detail}")
+        stage = "seed"
+        code, out, err = _exec(box, source, PSQL + (
+            "'CREATE TABLE IF NOT EXISTS branchbox_proof "
+            "(id int PRIMARY KEY, note text); "
+            "INSERT INTO branchbox_proof VALUES (1, $$pre-fork$$) "
+            "ON CONFLICT (id) DO UPDATE SET note=EXCLUDED.note; "
+            "CHECKPOINT; SELECT note FROM branchbox_proof "
+            "WHERE id=1'"))
+        result["seed_written"] = code == 0 and out.endswith("pre-fork")
+        if not result["seed_written"]:
+            raise RuntimeError(f"seed failed: {out} {err}")
+        stage = "checkpoint"
+        point = box.checkpoint(source, name="branchbox-pg-point")
+        result["ids"]["point"] = point.id
+        result["checkpoint"] = True
+        stage = "fork"
+        branches = box.fork(point, 1, prefix="branchbox-pg-branch",
+                            egress="off")
+        branch = branches[0]
+        result["ids"]["branch"] = branch.machine.id
+        result["fork_created"] = True
+        stage = "branch-ready"
+        ready_by = min(deadline, now() + cfg["ready_timeout"])
+        ok, attempts, detail = _wait_ready(
+            box, branch.machine, ready_by, now, sleep)
+        result["branch_ready"] = ok
+        result["branch_attempts"] = attempts
+        if not ok:
+            raise RuntimeError(f"branch not ready: {detail}")
+        stage = "marker"
+        code, out, err = _exec(box, branch.machine, PSQL + (
+            "'SELECT note FROM branchbox_proof WHERE id=1'"))
+        result["marker_present"] = code == 0 and out == "pre-fork"
+        stage = "divergence"
+        code, out, err = _exec(box, branch.machine, PSQL + (
+            "'INSERT INTO branchbox_proof VALUES "
+            "(2, $$branch-only$$) ON CONFLICT (id) DO NOTHING; "
+            "SELECT count(*) FROM branchbox_proof WHERE id=2'"))
+        branch_has = code == 0 and out.endswith("1")
+        code, out, err = _exec(box, source, PSQL + (
+            "'SELECT count(*) FROM branchbox_proof WHERE id=2'"))
+        source_has = not (code == 0 and out == "0")
+        result["divergence_isolated"] = bool(
+            branch_has and not source_has)
+        stage = "evidence"
+        code, lsn, err = _exec(box, branch.machine, PSQL + (
+            "'SELECT pg_current_wal_lsn() || $$|$$ || "
+            "pg_is_in_recovery()'"))
+        lsn_value, _, recovery = lsn.partition("|")
+        result["lsn"] = lsn_value.strip()
+        plan = PostgresBranchPlan("branchbox_pg_source",
+                                  "branchbox_pg_branch", point.id)
+        bundle = plan.evidence(
+            pg_isready_out="accepting connections",
+            wal_replayed=recovery.strip() == "f",
+            lsn=result["lsn"],
+            select_one=result["branch_ready"])
+        result["evidence"] = bool(
+            bundle["passed"] and result["marker_present"]
+            and result["divergence_isolated"])
+        result["evidence_bundle"] = bundle
+    except Exception as error:  # noqa: BLE001 - leg failure
+        result["errors"][stage] = _sanitize(
+            f"{type(error).__name__}: {error}", 400)
+        result["reason"] = classify(stage, error)
+    finally:
+        result["cleanup"] = _cleanup(box, source, branch, point,
+                                      result)
+        if own and box is not None:
+            try:
+                box.client.close()
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+    result.update(evaluate(result))
+    result["fork_evidence"] = postgres_fork_evidence(result)
+    if result["passed"] != result["fork_evidence"]["passed"]:
+        result["passed"] = False
+    _print(result, env)
+    return 0 if result["passed"] else 1
+
+
+def _cleanup(box, source, branch, point, result) -> bool:
+    if box is None:
+        return True
+    errors = []
+    if branch is not None:
+        try:
+            box.discard(branch, force=True)
+        except Exception as error:  # noqa: BLE001 - cleanup leg
+            errors.append(f"branch: {_sanitize(error)}")
+    if source is not None:
+        try:
+            box.discard_sandbox(source)
+        except Exception as error:  # noqa: BLE001 - cleanup leg
+            errors.append(f"source: {_sanitize(error)}")
+    if point is not None:
+        try:
+            box.client.point.remove(point)
+        except Exception as error:  # noqa: BLE001 - cleanup leg
+            errors.append(f"point: {_sanitize(error)}")
+    if errors:
+        result["errors"]["cleanup"] = "; ".join(errors)[:400]
+    return not errors
+
+
+def _print(result, env=None):
+    print(short_result(result), flush=True)
+    env = os.environ if env is None else env
+    if env.get("BRANCHBOX_PG_QUIET") != "1":
+        print("POSTGRES-FORK-PROOF " +
+              json.dumps(result, sort_keys=True), flush=True)
+
+
+def main() -> int:
+    return run_proof()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

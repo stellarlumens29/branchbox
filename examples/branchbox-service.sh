@@ -40,7 +40,21 @@
 # loader /proc/self/exe is the loader, so prefix detection from
 # the executable path cannot be trusted. If no image loader is
 # present (fake test layout, static image), it falls back to
-# execing the python directly with LD_LIBRARY_PATH=usr/local/lib.
+# running the python directly with LD_LIBRARY_PATH=usr/local/lib.
+#
+# It deliberately does NOT exec the child (tag :7 diagnosis):
+# when the loader/python/script died at startup, exec left no
+# one to record why, the client saw only connection-refused,
+# and the exact reason sat in a service log the operator could
+# not read back. The launcher now runs the child, captures its
+# stderr, and on a nonzero exit classifies the failure into a
+# short sanitized reason token, writes the diag JSON the client
+# reads in-band (guest: /tmp inside the machine, read via exec;
+# host: re-served over /diag by the stdlib-only diag-host mode
+# for a bounded TTL), prints one BRANCHBOX-SERVICE-RESULT line
+# to the service log, and exits with the child's code so the
+# init/worker restart cycle is unchanged. No raw log line and
+# no secret ever enters the diag file or the result line.
 set -u
 
 mode=${1:-}
@@ -51,6 +65,62 @@ case "$mode" in
     exit 2
     ;;
 esac
+
+# Classified diag file: /tmp first (guest = inside the proof
+# machine, exactly where the client exec leg reads it), cwd belt.
+diag_file="/tmp/branchbox-$mode-diag.json"
+err_file="/tmp/branchbox-$mode-stderr.log"
+if ! ( : >>"$diag_file" ) 2>/dev/null; then
+  diag_file="./.branchbox-$mode-diag.json"
+  err_file="./.branchbox-$mode-stderr.log"
+fi
+
+write_diag() {
+  # $1 stage, $2 reason token or empty, $3 exit code or empty.
+  # Tokens are [a-z0-9:._-] by construction (classify below), so
+  # plain printf JSON cannot break out or carry a secret.
+  if [ -n "$2" ]; then reason_json="\"$2\""; else reason_json="null"; fi
+  if [ -n "$3" ]; then exit_json="$3"; else exit_json="null"; fi
+  printf '{"exit":%s,"mode":"%s","reason":%s,"stage":"%s"}\n' \
+    "$exit_json" "$mode" "$reason_json" "$1" >"$diag_file" 2>/dev/null || true
+}
+
+classify_stderr() {
+  # Exact startup failure as one sanitized token, from the
+  # child's captured stderr ($1 file, $2 exit code). Known
+  # classes keep the module / library / basename detail.
+  f=$1
+  mod=$(grep -aoi "no module named '[^']*'" "$f" 2>/dev/null | head -n 1 \
+        | sed "s/^[^']*'//;s/'.*//;s/\..*//" | tr 'A-Z' 'a-z' \
+        | tr -cd 'a-z0-9_-')
+  if [ -n "$mod" ]; then echo "launcher:module-not-found:$mod"; return; fi
+  lib=$(grep -aoiE '(error while loading shared libraries|cannot open shared object file)[: ]*[a-z0-9._+-]+\.so[0-9.]*' "$f" 2>/dev/null \
+        | head -n 1 | sed 's/.*[: ]//' | tr 'A-Z' 'a-z' \
+        | tr -cd 'a-z0-9._-')
+  if [ -n "$lib" ]; then echo "launcher:shared-library:$lib"; return; fi
+  if grep -aqi 'cannot locate proof image files' "$f" 2>/dev/null; then
+    echo "launcher:layout-not-found"; return; fi
+  if grep -aqi 'exec format error' "$f" 2>/dev/null; then
+    echo "launcher:exec-format"; return; fi
+  if grep -aqiE 'permission denied|privileged port|cap_net_bind_service' "$f" 2>/dev/null; then
+    echo "launcher:permission-denied"; return; fi
+  if grep -aqi 'cannot assign requested address' "$f" 2>/dev/null; then
+    echo "launcher:address-not-available"; return; fi
+  if grep -aqi 'address already in use' "$f" 2>/dev/null; then
+    echo "launcher:address-in-use"; return; fi
+  if grep -aqi 'connection refused' "$f" 2>/dev/null; then
+    echo "launcher:connection-refused"; return; fi
+  for code in not-a-guest-service not-a-host-service \
+      unreadable-config cannot-bind socket-path-too-long no-grpcio; do
+    if grep -aqi "$code" "$f" 2>/dev/null; then
+      echo "launcher:$code"; return; fi
+  done
+  base=$(grep -aoiE "no such file or directory[: ]*'?[^ ']+" "$f" 2>/dev/null \
+         | head -n 1 | sed "s/.*[: ]'//;s|.*/||" | tr 'A-Z' 'a-z' \
+         | tr -cd 'a-z0-9._-')
+  if [ -n "$base" ]; then echo "launcher:no-such-file:$base"; return; fi
+  echo "launcher:exit-$2"
+}
 
 self_dir=$(dirname -- "$0")
 root=""
@@ -71,6 +141,8 @@ done
 
 if [ -z "$root" ]; then
   echo "branchbox-service: cannot locate proof image files (cwd=$(pwd) self=$0); expected opt/branchbox + usr/local/bin/python3 under the service files root" >&2
+  write_diag failed "launcher:layout-not-found" 127
+  echo "BRANCHBOX-SERVICE-RESULT mode=$mode stage=failed reason=launcher:layout-not-found exit=127" >&2
   exit 127
 fi
 # Join without doubling the slash at the container root.
@@ -132,9 +204,60 @@ fi
 # refused leg is diagnosable from the log alone: which root and
 # loader actually ran, instead of guessing from the client side.
 echo "branchbox-service: mode=$mode root=$root loader=${loader:-direct} python=$python pythonpath=$PYTHONPATH" >&2
+write_diag starting "" ""
 
+# Run, do not exec: capture stderr so a startup death is
+# classified into the diag file / result line instead of
+# vanishing into connection-refused. Signals forward to the
+# child; the exit code is the child's, unchanged.
 if [ -n "$loader" ]; then
-  exec "$loader" --library-path "$libpath" "$python" "$script" \
-    "$mode" "$@"
+  "$loader" --library-path "$libpath" "$python" "$script" \
+    "$mode" "$@" 2>"$err_file" &
+else
+  "$python" "$script" "$mode" "$@" 2>"$err_file" &
 fi
-exec "$python" "$script" "$mode" "$@"
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null' TERM
+trap 'kill -INT "$child" 2>/dev/null' INT
+code=0
+while kill -0 "$child" 2>/dev/null; do
+  wait "$child" 2>/dev/null
+  code=$?
+done
+trap - TERM INT
+# Child stderr reaches the service log on exit (bounded tail;
+# the classified reason is the part the client reads in-band).
+tail -n 20 "$err_file" >&2 2>/dev/null || true
+if [ "$code" -eq 0 ]; then
+  write_diag exited "" 0
+  exit 0
+fi
+reason=$(classify_stderr "$err_file" "$code")
+# The python leg may already have written a more precise diag
+# (stage+reason) before exiting; keep it when it says failed.
+if ! grep -aq '"stage":"failed"' "$diag_file" 2>/dev/null; then
+  write_diag failed "$reason" "$code"
+fi
+echo "BRANCHBOX-SERVICE-RESULT mode=$mode stage=failed reason=$reason exit=$code" >&2
+if [ "$mode" = "host" ]; then
+  # Re-serve the reason over /diag (declared address, fallback
+  # port inside diag-host) for a bounded TTL, then exit with
+  # the child's code so the worker restart cycle resumes. If
+  # python/loader is itself the failure this also fails and
+  # the exit code still propagates.
+  listen=""
+  for arg in "$@"; do
+    case "$arg" in --listen=*) listen=${arg#--listen=} ;; esac
+  done
+  if [ -n "$listen" ]; then
+    if [ -n "$loader" ]; then
+      "$loader" --library-path "$libpath" "$python" "$script" \
+        diag-host "--listen=$listen" "--reason=$reason" \
+        "--exit=$code" 2>/dev/null
+    else
+      "$python" "$script" diag-host "--listen=$listen" \
+        "--reason=$reason" "--exit=$code" 2>/dev/null
+    fi
+  fi
+fi
+exit "$code"

@@ -31,8 +31,8 @@
 # the same reason: the worker is an OCI puller.
 #
 # Usage (repo root, registry reachable from here AND the cluster):
-#   sh examples/push_proof_image.sh <registry>/branchbox-proof:7
-#   sh examples/push_proof_image.sh --verify-only <registry>/branchbox-proof:7
+#   sh examples/push_proof_image.sh <registry>/branchbox-proof:8
+#   sh examples/push_proof_image.sh --verify-only <registry>/branchbox-proof:8
 #
 # ONE exact cluster-facing reference everywhere: the string pushed
 # and verified here must be byte-identical to the image in
@@ -77,7 +77,7 @@ fail() {
 # --- validate the reference: explicit registry + explicit tag ---
 case "$IMAGE" in
   */*) ;;
-  *) echo "usage: sh examples/push_proof_image.sh [--verify-only] <registry>/branchbox-proof:7" >&2; exit 2 ;;
+  *) echo "usage: sh examples/push_proof_image.sh [--verify-only] <registry>/branchbox-proof:8" >&2; exit 2 ;;
 esac
 case "$IMAGE" in
   *@*|*,*|*' '*)
@@ -94,7 +94,7 @@ esac
 # cluster.toml it would point each worker at itself.
 case "$REGISTRY" in
   '[::1]'*|localhost|localhost:*|127.*|0.0.0.0|0.0.0.0:*)
-    echo "loopback registry reference cannot be pulled by the cluster: $IMAGE (use the exact cluster-facing reference, e.g. 10.0.2.15:5000/branchbox-proof:7, run inside the guest)" >&2
+    echo "loopback registry reference cannot be pulled by the cluster: $IMAGE (use the exact cluster-facing reference, e.g. 10.0.2.15:5000/branchbox-proof:8, run inside the guest)" >&2
     exit 2 ;;
 esac
 case "$REST" in

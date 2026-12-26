@@ -1,7 +1,7 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (327 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   (351 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
    Layout + design rules: docs/TESTING.md.
 2. Prompt-injection harness (fake, no cluster):
    `PYTHONPATH=src python3 examples/prompt_injection_harness.py`
@@ -21,14 +21,22 @@
    docs/BUG_HUNT.md; first real run 26 Dec reproduced only the
    known duplicates, v3 cases await rerun, no new bug claimed.
 7. Guest/host live-slot proof package: docs/GUEST_HOST_PROOF.md
-   (verifier unit-tested, live slot run pending — labelled).
+   (verifier unit-tested, tag `:8` in-band classified startup
+   diagnosis — guest diag file, host `/diag`, launcher capture,
+   one short result line — live slot run pending, labelled).
 8. Upstream findings, honestly framed (documented default-allow
    footgun refused in code; #2174/#2092 defended):
    docs/UPSTREAM_FINDINGS.md.
 9. Systems proof (Postgres evidence + eBPF source verifier, local):
    `PYTHONPATH=src python3 examples/systems_proof.py` — one JSON
-   line, exit 0 only when both pass; live PG fork / eBPF host
-   loading / guest-host slot still pending, labelled.
+   line, exit 0 only when both pass. Live packages, each
+   fail-closed with cleanup as a leg and one short result line:
+   Postgres fork `examples/postgres_fork_live.py`
+   (docs/POSTGRES_FORK_PROOF.md), eBPF host loading
+   `examples/ebpf_host_load_proof.py --dry-run` anywhere /
+   `--confirm-attach` on a host (docs/EBPF_HOST_PROOF.md);
+   live PG fork / eBPF host loading / guest-host slot still
+   pending, labelled, never claimed from the local proof.
 10. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
 
 Honest gaps: guest/host runtimes not yet proven in live service

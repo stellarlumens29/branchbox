@@ -15,13 +15,29 @@ Three modes, one file (so a service image needs only this + the SDK):
           who_is to name that very machine. The machine is always
           stopped, removed, and confirmed gone.
 
-The client is fail-closed: it prints exactly one GUEST-HOST-PROOF
-JSON line, and exits 0 only when every leg -- guest_listed,
-host_listed, guest_echo, host_probe, cleanup -- is exactly True.
-Any leg failing, raising, or timing out exits 1 with the partial
-JSON (failed_legs + per-leg errors); bad mode/config exits 2.
-No silent pass, and a leaked proof machine fails the run even when
-both services answered.
+The client is fail-closed: it prints one short
+BRANCHBOX-PROOF-RESULT line (passed/failed legs plus the exact
+classified guest/host startup reason, e.g.
+guest_reason=bind:permission-denied) followed by one
+GUEST-HOST-PROOF JSON line, and exits 0 only when every leg --
+guest_listed, host_listed, guest_echo, host_probe, cleanup -- is
+exactly True. Any leg failing, raising, or timing out exits 1
+with the partial JSON (failed_legs + per-leg errors); bad
+mode/config exits 2. No silent pass, and a leaked proof machine
+fails the run even when both services answered.
+BRANCHBOX_PROOF_QUIET=1 prints only the short line.
+
+Startup diagnosis is in-band, never raw logs (tag :7, 27 Dec
+2026: manifest+blobs verified, both legs refused, and the reason
+never reached the client -- the guest log tail was raw lines in
+one long JSON and the host log lives on the worker). The guest
+service (and its launcher, if python/loader dies first) writes a
+classified diag file inside the machine that the client reads
+back through exec; the host service binds its HTTP server first
+and answers /diag with stage+reason even when the runtime fails,
+falling back to a diag-only bind on port 8080 when the declared
+port itself cannot be bound. Reasons are short sanitized tokens:
+no raw log lines, no secrets, no ids in the short line.
 
 Client knobs (environment): BRANCHBOX_HOST_AT (host service IP or
 IP:port, default 10.64.0.10), BRANCHBOX_PROOF_IMAGE,
@@ -32,10 +48,12 @@ default 120 -- cold guest-service image pull + python startup). Cluster config: 
 """
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import math
 import os
+import re
 import sys
 import time
 from urllib.parse import parse_qs, urlparse
@@ -60,7 +78,14 @@ PYTHON = "/usr/local/bin/python3"
 MEMORY_GIB = 4
 LEGS = ("guest_listed", "host_listed", "guest_echo", "host_probe",
         "cleanup")
-MODES = ("guest", "host", "client")
+MODES = ("guest", "host", "client", "diag-host")
+# Diag-only fallback port: when the host service cannot bind its
+# declared port (privileged-port permission, address not yet
+# assigned), it serves /diag on this port at the same address so
+# the client probe can still read the exact bind reason. A diag
+# answer never counts as a whois pass.
+DIAG_FALLBACK_PORT = 8080
+DIAG_TTL_SECONDS = 150
 
 
 # -- pure helpers (unit-tested in tests/test_guest_host_proof.py) ----
@@ -74,6 +99,185 @@ def evaluate(result: dict) -> dict:
     """
     failed = [leg for leg in LEGS if result.get(leg) is not True]
     return {"passed": not failed, "failed_legs": failed}
+
+
+# -- classified startup reasons (no raw logs, no secrets) -----------
+
+_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth|bearer|credential|"
+    r"password|passwd|secret|token)\b\s*[:=]?\s*\S+")
+_LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9+/=_-]{40,}\b")
+_TOKEN_OK_RE = re.compile(r"[^a-z0-9:._-]+")
+
+
+def sanitize_message(text, limit=300) -> str:
+    """One-line, secret-redacted message for the result JSON.
+    Credential-shaped assignments and long opaque tokens never
+    survive; newlines collapse so the JSON stays one line."""
+    out = _SECRET_RE.sub(r"\1=<redacted>", str(text or ""))
+    out = _LONG_TOKEN_RE.sub("<redacted>", out)
+    out = " ".join(out.split())
+    return out[:limit]
+
+
+def sanitize_token(text, limit=96) -> str:
+    """Short machine token [a-z0-9:._-]: the only shape a startup
+    reason/stage may take in the short result line or diag file."""
+    out = sanitize_message(text, limit=limit * 2).lower()
+    out = _TOKEN_OK_RE.sub("-", out).strip("-.:_")
+    return out[:limit].strip("-.:_") or "unknown"
+
+
+_KNOWN_CODES = (
+    "not-a-guest-service", "not-a-host-service", "unreadable-config",
+    "cannot-bind", "socket-path-too-long", "no-grpcio",
+    "layout-not-found", "no-such-image", "assets-no-room",
+)
+
+
+def classify_startup_error(error) -> str:
+    """Exact startup failure as one sanitized token. Pure.
+
+    Known classes keep the discriminating detail (module name,
+    shared library, missing file basename, errno class); anything
+    else keeps exception type + a sanitized message slug, so the
+    short line still names the cause instead of 'refused'. Raw
+    log lines, paths beyond the basename, and secrets never pass.
+    """
+    text = str(error or "")
+    low = text.lower()
+    for code in _KNOWN_CODES:
+        if code in low:
+            return code
+    match = re.search(r"no module named ['\"]([a-z0-9_.]+)['\"]", low)
+    if match or "modulenotfounderror" in low:
+        name = (match.group(1).split(".")[0] if match else "unknown")
+        return sanitize_token(f"module-not-found:{name}")
+    match = re.search(
+        r"(?:error while loading shared libraries|cannot open "
+        r"shared object file)[:\s]*([a-z0-9._+-]+\.so[0-9.]*)", low)
+    if match:
+        return sanitize_token(f"shared-library:{match.group(1)}")
+    if "cannot locate proof image files" in low:
+        return "layout-not-found"
+    if "exec format error" in low:
+        return "exec-format"
+    if "no such image" in low:
+        return "no-such-image"
+    if "assets no room" in low or "no space left" in low:
+        return "assets-no-room"
+    err_no = getattr(error, "errno", None)
+    if err_no == errno.EACCES or err_no == errno.EPERM or \
+            "permission denied" in low or \
+            "privileged port" in low or "cap_net_bind_service" in low:
+        return "permission-denied"
+    if err_no == errno.EADDRNOTAVAIL or \
+            "cannot assign requested address" in low:
+        return "address-not-available"
+    if err_no == errno.EADDRINUSE or "address already in use" in low:
+        return "address-in-use"
+    if err_no == errno.ECONNREFUSED or "connection refused" in low:
+        return "connection-refused"
+    if err_no == errno.ETIMEDOUT or "timed out" in low or \
+            "deadline exceeded" in low:
+        return "timed-out"
+    match = re.search(r"no such file or directory[:\s]*['\"]?"
+                      r"([^\s'\"]+)", low)
+    if err_no == errno.ENOENT or match:
+        base = os.path.basename(match.group(1)) if match else "unknown"
+        return sanitize_token(f"no-such-file:{base}")
+    if isinstance(error, BaseException):
+        kind = type(error).__name__.lower()
+        slug = sanitize_token(text, limit=56)
+        return sanitize_token(f"{kind}:{slug}") if slug != "unknown" \
+            else sanitize_token(kind)
+    return sanitize_token(text)
+
+
+def startup_reason(stage, error) -> str:
+    return sanitize_token(
+        f"{sanitize_token(stage, 24)}:"
+        f"{classify_startup_error(error)}")
+
+
+def diag_paths(mode, env=None) -> list:
+    """Where a service writes its classified diag JSON. /tmp first:
+    for the guest that is inside the proof machine, exactly where
+    the client exec leg can read it back; cwd is the belt."""
+    env = os.environ if env is None else env
+    paths = []
+    if env.get("BRANCHBOX_SERVICE_DIAG"):
+        paths.append(env["BRANCHBOX_SERVICE_DIAG"])
+    paths.append(f"/tmp/branchbox-{mode}-diag.json")
+    try:
+        paths.append(os.path.join(
+            os.getcwd(), f".branchbox-{mode}-diag.json"))
+    except OSError:
+        pass
+    return paths
+
+
+def write_diag(mode, stage, reason=None, exit_code=None,
+               paths=None) -> int:
+    """Best-effort diag JSON {mode,stage,reason,exit} -- sanitized
+    tokens only, never config values or raw messages. Returns how
+    many candidate paths were written; never raises."""
+    payload = {"mode": sanitize_token(mode, 16),
+               "stage": sanitize_token(stage, 24),
+               "reason": sanitize_token(reason) if reason else None,
+               "exit": exit_code if isinstance(exit_code, int)
+               else None}
+    for path in (diag_paths(mode) if paths is None else paths):
+        try:
+            tmp = f"{path}.tmp{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, sort_keys=True)
+            os.replace(tmp, path)
+            return 1  # first writable candidate wins
+        except OSError:
+            continue
+    return 0
+
+
+def parse_diag_payload(text):
+    """Validated diag dict from untrusted text, or None. Only the
+    four sanitized fields survive; anything else is dropped."""
+    try:
+        data = json.loads((text or "").strip())
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    mode = sanitize_token(data.get("mode") or "", 16)
+    stage = sanitize_token(data.get("stage") or "", 24)
+    if mode not in ("guest", "host") or stage == "unknown":
+        return None
+    reason = data.get("reason")
+    exit_code = data.get("exit")
+    return {"mode": mode, "stage": stage,
+            "reason": sanitize_token(reason) if reason else None,
+            "exit": exit_code if isinstance(exit_code, int)
+            and not isinstance(exit_code, bool) else None}
+
+
+def short_result(result: dict) -> str:
+    """One terminal-safe line: verdict, failed legs, exact guest/
+    host startup stage+reason, attempts, cleanup. No JSON, no
+    machine/network ids, no raw log text, no secrets."""
+    failed = result.get("failed_legs") or []
+    parts = ["BRANCHBOX-PROOF-RESULT",
+             f"passed={str(result.get('passed') is True).lower()}",
+             "failed=" + (",".join(failed) if failed else "none")]
+    for key in ("guest_stage", "guest_reason", "host_stage",
+                "host_reason"):
+        if result.get(key):
+            parts.append(f"{key}={sanitize_token(result[key])}")
+    for key in ("guest_attempts", "host_attempts"):
+        if isinstance(result.get(key), int):
+            parts.append(f"{key}={result[key]}")
+    parts.append(
+        f"cleanup={str(result.get('cleanup') is True).lower()}")
+    return " ".join(parts)[:260]
 
 
 def parse_mode(argv) -> tuple[str, list]:
@@ -208,7 +412,8 @@ def whois_response(path: str, who_is) -> tuple[int, bytes]:
     except Exception as error:  # noqa: BLE001 - reported, not hidden
         return 500, json.dumps({
             "address": address, "machine": None, "found": False,
-            "error": f"{type(error).__name__}: {error}"[:300],
+            "error": sanitize_message(
+                f"{type(error).__name__}: {error}"),
         }).encode()
     return 200, json.dumps({
         "address": address,
@@ -276,8 +481,109 @@ def parse_probe_reply(text: str, *, expected_machine: str):
     return envelope
 
 
+def diag_script(host_ip: str, host_port: int) -> str:
+    """In-machine diagnostic reader, run by the client through
+    exec only when a leg failed. It returns classified fields
+    only: the guest diag file the service/launcher wrote inside
+    this machine, layout/socket/process booleans, and the host
+    /diag answer (declared port, then the diag fallback port).
+    No file contents beyond the validated diag fields, no raw
+    cmdlines, no log lines ever leave the machine."""
+    ip, _ = parse_host_at(host_ip)
+    if not 1 <= int(host_port) <= 65535:
+        raise ValueError(f"bad host port {host_port!r}")
+    return (
+        "import json,os,stat,urllib.request\n"
+        "out={'guest':None,'host':None,'layout':{}}\n"
+        "cands=['/tmp/branchbox-guest-diag.json',"
+        "'/virtax/services/branchbox-echo/.branchbox-guest-diag.json',"
+        "'/virtax/services/branchbox-echo/branchbox-guest-diag.json']\n"
+        "for p in cands:\n"
+        " try:\n"
+        "  d=json.load(open(p))\n"
+        "  out['guest']={k:d.get(k) for k in "
+        "('mode','stage','reason','exit')}\n"
+        "  break\n"
+        " except Exception:\n"
+        "  pass\n"
+        "g='/virtax/services/branchbox-echo'\n"
+        "lay=out['layout']\n"
+        "lay['guest_dir']=os.path.isdir(g)\n"
+        "lay['guest_launcher']=os.access(g+'/branchbox-service',"
+        "os.X_OK)\n"
+        "lay['guest_script']=os.path.isfile("
+        "g+'/opt/branchbox/examples/guest_host_live_slot.py')\n"
+        "lay['guest_vendor']=os.path.isdir("
+        "g+'/opt/branchbox/vendor/grpc')\n"
+        "sock=False\n"
+        "for root,dirs,files in os.walk('/virtax/services'):\n"
+        " dirs[:]=dirs[:20]\n"
+        " for n in files[:50]:\n"
+        "  try:\n"
+        "   if stat.S_ISSOCK(os.stat(root+'/'+n).st_mode):"
+        " sock=True\n"
+        "  except Exception:\n"
+        "   pass\n"
+        "lay['guest_socket']=sock\n"
+        "proc=False\n"
+        "for pid in os.listdir('/proc'):\n"
+        " if not pid.isdigit(): continue\n"
+        " try:\n"
+        "  cmd=open('/proc/'+pid+'/cmdline','rb').read()\n"
+        "  if b'guest_host_live_slot' in cmd or "
+        "b'branchbox-service' in cmd: proc=True\n"
+        " except Exception:\n"
+        "  pass\n"
+        "lay['guest_proc']=proc\n"
+        f"for port in ({int(host_port)},{DIAG_FALLBACK_PORT}):\n"
+        " try:\n"
+        f"  body=urllib.request.urlopen('http://{ip}:'+str(port)"
+        "+'/diag',timeout=3).read().decode()\n"
+        "  d=json.loads(body)\n"
+        "  out['host']={k:d.get(k) for k in "
+        "('mode','stage','reason','exit','bound_port')}\n"
+        "  break\n"
+        " except Exception as e:\n"
+        "  out['host_error']=type(e).__name__\n"
+        "print(json.dumps(out))\n"
+    )
+
+
+def parse_diag_reply(text: str):
+    """Validated diag envelope from the in-machine reader, or
+    None. Every string is re-sanitized client-side: the machine
+    is not trusted to have kept secrets out of its diag file."""
+    try:
+        data = json.loads((text or "").strip())
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    out = {"guest": None, "host": None, "layout": {}}
+    for side in ("guest", "host"):
+        raw = data.get(side)
+        if isinstance(raw, dict):
+            parsed = parse_diag_payload(json.dumps(
+                {**raw, "mode": side}))
+            if parsed is not None:
+                if isinstance(raw.get("bound_port"), int) and \
+                        not isinstance(raw.get("bound_port"), bool):
+                    parsed["bound_port"] = raw["bound_port"]
+                out[side] = parsed
+    layout = data.get("layout")
+    if isinstance(layout, dict):
+        for key in ("guest_dir", "guest_launcher", "guest_script",
+                    "guest_vendor", "guest_socket", "guest_proc"):
+            if isinstance(layout.get(key), bool):
+                out["layout"][key] = layout[key]
+    if data.get("host_error"):
+        out["host_error"] = sanitize_token(data["host_error"], 48)
+    return out
+
+
 def _err(error: BaseException) -> str:
-    return f"{type(error).__name__}: {error}"[:500]
+    return sanitize_message(f"{type(error).__name__}: {error}",
+                            limit=400)
 
 
 class EchoContract:
@@ -311,11 +617,30 @@ def echo_handler(request: bytes) -> bytes:
 
 # -- guest / host service legs ----------------------------------------
 
+def _service_result(mode, stage, reason, exit_code):
+    """One classified line for the service log + diag file. The
+    diag file is what the client actually reads back; the line
+    is for an operator who does open the log."""
+    write_diag(mode, stage, reason, exit_code)
+    print(f"BRANCHBOX-SERVICE-RESULT mode={mode} stage={stage} "
+          f"reason={reason or 'none'} exit={exit_code}",
+          file=sys.stderr, flush=True)
+
+
 def run_guest(argv):
-    from virtax.runtime import serve_guest_service
-    contract = EchoContract()
-    served = serve_guest_service(
-        contract, args=argv, methods={METHOD: echo_handler})
+    stage = "import-runtime"
+    write_diag("guest", "starting")
+    try:
+        from virtax.runtime import serve_guest_service
+        stage = "bind"
+        served = serve_guest_service(
+            EchoContract(), args=argv,
+            methods={METHOD: echo_handler})
+    except Exception as error:  # noqa: BLE001 - classified, not raw
+        _service_result("guest", "failed",
+                        startup_reason(stage, error), 1)
+        return 1
+    write_diag("guest", "serving")
     print(json.dumps({"guest": "serving", "socket": served.socket}),
           flush=True)
     try:
@@ -354,16 +679,30 @@ def bind_host_server(server_cls, handler, host, port, *,
     raise last
 
 
-def run_host(argv):
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    from virtax.runtime import host_service_runtime
-    runtime = host_service_runtime(args=argv)
-    host, port = parse_listen(runtime.listen)
+def _host_handler(state):
+    """HTTP handler over mutable host state {stage, reason,
+    runtime, bound_port}. /diag always answers the classified
+    stage+reason; /whois fails closed (503, found=false) until
+    the runtime is up, so a diag answer can never fake a pass."""
+    from http.server import BaseHTTPRequestHandler
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            status, body = whois_response(self.path, runtime.who_is)
+            path = urlparse(self.path).path
+            if path == "/diag":
+                status, body = 200, json.dumps({
+                    "mode": "host", "stage": state["stage"],
+                    "reason": state["reason"], "exit": None,
+                    "bound_port": state["bound_port"]}).encode()
+            elif state["runtime"] is None:
+                status, body = 503, json.dumps({
+                    "found": False, "machine": None,
+                    "stage": state["stage"],
+                    "error": state["reason"] or "starting",
+                }).encode()
+            else:
+                status, body = whois_response(
+                    self.path, state["runtime"].who_is)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -373,22 +712,166 @@ def run_host(argv):
         def log_message(self, *args):
             pass
 
+    return Handler
+
+
+def _host_server_cls():
+    from http.server import ThreadingHTTPServer
+
     class Server(ThreadingHTTPServer):
         allow_reuse_address = True
         daemon_threads = True
 
-    server, bound = bind_host_server(Server, Handler, host, port)
-    print(json.dumps({"host": "serving", "listen": runtime.listen,
+    return Server
+
+
+def _given_arg(argv, name):
+    prefix = f"--{name}="
+    for arg in argv:
+        if arg.startswith(prefix):
+            return arg[len(prefix):]
+    return None
+
+
+def run_host(argv):
+    """Bind HTTP first, then init the runtime: a runtime/import
+    failure keeps serving /diag + 503 /whois with the exact
+    classified reason instead of dying into connection-refused
+    (tag :7). A bind failure on the declared port falls back to
+    a diag-only bind on DIAG_FALLBACK_PORT at the same address;
+    only when even that fails does the process exit nonzero."""
+    import threading
+
+    state = {"stage": "parse-args", "reason": None,
+             "runtime": None, "bound_port": None}
+    write_diag("host", "starting")
+    listen = _given_arg(argv, "listen")
+    if listen is None:
+        _service_result("host", "failed",
+                        "parse-args:not-a-host-service", 2)
+        return 2
+    try:
+        host, port = parse_listen(listen)
+    except ValueError as error:
+        _service_result("host", "failed",
+                        startup_reason("parse-args", error), 2)
+        return 2
+    handler = _host_handler(state)
+    server_cls = _host_server_cls()
+    state["stage"] = "bind"
+    try:
+        server, bound = bind_host_server(
+            server_cls, handler, host, port)
+    except OSError as error:
+        state["stage"] = "failed"
+        state["reason"] = startup_reason("bind", error)
+        write_diag("host", "failed", state["reason"], 1)
+        print(f"BRANCHBOX-SERVICE-RESULT mode=host stage=failed "
+              f"reason={state['reason']} exit=1",
+              file=sys.stderr, flush=True)
+        if port == DIAG_FALLBACK_PORT:
+            return 1
+        try:
+            server, bound = bind_host_server(
+                server_cls, handler, host, DIAG_FALLBACK_PORT,
+                attempts=3, pause=1.0)
+        except OSError:
+            return 1
+        state["bound_port"] = DIAG_FALLBACK_PORT
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 1
+    state["bound_port"] = port
+    state["stage"] = "import-runtime"
+    write_diag("host", "bound")
+    thread = threading.Thread(target=server.serve_forever,
+                              daemon=True)
+    thread.start()
+    try:
+        from virtax.runtime import host_service_runtime
+        state["runtime"] = host_service_runtime(args=argv)
+    except Exception as error:  # noqa: BLE001 - diag keeps serving
+        state["stage"] = "failed"
+        state["reason"] = startup_reason("import-runtime", error)
+        write_diag("host", "failed", state["reason"], 1)
+        print(f"BRANCHBOX-SERVICE-RESULT mode=host stage=failed "
+              f"reason={state['reason']} exit=1",
+              file=sys.stderr, flush=True)
+        try:
+            thread.join()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.shutdown()
+            server.server_close()
+        return 1
+    state["stage"] = "serving"
+    write_diag("host", "serving")
+    print(json.dumps({"host": "serving", "listen": listen,
                       "bound": f"{bound}:{port}"}),
           flush=True)
     try:
-        server.serve_forever()
+        thread.join()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+        server.server_close()
+        state["runtime"].close()
+    return 0
+
+
+def run_diag_host(argv):
+    """Launcher fallback: the host child died before/without a
+    diag endpoint (loader/python/import death), so the launcher
+    re-runs this stdlib-only mode to serve the classified reason
+    on the declared address (fallback port when that bind is the
+    failure) for a bounded TTL, then exits with the child's code
+    so the worker restart cycle resumes."""
+    listen = _given_arg(argv, "listen") or ""
+    reason = sanitize_token(_given_arg(argv, "reason") or "unknown")
+    try:
+        exit_code = int(_given_arg(argv, "exit") or "1")
+        ttl = float(_given_arg(argv, "ttl") or DIAG_TTL_SECONDS)
+    except ValueError:
+        return 2
+    try:
+        host, port = parse_listen(listen)
+    except ValueError:
+        return 2
+    state = {"stage": "failed", "reason": reason,
+             "runtime": None, "bound_port": None}
+    handler = _host_handler(state)
+    server_cls = _host_server_cls()
+    server = None
+    for candidate in (port, DIAG_FALLBACK_PORT):
+        if candidate == state["bound_port"]:
+            continue
+        try:
+            server, _bound = bind_host_server(
+                server_cls, handler, host, candidate,
+                attempts=3, pause=1.0)
+            state["bound_port"] = candidate
+            break
+        except OSError:
+            continue
+    if server is None:
+        return exit_code or 1
+    write_diag("host", "failed", reason, exit_code)
+    deadline = time.monotonic() + max(1.0, ttl)
+    server.timeout = 1.0
+    try:
+        while time.monotonic() < deadline:
+            server.handle_request()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
-        runtime.close()
-    return 0
+    return exit_code or 1
 
 
 # -- client verifier ---------------------------------------------------
@@ -410,10 +893,21 @@ def _retry_until(deadline, attempt, *, now, sleep, pause=2.0):
         sleep(min(pause, remaining))
 
 
+def _print_result(result, env=None):
+    """Short classified line first (the terminal-safe capture),
+    then the full JSON unless BRANCHBOX_PROOF_QUIET=1."""
+    print(short_result(result), flush=True)
+    env = os.environ if env is None else env
+    if env.get("BRANCHBOX_PROOF_QUIET") != "1":
+        print("GUEST-HOST-PROOF " +
+              json.dumps(result, sort_keys=True), flush=True)
+
+
 def run_client(client=None, *, env=None, now=time.monotonic,
                sleep=time.sleep) -> int:
-    """The verifier. Always prints one GUEST-HOST-PROOF JSON line;
-    returns 0 only when every leg in LEGS is exactly True."""
+    """The verifier. Prints the short BRANCHBOX-PROOF-RESULT line
+    plus one GUEST-HOST-PROOF JSON line; returns 0 only when
+    every leg in LEGS is exactly True."""
     result = {leg: False for leg in LEGS}
     result.update({"ids": {}, "errors": {}})
     try:
@@ -421,9 +915,9 @@ def run_client(client=None, *, env=None, now=time.monotonic,
     except ValueError as error:
         result["cleanup"] = True  # nothing was created
         result["errors"]["config"] = _err(error)
+        result["guest_reason"] = startup_reason("config", error)
         result.update(evaluate(result))
-        print("GUEST-HOST-PROOF " + json.dumps(result, sort_keys=True),
-              flush=True)
+        _print_result(result, env)
         return 2
     result["host_at"] = f"{settings['host_ip']}:{settings['host_port']}"
     deadline = now() + settings["overall_timeout"]
@@ -492,8 +986,7 @@ def run_client(client=None, *, env=None, now=time.monotonic,
             except Exception:  # noqa: BLE001 - close is best-effort
                 pass
     result.update(evaluate(result))
-    print("GUEST-HOST-PROOF " + json.dumps(result, sort_keys=True),
-          flush=True)
+    _print_result(result, env)
     return 0 if result["passed"] else 1
 
 
@@ -582,6 +1075,10 @@ def _run_machine_legs(client, settings, result, deadline, *,
             result["errors"]["guest_echo"] = (
                 f"no exact {PONG!r} reply in {attempts} attempt(s); "
                 f"last: {detail!r}")
+            # Fallback reason; the diag capture below overwrites
+            # it with the exact startup stage+reason when the
+            # service/launcher managed to write one.
+            result["guest_reason"] = startup_reason("echo", detail)
 
     def probe_attempt():
         try:
@@ -597,7 +1094,8 @@ def _run_machine_legs(client, settings, result, deadline, *,
             out = bytes(out).decode(errors="replace")
         elif not isinstance(out, str):
             out = str(out)
-        result["host_reply"] = out.strip()[:500]
+        result["host_reply"] = sanitize_message(out.strip(),
+                                                limit=500)
         result["host_probe_code"] = getattr(probe, "code", None)
         if getattr(probe, "code", None) != 0:
             errors = getattr(probe, "errors", b"") or b""
@@ -614,30 +1112,73 @@ def _run_machine_legs(client, settings, result, deadline, *,
     ok, attempts, detail = _retry_until(
         ready_by, probe_attempt, now=now, sleep=sleep)
     result["host_probe"] = ok
-    if not (result.get("guest_echo") and ok):
-        # Conclusive next run: capture the machine log tail while
-        # the machine still exists (cleanup deletes it). Service
-        # startup lines / tracebacks land there; truncated and
-        # best-effort so diagnostics can never fail the proof.
-        try:
-            lines = []
-            for line in client.machine.logs(machine_id, tail=50):
-                text = getattr(line, "text", line)
-                if isinstance(text, (bytes, bytearray)):
-                    text = bytes(text).decode(errors="replace")
-                lines.append(str(text)[:300])
-                if len(lines) >= 50:
-                    break
-            if lines:
-                result["machine_log_tail"] = lines[-20:]
-        except Exception as error:  # noqa: BLE001 - diagnostics only
-            result["machine_log_error"] = _err(error)
     result["host_attempts"] = attempts
     if not ok:
         result["errors"]["host_probe"] = (
             f"host service did not name machine {machine_id} in "
             f"{attempts} attempt(s); last: {detail!r}")
+        result["host_reason"] = startup_reason("probe", detail)
+    if not (result.get("guest_echo") and ok):
+        _capture_diag(client, machine_id, settings, result)
     return machine_id, network_id
+
+
+def _capture_diag(client, machine_id, settings, result):
+    """Exact startup reason, in-band, while the machine still
+    exists (cleanup deletes it): one exec reads the guest diag
+    file + layout booleans and the host /diag answer. Machine
+    log lines are classified to reason codes only -- raw log
+    text never enters the result (tag :7: the raw tail in one
+    long JSON line was both unreadable and security-blocked).
+    Best-effort: diagnostics can never fail or pass the proof."""
+    try:
+        probe = client.machine.exec(
+            machine_id,
+            [PYTHON, "-c", diag_script(
+                settings["host_ip"], settings["host_port"])],
+            timeout=30)
+        out = probe.text if hasattr(probe, "text") else ""
+        if isinstance(out, (bytes, bytearray)):
+            out = bytes(out).decode(errors="replace")
+        diag = parse_diag_reply(out if isinstance(out, str) else "")
+        if diag is not None:
+            result["diag"] = diag
+            for side in ("guest", "host"):
+                entry = diag.get(side)
+                if entry:
+                    result[f"{side}_stage"] = entry["stage"]
+                    if entry.get("reason"):
+                        result[f"{side}_reason"] = entry["reason"]
+                    elif entry["stage"] == "serving":
+                        result[f"{side}_reason"] = "serving"
+            if diag.get("host") is None and diag.get("host_error"):
+                result.setdefault(
+                    "host_reason",
+                    startup_reason("diag", diag["host_error"]))
+    except Exception as error:  # noqa: BLE001 - diagnostics only
+        result["diag_error"] = startup_reason("diag-exec", error)
+    try:
+        reasons = []
+        count = 0
+        for line in client.machine.logs(machine_id, tail=50):
+            text = getattr(line, "text", line)
+            if isinstance(text, (bytes, bytearray)):
+                text = bytes(text).decode(errors="replace")
+            count += 1
+            low = str(text).lower()
+            if any(word in low for word in (
+                    "error", "exception", "traceback", "refused",
+                    "denied", "not found", "failed", "cannot")):
+                code = classify_startup_error(str(text))
+                if code not in reasons:
+                    reasons.append(code)
+            if count >= 50:
+                break
+        result["machine_log_lines"] = count
+        if reasons:
+            result["machine_log_reasons"] = reasons[:8]
+    except Exception as error:  # noqa: BLE001 - diagnostics only
+        result["machine_log_error"] = startup_reason("log", error)
 
 
 def _cleanup(client, machine_id, result, *, network_id=None) -> bool:
@@ -693,6 +1234,8 @@ def main(argv=None):
         return run_guest(rest)
     if mode == "host":
         return run_host(rest)
+    if mode == "diag-host":
+        return run_diag_host(rest)
     return run_client()
 
 

@@ -1,0 +1,354 @@
+"""Live proof packages: Postgres fork + eBPF host loading.
+
+Both runners are fail-closed with a short result line and a
+cleanup leg. These tests drive them with a fake Branchbox /
+fake subprocess runner + prober; no cluster, root, or network.
+A green run here proves the package, not a live fork/load --
+docs keep both labelled pending until measured for real.
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import pathlib
+import unittest
+
+ROOT = pathlib.Path(__file__).parent.parent
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(
+        name, ROOT / "examples" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+pg = load("postgres_fork_live")
+ebpf = load("ebpf_host_load_proof")
+
+
+class FakeExec:
+    def __init__(self, code=0, text="", errors=b""):
+        self.code = code
+        self._text = text
+        self.errors = errors
+
+    @property
+    def text(self):
+        return self._text
+
+
+class FakeMachine:
+    def __init__(self, machine_id):
+        self.id = machine_id
+
+
+class FakeBranch:
+    def __init__(self):
+        self.machine = FakeMachine("mch_branch")
+        self.name = "branchbox-pg-branch-0"
+
+
+class FakePgBox:
+    """Stateful fake: seed row on source, branch inherits it,
+    branch-only row never appears on source."""
+
+    def __init__(self, *, ready=True, marker=True, cleanup_ok=True):
+        self.ready = ready
+        self.marker = marker
+        self.cleanup_ok = cleanup_ok
+        self.rows = {"mch_source": {}, "mch_branch": {}}
+        self.discarded = []
+        self.removed_points = []
+        outer = self
+
+        class MachineApi:
+            def exec(self, machine, command, timeout=None):
+                return outer._exec(machine.id, command[-1])
+
+        class PointApi:
+            def remove(self, point):
+                if not outer.cleanup_ok:
+                    raise RuntimeError("point remove failed")
+                outer.removed_points.append(point.id)
+
+        class Client:
+            machine = MachineApi()
+            point = PointApi()
+
+            def close(self):
+                pass
+
+        self.client = Client()
+
+    def sandbox(self, image, **kw):
+        assert kw["egress"] == "off"
+        return FakeMachine("mch_source")
+
+    def checkpoint(self, machine, name=None):
+        self.rows["mch_branch"] = dict(self.rows["mch_source"])
+        return FakeMachine("pnt_pg")
+
+    def fork(self, point, count, **kw):
+        assert kw["egress"] == "off"
+        return [FakeBranch()]
+
+    def discard(self, branch, force=False):
+        self.discarded.append(branch.name)
+
+    def discard_sandbox(self, machine):
+        self.discarded.append(machine.id)
+
+    def _exec(self, machine_id, script):
+        rows = self.rows[machine_id]
+        if "pg_isready" in script:
+            if not self.ready:
+                return FakeExec(1, "no response")
+            return FakeExec(
+                0, "/tmp:5432 - accepting connections\n1")
+        if "CREATE TABLE" in script:
+            rows[1] = "pre-fork"
+            return FakeExec(0, "pre-fork")
+        if "INSERT INTO branchbox_proof VALUES (2" in script:
+            rows[2] = "branch-only"
+            return FakeExec(0, "1")
+        if "WHERE id=1" in script:
+            note = rows.get(1) if self.marker else None
+            return FakeExec(0, note or "")
+        if "WHERE id=2" in script:
+            return FakeExec(0, "1" if 2 in rows else "0")
+        if "pg_current_wal_lsn" in script:
+            return FakeExec(0, "0/16B3748|f")
+        return FakeExec(0, "")
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+
+def run_pg(box, env=None):
+    clock = FakeClock()
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = pg.run_proof(box, env=env or {},
+                            now=clock.now, sleep=clock.sleep)
+    lines = [line for line in out.getvalue().splitlines() if line]
+    return code, lines
+
+
+class PostgresForkProofTests(unittest.TestCase):
+    def test_happy_path_all_legs_and_cleanup(self):
+        box = FakePgBox()
+        code, lines = run_pg(box)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(lines[0].startswith(
+            "POSTGRES-FORK-RESULT passed=true failed=none"))
+        self.assertIn("lsn=0/16B3748", lines[0])
+        self.assertNotIn("mch_", lines[0])
+        result = json.loads(lines[1].split(" ", 1)[1])
+        self.assertTrue(result["fork_evidence"]["passed"])
+        self.assertTrue(
+            result["fork_evidence"]["connection_published"])
+        self.assertEqual(box.discarded,
+                         ["branchbox-pg-branch-0", "mch_source"])
+        self.assertEqual(box.removed_points, ["pnt_pg"])
+
+    def test_marker_missing_fails_closed(self):
+        code, lines = run_pg(FakePgBox(marker=False))
+        self.assertEqual(code, 1)
+        self.assertIn("passed=false", lines[0])
+        self.assertIn("marker_present", lines[0])
+        result = json.loads(lines[1].split(" ", 1)[1])
+        self.assertFalse(
+            result["fork_evidence"]["connection_published"])
+        self.assertTrue(result["cleanup"])
+
+    def test_source_never_ready_reason_classified(self):
+        code, lines = run_pg(
+            FakePgBox(ready=False),
+            env={"BRANCHBOX_PG_READY_TIMEOUT": "3",
+                 "BRANCHBOX_PG_TIMEOUT": "10"})
+        self.assertEqual(code, 1)
+        self.assertIn("source_ready", lines[0])
+        self.assertIn("reason=source-ready:", lines[0])
+        self.assertIn("cleanup=true", lines[0])
+
+    def test_cleanup_failure_fails_run(self):
+        code, lines = run_pg(FakePgBox(cleanup_ok=False))
+        self.assertEqual(code, 1)
+        self.assertIn("cleanup", lines[0])
+        self.assertIn("cleanup=false", lines[0])
+
+    def test_bad_config_exit_two_nothing_created(self):
+        code, lines = run_pg(
+            FakePgBox(), env={"BRANCHBOX_PG_IMAGE": "bad;rm"})
+        self.assertEqual(code, 2)
+        self.assertIn("reason=config:", lines[0])
+
+    def test_quiet_only_short_line_no_secrets(self):
+        code, lines = run_pg(
+            FakePgBox(), env={"BRANCHBOX_PG_QUIET": "1"})
+        self.assertEqual(code, 0)
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("{", lines[0])
+
+
+class FakeDone:
+    def __init__(self, code=0, stdout="", stderr=""):
+        self.returncode = code
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+class FakeRunner:
+    """tc/clang fake: filter visible only while attached."""
+
+    def __init__(self, *, attach_ok=True):
+        self.attach_ok = attach_ok
+        self.attached = False
+        self.calls = []
+
+    def __call__(self, argv, capture_output=True, text=True,
+                 timeout=60):
+        self.calls.append(argv)
+        if argv[0] == "clang":
+            obj = argv[argv.index("-o") + 1]
+            pathlib.Path(obj).write_bytes(b"\x7fELF-fake")
+            return FakeDone(0)
+        if argv[:3] == ["tc", "qdisc", "show"]:
+            return FakeDone(0, "qdisc clsact ffff:")
+        if argv[:3] == ["tc", "qdisc", "add"]:
+            return FakeDone(0)
+        if argv[:3] == ["tc", "filter", "add"]:
+            if not self.attach_ok:
+                return FakeDone(
+                    1, "", "Operation not permitted token=abc123")
+            self.attached = True
+            return FakeDone(0)
+        if argv[:3] == ["tc", "filter", "del"]:
+            self.attached = False
+            return FakeDone(0)
+        if argv[:3] == ["tc", "filter", "show"]:
+            return FakeDone(
+                0, "filter bpf branchbox_egress"
+                if self.attached else "")
+        return FakeDone(0)
+
+
+class FakeProber:
+    """Connects until attach, then only the allowed probe."""
+
+    def __init__(self, runner, allowed=("93.184.216.34", 443)):
+        self.runner = runner
+        self.allowed = allowed
+
+    def __call__(self, address, timeout=5.0):
+        if self.runner.attached and address != self.allowed:
+            raise TimeoutError("dropped")
+        return True
+
+
+def run_ebpf(runner=None, prober=None, **kw):
+    runner = runner or FakeRunner()
+    prober = prober or FakeProber(runner)
+    out = io.StringIO()
+    args = {"interface": "eth0",
+            "allow": ["93.184.216.0/24:443"],
+            "probe_allow": "93.184.216.34:443",
+            "probe_deny": "1.1.1.1:53",
+            "confirm_attach": True,
+            "runner": runner, "prober": prober,
+            "which": lambda name: f"/usr/bin/{name}",
+            "geteuid": lambda: 0, "env": {}}
+    args.update(kw)
+    with contextlib.redirect_stdout(out):
+        code = ebpf.run_proof(**args)
+    lines = [line for line in out.getvalue().splitlines() if line]
+    return code, lines, runner
+
+
+class EbpfLoadProofTests(unittest.TestCase):
+    def test_dry_run_labelled_never_attaches(self):
+        runner = FakeRunner()
+        code, lines, _ = run_ebpf(runner=runner, dry_run=True,
+                                  confirm_attach=False)
+        self.assertEqual(code, 0, lines)
+        self.assertIn("dry_run=true", lines[0])
+        self.assertEqual(runner.calls, [])
+        result = json.loads(lines[1].split(" ", 1)[1])
+        self.assertIn("not claimed", result["honesty"])
+        self.assertFalse(result["attached"])
+
+    def test_live_happy_path_detaches_and_binds_sha(self):
+        code, lines, runner = run_ebpf()
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(lines[0].startswith(
+            "EBPF-LOAD-RESULT passed=true dry_run=false"))
+        self.assertFalse(runner.attached)
+        result = json.loads(lines[1].split(" ", 1)[1])
+        self.assertTrue(result["load_evidence"]["passed"])
+        self.assertTrue(result["positive_control"])
+        self.assertTrue(result["detached"] and result["cleanup"])
+
+    def test_no_confirm_refuses_before_touching_interface(self):
+        runner = FakeRunner()
+        code, lines, _ = run_ebpf(runner=runner,
+                                  confirm_attach=False)
+        self.assertEqual(code, 2)
+        self.assertIn("reason=config:confirm-attach-required",
+                      lines[0])
+        self.assertEqual(runner.calls, [])
+
+    def test_attach_permission_failure_classified_no_secret(self):
+        code, lines, runner = run_ebpf(
+            runner=FakeRunner(attach_ok=False))
+        self.assertEqual(code, 1)
+        self.assertIn("reason=attach:permission-denied", lines[0])
+        self.assertNotIn("abc123", "\n".join(lines))
+        self.assertFalse(runner.attached)
+
+    def test_positive_control_failure_cannot_fake_deny(self):
+        def dead(address, timeout=5.0):
+            raise TimeoutError("unreachable")
+        code, lines, runner = run_ebpf(prober=dead)
+        self.assertEqual(code, 1)
+        self.assertIn("reason=positive-control:", lines[0])
+        self.assertFalse(runner.attached)
+
+    def test_bad_allow_and_interface_exit_two(self):
+        code, lines, _ = run_ebpf(allow=["0.0.0.0/0:443"])
+        self.assertEqual(code, 2)
+        code, lines, _ = run_ebpf(interface="eth0;id")
+        self.assertEqual(code, 2)
+
+    def test_parse_allow_probe_pure(self):
+        self.assertEqual(
+            ebpf.parse_allow(["1.1.1.1/32:53:udp"]),
+            [("1.1.1.1/32", 53, "udp")])
+        with self.assertRaises(ValueError):
+            ebpf.parse_probe("example.com:443", "--probe-allow")
+
+
+class EvidenceLegTests(unittest.TestCase):
+    def test_truthy_is_not_a_pass(self):
+        from branchbox.systems import (evaluate_legs,
+                                       postgres_fork_evidence)
+        result = {leg: True for leg in pg.LEGS}
+        result["cleanup"] = "yes"
+        verdict = postgres_fork_evidence(result)
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["failed_legs"], ["cleanup"])
+        self.assertFalse(verdict["connection_published"])
+        self.assertFalse(evaluate_legs({}, pg.LEGS)["passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()
