@@ -7,6 +7,9 @@ Subcommands:
   run     run a command in one branch (or all) from a state file
   diff    filesystem diff between two branches from a state file
   keep    keep one winner branch, discard the rest, update the state file
+  review  diff + digest a candidate; --hold hibernates it while deciding
+  keep-approved  keep a reviewed candidate by digest + named approver
+  hibernate/wake/discard/rollback  branch lifecycle from a state file
   meter   print the local metering summary from a state file
 
 ``--fake`` runs against the in-memory fake control plane in
@@ -21,8 +24,10 @@ import argparse
 import base64
 import itertools
 import json
+import os
 import shlex
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +48,12 @@ def _dump_fake(control) -> dict:
         "files": {mid: {path: base64.b64encode(data).decode()
                         for path, data in files.items()}
                   for mid, files in control.files.items()},
+        "dirs": {mid: sorted(dirs) for mid, dirs in control.dirs.items()},
+        "point_files": {pid: {path: base64.b64encode(data).decode()
+                              for path, data in files.items()}
+                        for pid, files in control.point_files.items()},
+        "point_dirs": {pid: sorted(dirs)
+                       for pid, dirs in control.point_dirs.items()},
     }
 
 
@@ -54,6 +65,13 @@ def _load_fake(control, saved: dict) -> None:
     control.files = {mid: {path: base64.b64decode(data)
                            for path, data in files.items()}
                      for mid, files in (saved.get("files") or {}).items()}
+    control.dirs = {mid: set(dirs)
+                    for mid, dirs in (saved.get("dirs") or {}).items()}
+    control.point_files = {
+        pid: {path: base64.b64decode(data) for path, data in files.items()}
+        for pid, files in (saved.get("point_files") or {}).items()}
+    control.point_dirs = {pid: set(dirs) for pid, dirs
+                          in (saved.get("point_dirs") or {}).items()}
     highest = 0
     for table in (control.networks, control.disks, control.points,
                   control.machines):
@@ -75,11 +93,26 @@ def _save_state(path: str, box, *, fake: bool, control=None,
             "egress": b.egress, "created_at": b.created_at,
             "expires_at": b.expires_at, "execs": b.execs,
             "input_bytes": b.input_bytes, "output_bytes": b.output_bytes,
-            "wall_seconds": b.wall_seconds}
+            "wall_seconds": b.wall_seconds, "verified": b.verified,
+            "marker_sha256": b.marker_sha256, "parent": b.parent,
+            "state": b.state, "last_activity": b.last_activity}
             for name, b in box.branches.items()},
         "fake_control": _dump_fake(control) if fake and control else None,
     }
-    Path(path).write_text(json.dumps(state, indent=2) + "\n")
+    # State can carry fake-mode file contents (base64) and machine ids:
+    # write atomically with owner-only permissions, never follow a
+    # pre-planted symlink at the target path.
+    target = Path(path)
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent or "."), prefix=".branchbox-state-")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(state, indent=2) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
 
 
 def _open_box(fake: bool, state: dict | None = None):
@@ -111,7 +144,14 @@ def _open_box(fake: bool, state: dict | None = None):
                 execs=saved.get("execs", 0),
                 input_bytes=saved.get("input_bytes", 0),
                 output_bytes=saved.get("output_bytes", 0),
-                wall_seconds=saved.get("wall_seconds", 0.0))
+                wall_seconds=saved.get("wall_seconds", 0.0),
+                verified=bool(saved.get("verified")),
+                marker_sha256=saved.get("marker_sha256"),
+                parent=saved.get("parent"),
+                state=saved.get("state", "running"),
+                last_activity=saved.get("last_activity", 0.0))
+            if saved.get("marker_sha256"):
+                box._markers[saved["point_id"]] = saved["marker_sha256"]
     return client, box, control
 
 
@@ -120,6 +160,13 @@ def _load_state(path: str, fake: bool) -> dict:
         state = json.loads(Path(path).read_text())
     except FileNotFoundError:
         raise SystemExit(f"no state file {path}; run `branchbox branch` first")
+    if not isinstance(state, dict) or not isinstance(state.get("branches") or {}, dict):
+        raise SystemExit(f"state file {path} is not a branchbox state file")
+    for _name, _saved in (state.get("branches") or {}).items():
+        if not isinstance(_saved, dict) \
+                or not isinstance(_saved.get("machine_id"), str) \
+                or not isinstance(_saved.get("point_id"), str):
+            raise SystemExit(f"state file {path} has a malformed branch {_name!r}")
     if bool(state.get("fake")) != fake:
         raise SystemExit(
             f"state file {path} was made with "
@@ -169,7 +216,15 @@ def cmd_demo(args) -> int:
             print(f"diff changed={diff.changed} added={diff.added} "
                   f"removed={diff.removed}")
         print(f"meter {json.dumps(box.meter_summary())}")
-        winner = box.keep_winner(branches[0])
+        if len(branches) >= 2:
+            review = box.hold_for_review(branches[0], branches[1],
+                                         root=args.root)
+            print(f"review digest={review.digest} "
+                  f"candidate {branches[1].name} hibernated while deciding")
+            winner = box.keep_approved(branches[1], review,
+                                       approved_by="demo-operator")
+        else:
+            winner = box.keep_winner(branches[0])
         print(f"winner {winner.name} kept; "
               f"remaining={sorted(box.branches)}")
         return 0
@@ -186,9 +241,18 @@ def cmd_branch(args) -> int:
         _seed_workspace(client, sandbox, args.root)
         point = box.checkpoint(sandbox, name="before-risky-change")
         branches = box.fork(point, args.branches, egress=args.egress,
-                            allow=args.allow, ttl=args.ttl)
-        _save_state(args.state, box, fake=args.fake, control=control,
-                    sandbox_id=sandbox.id, point_id=point.id)
+                            allow=args.allow, ttl=args.ttl,
+                            pin_point=args.pin)
+        try:
+            _save_state(args.state, box, fake=args.fake, control=control,
+                        sandbox_id=sandbox.id, point_id=point.id)
+        except BaseException:
+            for branch in branches:     # unsaved branches would leak
+                try:
+                    box.discard(branch, force=True)
+                except Exception:
+                    pass
+            raise
         print(f"sandbox {sandbox.id} point {point.id}")
         for branch in branches:
             print(f"branch {branch.name} {branch.machine.id} "
@@ -250,6 +314,9 @@ def cmd_keep(args) -> int:
     state = _load_state(args.state, args.fake)
     client, box, control = _open_box(args.fake, state)
     try:
+        # Do not trust the verified flag in the state file: re-check the
+        # checkpoint marker in every branch before discarding any.
+        _reverify(box)
         winner = box.keep_winner(box.get(args.winner))
         _save_state(args.state, box, fake=args.fake, control=control,
                     sandbox_id=state.get("sandbox_id"),
@@ -258,6 +325,87 @@ def cmd_keep(args) -> int:
         return 0
     finally:
         client.close()
+
+
+def _reverify(box) -> None:
+    for branch in box.branches.values():
+        if branch.marker_sha256:
+            box._verify_branch(branch)
+        else:
+            branch.verified = False
+
+
+def _state_cmd(args, fn) -> int:
+    print(FAKE_BANNER if args.fake else REAL_BANNER)
+    state = _load_state(args.state, args.fake)
+    client, box, control = _open_box(args.fake, state)
+    try:
+        result = fn(box, state)
+        _save_state(args.state, box, fake=args.fake, control=control,
+                    sandbox_id=state.get("sandbox_id"),
+                    point_id=state.get("point_id"))
+        return result
+    finally:
+        client.close()
+
+
+def cmd_review(args) -> int:
+    def go(box, state):
+        left, right = box.get(args.left), box.get(args.right)
+        if args.hold:
+            review = box.hold_for_review(left, right, root=args.root)
+        else:
+            review = box.review(left, right, root=args.root)
+        print(json.dumps({"left": review.left, "right": review.right,
+                          "root": review.root, "digest": review.digest,
+                          "diff": review.diff,
+                          "candidate_state": right.state}, indent=2))
+        return 0
+    return _state_cmd(args, go)
+
+
+def cmd_keep_approved(args) -> int:
+    def go(box, state):
+        from branchbox.core import Review
+        _reverify(box)
+        review = Review(left=args.left, right=args.winner, root=args.root,
+                        diff={}, digest=args.digest)
+        winner = box.keep_approved(box.get(args.winner), review,
+                                   approved_by=args.approved_by)
+        print(f"winner {winner.name} kept after review; "
+              f"remaining={sorted(box.branches)}")
+        return 0
+    return _state_cmd(args, go)
+
+
+def cmd_lifecycle(args) -> int:
+    def go(box, state):
+        branch = box.get(args.branch)
+        if args.command_name == "hibernate":
+            box.hibernate(branch); print(f"{branch.name} hibernated")
+        elif args.command_name == "wake":
+            box.wake(branch); print(f"{branch.name} running")
+        elif args.command_name == "discard":
+            _reverify(box)
+            print(f"{branch.name} discarded={box.discard(branch, force=args.force)}")
+        return 0
+    return _state_cmd(args, go)
+
+
+def cmd_rollback(args) -> int:
+    def go(box, state):
+        from virtax.models import Point
+        if not state.get("point_id"):
+            raise SystemExit("state file has no point_id to roll back to")
+        _reverify(box)
+        replace = box.get(args.replace) if args.replace else None
+        fresh = box.rollback(Point(id=state["point_id"]), name=args.name,
+                             egress=args.egress, allow=args.allow,
+                             ttl=args.ttl, replace=replace)
+        print(f"rollback branch {fresh.name} {fresh.machine.id} "
+              f"verified={fresh.verified}")
+        return 0
+    return _state_cmd(args, go)
 
 
 def cmd_meter(args) -> int:
@@ -312,6 +460,8 @@ def build_parser() -> argparse.ArgumentParser:
     branch.add_argument("--allow", action="append", default=None)
     branch.add_argument("--ttl", type=float, default=None)
     branch.add_argument("--root", default=DEFAULT_ROOT)
+    branch.add_argument("--pin", action="store_true",
+                        help="pin the checkpoint point for warm forks")
     branch.set_defaults(func=cmd_branch)
 
     run = _common(sub.add_parser("run", help="run a command in branches"),
@@ -336,6 +486,46 @@ def build_parser() -> argparse.ArgumentParser:
     keep.add_argument("winner")
     keep.set_defaults(func=cmd_keep)
 
+    review = _common(sub.add_parser(
+        "review", help="diff + digest a candidate branch"), state=True)
+    review.add_argument("left"); review.add_argument("right")
+    review.add_argument("--root", default=DEFAULT_ROOT)
+    review.add_argument("--hold", action="store_true",
+                        help="hibernate the candidate while deciding")
+    review.set_defaults(func=cmd_review)
+
+    ka = _common(sub.add_parser(
+        "keep-approved", help="keep a reviewed candidate by digest"),
+        state=True)
+    ka.add_argument("winner")
+    ka.add_argument("--left", required=True, help="reference branch")
+    ka.add_argument("--digest", required=True, help="digest from `review`")
+    ka.add_argument("--approved-by", required=True,
+                    help="named human approver")
+    ka.add_argument("--root", default=DEFAULT_ROOT)
+    ka.set_defaults(func=cmd_keep_approved)
+
+    for name, help_text in (("hibernate", "scale a branch to zero"),
+                            ("wake", "wake a hibernated branch"),
+                            ("discard", "discard one branch")):
+        cmd = _common(sub.add_parser(name, help=help_text), state=True)
+        cmd.add_argument("branch")
+        if name == "discard":
+            cmd.add_argument("--force", action="store_true",
+                             help="discard even if unverified")
+        cmd.set_defaults(func=cmd_lifecycle)
+
+    rb = _common(sub.add_parser(
+        "rollback", help="start again from the saved point"), state=True)
+    rb.add_argument("--name", default="rollback")
+    rb.add_argument("--replace", default=None,
+                    help="branch to discard once the rollback is running")
+    rb.add_argument("--egress", default="off",
+                    choices=["off", "allowlist", "open"])
+    rb.add_argument("--allow", action="append", default=None)
+    rb.add_argument("--ttl", type=float, default=None)
+    rb.set_defaults(func=cmd_rollback)
+
     meter = _common(sub.add_parser("meter", help="local metering summary"),
                     state=True)
     meter.set_defaults(func=cmd_meter)
@@ -351,9 +541,11 @@ def main(argv=None) -> int:
         args.image, args.egress, args.allow = DEFAULT_IMAGE, "off", None
         args.ttl, args.root = None, DEFAULT_ROOT
         args.func = cmd_demo
+    if not 1 <= getattr(args, "branches", 1) <= 256:
+        print("error: --branches must be in 1..256", file=sys.stderr); return 2
     try:
         return args.func(args)
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

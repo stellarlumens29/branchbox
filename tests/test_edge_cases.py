@@ -67,7 +67,7 @@ class EgressFormsTest(unittest.TestCase):
 
     def test_raw_rules_and_bool_passthrough(self):
         raw = [{"action": "deny", "to": "0.0.0.0/0"}]
-        self.assertEqual(normalize_egress(raw), ("custom", raw))
+        self.assertEqual(normalize_egress(raw), ("custom", [{"action":"deny","to":"0.0.0.0/0","ports":[{"from":1,"to":65535}]}]))
         self.assertEqual(normalize_egress(True), ("open", True))
 
 
@@ -88,7 +88,8 @@ class ComputeDiffTest(unittest.TestCase):
         right = {"/w/big": self.fp("/w/big", size=10, truncated=True)}
         diff = compute_diff("a", left, "b", right, "/w")
         self.assertEqual(diff.unknown, ["/w/big"])
-        self.assertTrue(diff.identical)
+        # unknown content was never compared: not identical
+        self.assertFalse(diff.identical)
 
     def test_type_change_counts_as_changed(self):
         left = {"/w/x": self.fp("/w/x", type="file", size=4, sha256="t")}

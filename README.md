@@ -146,7 +146,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 137 unit
+  and async, 155/155 control RPCs with in-memory fake handlers, 168 unit
   tests (see ARCHITECTURE.md for the exact inventory,
   docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the
@@ -191,3 +191,5 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## License
 
 Apache-2.0, same as the virtax SDKs and API.
+
+Audit hardening (0.2.0, see CHANGELOG.md): egress actions/protocols are canonicalised and split catch-all allow unions are rejected across ports/protocols, IPv4-embedded IPv6 included; checkpoints write a random marker and forks are only verified when it stream-hashes back intact; unverified branches cannot be kept/discarded without force; snapshots stream-hash files with directory/depth/total-byte bounds, fingerprint dirs/modes, and never follow symlinks or read special files. Candidates can be held hibernated while a human decides (`hold_for_review`), points can be pinned for warm forks, and branches can fork nested attempts with lineage. Field map and named gaps: [docs/POSITIONING.md](docs/POSITIONING.md).

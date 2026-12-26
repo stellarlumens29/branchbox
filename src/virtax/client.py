@@ -773,7 +773,22 @@ class Machines:
 
     def exec(self, machine, command: Iterable[str], *, input=None, cwd=None,
              env=None, user=None, timeout=None, keep=None, as_=None,
-             terminal=None) -> ExecResult:
+             terminal=None, max_output_bytes=None) -> ExecResult:
+        if not isinstance(command, (str, bytes)):
+            try:
+                command = list(command)
+            except TypeError:
+                command = []
+        if isinstance(command, (str, bytes)) or not command \
+                or not all(isinstance(c, str) and c for c in command):
+            raise fail("invalid", "bad-command",
+                       "command must be a non-empty list of strings")
+        if max_output_bytes is not None and (
+                isinstance(max_output_bytes, bool)
+                or not isinstance(max_output_bytes, int)
+                or max_output_bytes < 0):
+            raise fail("invalid", "bad-max-output",
+                       "max_output_bytes must be an int >= 0 or None")
         exec_req: dict = {"command": list(command)}
         if cwd is not None:
             exec_req["cwd"] = cwd
@@ -796,11 +811,17 @@ class Machines:
             requests.append({"typed": {"bytes": data}})
         requests.append({"typed": {"end": True}})
         output, errors, code = [], [], 128
+        received = 0
         for item in self._t.bidi("Inside", "Exec", requests):
-            if "output" in item:
-                output.append(_as_bytes(item["output"]))
-            elif "errors" in item:
-                errors.append(_as_bytes(item["errors"]))
+            if "output" in item or "errors" in item:
+                chunk = _as_bytes(item["output"] if "output" in item
+                                  else item["errors"])
+                received += len(chunk)
+                if max_output_bytes is not None and received > max_output_bytes:
+                    raise fail("unavailable", "output-too-large",
+                               f"exec output exceeded {max_output_bytes} bytes",
+                               received=received)
+                (output if "output" in item else errors).append(chunk)
             elif "exited" in item:
                 exited = item["exited"] or {}
                 code = int(exited["code"]) if "code" in exited else 128
@@ -864,11 +885,13 @@ class Client:
 
 
 def connect(endpoint=None, *, api_key=None, session=None,
-            transport: Transport | None = None, descriptor_path=None) -> Client:
+            transport: Transport | None = None, descriptor_path=None,
+            timeout=None) -> Client:
     if transport is not None:
         return Client(transport)
     endpoint, proof = resolve_options(endpoint, api_key, session)
-    return Client(GrpcTransport(endpoint, proof, descriptor_path))
+    return Client(GrpcTransport(endpoint, proof, descriptor_path,
+                                timeout=timeout))
 
 
 @dataclass(frozen=True)
@@ -890,7 +913,7 @@ class SignIn:
 
 
 def sign_in(endpoint=None, *, descriptor_path=None,
-            transport=None) -> SignIn:
+            transport=None, timeout=None) -> SignIn:
     """TS signIn({endpoint}): start a pairing sign-in with no proof.
     Returns the code/address to show the person; call .session() to
     wait for approval. Endpoint rules/env fallbacks match connect(),
@@ -903,7 +926,8 @@ def sign_in(endpoint=None, *, descriptor_path=None,
         if not endpoint:
             raise fail("invalid", "no-endpoint",
                        "sign_in needs an endpoint or VIRTAX_API")
-        client = Client(GrpcTransport(endpoint, None, descriptor_path))
+        client = Client(GrpcTransport(endpoint, None, descriptor_path,
+                                      timeout=timeout))
     try:
         pairing = client.access.pair()
     except BaseException:

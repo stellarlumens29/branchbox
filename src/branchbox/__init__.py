@@ -7,4 +7,4 @@ __all__ = ["AsyncBranchbox", "Branch", "Branchbox", "BranchExpired",
            "EGRESS_PRESETS", "FileFingerprint", "FsDiff", "Review",
            "compute_diff",
            "normalize_egress"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

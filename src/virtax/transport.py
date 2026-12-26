@@ -15,8 +15,10 @@ are committed.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterable, Iterable, Protocol
@@ -50,7 +52,8 @@ SERVICE_PACKAGES = {
 class Endpoint:
     target: str          # host:port for grpc channel
     tls: bool
-    host: str
+    host: str            # host only, no port, no IPv6 brackets
+    port: int = API_PORT
 
 
 _LABEL = re.compile(r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$")
@@ -66,12 +69,67 @@ def parse_endpoint(endpoint: str) -> Endpoint:
             raise fail("invalid", "not-an-api",
                        f"{endpoint} is not https:// and a name in DNS, "
                        "written without a port or a path")
-        return Endpoint(f"{host}:{OUTSIDE_PORT}", True, host)
-    host = endpoint.strip().rstrip("/")
-    if not host or "/" in host:
+        return Endpoint(f"{host}:{OUTSIDE_PORT}", True, host, OUTSIDE_PORT)
+    raw = endpoint.strip().rstrip("/")
+    if not raw or any(c in raw for c in "/@ \t"):
         raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
-    target = host if re.search(r":\d+$", host) else f"{host}:{API_PORT}"
-    return Endpoint(target, False, host)
+    host, port = raw, API_PORT
+    if raw.startswith("["):                      # [ipv6] or [ipv6]:port
+        end = raw.find("]")
+        if end < 0:
+            raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
+        host, rest = raw[1:end], raw[end + 1:]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
+            port = int(rest[1:])
+    elif raw.count(":") == 1:                    # host:port
+        host, _, port_s = raw.partition(":")
+        if not port_s.isdigit():
+            raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
+        port = int(port_s)
+    # else: bare host, IPv4, or bare IPv6 (default port)
+    if not 1 <= port <= 65535 or not host:
+        raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.rstrip(".").split(".")
+        if len(host) > 253 or not all(_LABEL.match(x) for x in labels):
+            raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
+    target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return Endpoint(target, False, host, port)
+
+
+def _check_timeout(timeout):
+    if timeout is not None and (isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or timeout != timeout or timeout in (float("inf"), float("-inf"))
+            or timeout <= 0):
+        raise fail("invalid", "bad-timeout",
+                   "timeout must be a finite number > 0 or None")
+    return timeout
+
+
+def _warn_plaintext(ep: Endpoint, proof) -> None:
+    """Bearer proof over plaintext gRPC is only sane on a cluster LAN.
+    Warn loudly when the endpoint looks public; https://name is TLS."""
+    if ep.tls or not proof:
+        return
+    host = ep.host.lower()
+    if host in ("localhost",) or host.endswith(".local"):
+        return
+    try:
+        addr = ipaddress.ip_address(host)
+        if addr.is_private or addr.is_loopback or addr.is_link_local:
+            return
+    except ValueError:
+        pass
+    warnings.warn(
+        f"virtax endpoint {ep.host} is plaintext gRPC and an API key/"
+        "session will be sent as a Bearer token in clear text; use "
+        "https://<name> outside a trusted cluster LAN",
+        UserWarning, stacklevel=3)
 
 
 def resolve_options(endpoint=None, api_key=None, session=None):
@@ -304,7 +362,7 @@ class GrpcTransport:
     before their first item; bidi never, requests may be consumed)."""
 
     def __init__(self, endpoint: str, proof: str | None = None,
-                 descriptor_path=None):
+                 descriptor_path=None, timeout=None):
         try:
             import grpc
         except ImportError as e:  # pragma: no cover
@@ -313,11 +371,10 @@ class GrpcTransport:
         self._grpc = grpc
         ep = parse_endpoint(endpoint)
         self.endpoint = ep
+        self._timeout = _check_timeout(timeout)
+        _warn_plaintext(ep, proof)
         self._pool = _descriptor_pool(descriptor_path)
-        port = OUTSIDE_PORT if ep.tls else int(ep.target.rsplit(":", 1)[1])
-        host = ep.host.rsplit(":", 1)[0] if not ep.tls and \
-            re.search(r":\d+$", ep.host) else ep.host
-        self._state = _LeaderState(host, port, ep.tls)
+        self._state = _LeaderState(ep.host, ep.port, ep.tls)
         self._channels: dict[str, Any] = {}
         self._metadata = ((("authorization", f"Bearer {proof}"),)
                           if proof else ())
@@ -359,7 +416,8 @@ class GrpcTransport:
             answer = self._callable(
                 self._channel_for(self._state.pick()),
                 "Cluster", "Nodes", "unary_unary")(
-                    {}, metadata=self._metadata, timeout=5)
+                    {}, metadata=self._metadata,
+                    timeout=min(5, self._timeout or 5))
             leader = choose_leader(
                 answer, self._state.known,
                 lambda at: resolve_all(at, self._state.port),
@@ -374,7 +432,7 @@ class GrpcTransport:
     def _raw_unary(self, service, method, request):
         channel = self._channel_for(self._state.pick())
         return self._callable(channel, service, method, "unary_unary")(
-            request, metadata=self._metadata)
+            request, metadata=self._metadata, timeout=self._timeout)
 
     def unary(self, service, method, request):
         delays = no_leader_delays()
@@ -403,7 +461,7 @@ class GrpcTransport:
                 channel = self._channel_for(self._state.pick())
                 for item in self._callable(
                         channel, service, method, "unary_stream")(
-                        request, metadata=self._metadata):
+                        request, metadata=self._metadata, timeout=self._timeout):
                     started = True
                     yield item
                 return
@@ -426,7 +484,7 @@ class GrpcTransport:
             channel = self._channel_for(self._state.pick())
             yield from self._callable(channel, service, method,
                                       "stream_stream")(
-                iter(requests), metadata=self._metadata)
+                iter(requests), metadata=self._metadata, timeout=self._timeout)
         except Exception as e:
             raise _grpc_error(e, self._pool) from e
 
@@ -445,7 +503,7 @@ class AsyncGrpcTransport:
     """Async mirror: leader following + NoLeader retry as GrpcTransport."""
 
     def __init__(self, endpoint: str, proof: str | None = None,
-                 descriptor_path=None):
+                 descriptor_path=None, timeout=None):
         try:
             import grpc
         except ImportError as e:  # pragma: no cover
@@ -454,11 +512,10 @@ class AsyncGrpcTransport:
         self._grpc = grpc
         ep = parse_endpoint(endpoint)
         self.endpoint = ep
+        self._timeout = _check_timeout(timeout)
+        _warn_plaintext(ep, proof)
         self._pool = _descriptor_pool(descriptor_path)
-        port = OUTSIDE_PORT if ep.tls else int(ep.target.rsplit(":", 1)[1])
-        host = ep.host.rsplit(":", 1)[0] if not ep.tls and \
-            re.search(r":\d+$", ep.host) else ep.host
-        self._state = _LeaderState(host, port, ep.tls)
+        self._state = _LeaderState(ep.host, ep.port, ep.tls)
         self._channels: dict[str, Any] = {}
         self._metadata = ((("authorization", f"Bearer {proof}"),)
                           if proof else ())
@@ -501,7 +558,8 @@ class AsyncGrpcTransport:
             answer = await self._callable(
                 self._channel_for(self._state.pick()),
                 "Cluster", "Nodes", "unary_unary")(
-                    {}, metadata=self._metadata, timeout=5)
+                    {}, metadata=self._metadata,
+                    timeout=min(5, self._timeout or 5))
             leader_name = answer.get("leader")
             for control in answer.get("controls") or []:
                 if control.get("name") != leader_name:
@@ -530,7 +588,7 @@ class AsyncGrpcTransport:
                 channel = self._channel_for(self._state.pick())
                 return await self._callable(
                     channel, service, method, "unary_unary")(
-                        request, metadata=self._metadata)
+                        request, metadata=self._metadata, timeout=self._timeout)
             except Exception as e:
                 details_bin = _status_details_bin(e)
                 if is_no_leader(details_bin):
@@ -553,7 +611,7 @@ class AsyncGrpcTransport:
                 channel = self._channel_for(self._state.pick())
                 async for item in self._callable(
                         channel, service, method, "unary_stream")(
-                        request, metadata=self._metadata):
+                        request, metadata=self._metadata, timeout=self._timeout):
                     started = True
                     yield item
                 return
@@ -578,7 +636,7 @@ class AsyncGrpcTransport:
             channel = self._channel_for(self._state.pick())
             async for item in self._callable(
                     channel, service, method, "stream_stream")(
-                    gen(), metadata=self._metadata):
+                    gen(), metadata=self._metadata, timeout=self._timeout):
                 yield item
         except Exception as e:
             raise _grpc_error(e, self._pool) from e

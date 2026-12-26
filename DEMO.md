@@ -1,13 +1,11 @@
 # Branchbox demo storyboard (<= 3 minutes, real cluster)
 
-Status: **script only — this has NOT been run on a real virtax cluster yet.**
-Every "expected output" line below is predicted from the fake-verified code
-path and the documented virtax behaviour (machine from OCI image first
-command ~0.69s, from a point ~0.09s, per upstream README measurements).
-IDs, timings and phases must be re-checked on the real cluster and this
-file updated with the recorded values before the video is shot. The fake
-run (`branchbox --fake demo`) is labelled FAKE on screen and must never be
-presented as cluster footage.
+Status: the core story has run on real virtax clusters (GitHub Actions
+single-node, then boxd nested VM re-verified on virtax 0.1.21 — see
+README honesty box and docs/BOXD_PROOF.md). The 0.2.0 review/hold segment
+below is fake-tested and must be re-checked on the real cluster before
+it is shot. The fake run (`branchbox --fake demo`) is labelled FAKE on
+screen and must never be presented as cluster footage.
 
 ## Preflight (before recording, not in the video)
 
@@ -71,23 +69,28 @@ Expected meter: `execs` 3 total, per-branch wall_seconds and bytes,
 `note: local metering only, not cluster billing` — say that out loud,
 judges read code.
 
-### 1:40–2:10 — keep the winner, prove the losers are gone
+### 1:40–2:10 — hold the candidate, human decides, keep by digest
+Narration: "The candidate hibernates while a person decides — it costs
+nothing while it waits. Approval is bound to the exact filesystem
+digest that was reviewed; change anything and it invalidates."
 ```sh
-branchbox keep --state demo-state.json branch-0
+branchbox review --state demo-state.json branch-0 branch-1 --hold
+branchbox keep-approved --state demo-state.json branch-1 --left branch-0 --digest <digest-from-review> --approved-by stellar
 vx machine list
 ```
-Expected: `winner branch-0 kept; remaining=['branch-0']`, and the vx list
-shows the sandbox plus branch-0 only (branch-1/branch-2 machines and their
-boot disks removed).
+Expected: review JSON with `digest` and `candidate_state: hibernated`,
+then `winner branch-1 kept after review; remaining=['branch-1']`, and
+the vx list shows the sandbox plus branch-1 only.
 
 ### 2:10–2:40 — the Python API in one screen
 ```sh
-python examples/branchbox_demo.py --real
+python examples/agent_attempts.py --real
 ```
-Expected: sandbox + checkpoint lines, three branches with egress
-off/allowlist/open, run results, one changed file in the diff, meter
-summary, winner kept, rollback machine running. Narrate the rollback line:
-"rollback is just starting again from the same point."
+Expected: checkpoint line, three marker-verified egress-off attempts,
+one changed file in the diff, review digest with the candidate
+hibernated, winner kept through the approval gate, nested forks of the
+winner with lineage, meter summary, cleanup. Narrate the hold line:
+"the agent sleeps while a person decides."
 Cut this segment first if the earlier commands ran long; the CLI story
 alone is a complete demo.
 

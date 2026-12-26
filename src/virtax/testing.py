@@ -156,6 +156,11 @@ class InMemoryControl(FakeTransport):
         self.points: dict[str, dict] = {}
         self.machines: dict[str, dict] = {}
         self.files: dict[str, dict[str, bytes]] = {}
+        self.dirs: dict[str, set[str]] = {}
+        # Point contents frozen at capture time, like a real point:
+        # later writes to the source machine must not leak into forks.
+        self.point_files: dict[str, dict[str, bytes]] = {}
+        self.point_dirs: dict[str, set[str]] = {}
         # ingress / identity / cluster state (see _install_extended)
         self.ranges: dict[str, dict] = {
             "ports": {"name": "ports", "use": "RANGE_USE_PORTS",
@@ -278,7 +283,7 @@ class InMemoryControl(FakeTransport):
         h[("Fs", "Write")] = self._fs_write
         h[("Fs", "Stat")] = self._fs_stat
         h[("Fs", "List")] = self._fs_list
-        h[("Fs", "Mkdir")] = lambda r: self._fs_entry(r["path"], "ENTRY_TYPE_DIRECTORY")
+        h[("Fs", "Mkdir")] = self._fs_mkdir
         h[("Fs", "Remove")] = self._fs_remove
         h[("Fs", "Rename")] = self._fs_rename
         h[("Fs", "Realpath")] = lambda r: {"path": r["path"]}
@@ -350,7 +355,10 @@ class InMemoryControl(FakeTransport):
             kind = (point.get("shape") or {}).get("kind", "KIND_OCI")
             boot = start["point"]["disk"]
             shape = dict(point.get("shape") or {})
-            files = dict(self.files.get(point["of"], {}))
+            files = dict(self.point_files.get(
+                point["id"], self.files.get(point["of"], {})))
+            dirs = set(self.point_dirs.get(
+                point["id"], self.dirs.get(point["of"], set())))
         else:
             kind = "KIND_EFI" if "efi" in start else "KIND_OCI"
             body = start.get("efi") or start.get("oci") or {}
@@ -359,6 +367,7 @@ class InMemoryControl(FakeTransport):
             shape = {"kind": kind, "cpus": size.get("cpus", 1),
                      "memory": size.get("memory", 1024 ** 3)}
             files = {}
+            dirs = set()
         shape["kind"] = kind
         shape["devices"] = [{"block": {"name": "boot", "disk": boot}}] + devices
         wire = {"id": mid, "shape": shape, "phase": "PHASE_RUNNING",
@@ -369,6 +378,7 @@ class InMemoryControl(FakeTransport):
             wire["inside"] = copy.deepcopy(req["inside"])
         self.machines[mid] = wire
         self.files[mid] = files
+        self.dirs[mid] = dirs
         self._event("machine_created", {"machine": mid})
         return wire
 
@@ -392,6 +402,7 @@ class InMemoryControl(FakeTransport):
             left = [(d.get("block") or {}).get("disk")
                     for d in wire["shape"]["devices"] if d.get("block")]
         self.files.pop(req["machine"], None)
+        self.dirs.pop(req["machine"], None)
         self._event("machine_removed", {"machine": req["machine"]})
         return {"removed": req["machine"], "left": [d for d in left if d]}
 
@@ -414,6 +425,8 @@ class InMemoryControl(FakeTransport):
                 "shape": dict(machine["shape"]), "disks": disks,
                 **self._described(req)}
         self.points[pid] = wire
+        self.point_files[pid] = dict(self.files.get(req["machine"], {}))
+        self.point_dirs[pid] = set(self.dirs.get(req["machine"], set()))
         self._event("point_captured", {"point": pid, "of": req["machine"]})
         self._event("point_ready", {"point": pid, "of": req["machine"]})
         return wire
@@ -1114,8 +1127,22 @@ class InMemoryControl(FakeTransport):
     # -- fs --------------------------------------------------------------
     def _fs_entry(self, path, entry_type="ENTRY_TYPE_FILE", size=0):
         name = path.rstrip(b"/").rsplit(b"/", 1)[-1] if isinstance(path, bytes) else path
+        mode = 0o755 if entry_type == "ENTRY_TYPE_DIRECTORY" else 0o644
         return {"name": name, "path": path, "type": entry_type, "size": size,
-                "mode": 0o644, "uid": 0, "gid": 0}
+                "mode": mode, "uid": 0, "gid": 0}
+
+    def _add_parents(self, machine, path):
+        parts = path.strip("/").split("/")[:-1]
+        cur = ""
+        for part in parts:
+            cur += "/" + part
+            self.dirs.setdefault(machine, set()).add(cur)
+
+    def _fs_mkdir(self, req):
+        path = req["path"].decode(errors="surrogateescape").rstrip("/") or "/"
+        self._add_parents(req["machine"], path + "/x")
+        self.dirs.setdefault(req["machine"], set()).add(path)
+        return self._fs_entry(req["path"], "ENTRY_TYPE_DIRECTORY")
 
     def _fs_read(self, req):
         files = self.files.get(req["machine"], {})
@@ -1135,30 +1162,63 @@ class InMemoryControl(FakeTransport):
         data = b"".join((r.get("chunk") or {}).get("bytes", b"")
                         for r in requests[1:])
         path = start["path"].decode(errors="surrogateescape")
+        self._add_parents(start["machine"], path)
         self.files.setdefault(start["machine"], {})[path] = data
         yield self._fs_entry(start["path"], size=len(data))
 
     def _fs_stat(self, req):
         files = self.files.get(req["machine"], {})
         path = req["path"].decode(errors="surrogateescape")
-        if path not in files:
-            raise fail("missing", "not-found", f"not found: {path}")
-        return self._fs_entry(req["path"], size=len(files[path]))
+        if path in files:
+            return self._fs_entry(req["path"], size=len(files[path]))
+        if path.rstrip("/") in self.dirs.get(req["machine"], set()) or path == "/":
+            return self._fs_entry(req["path"], "ENTRY_TYPE_DIRECTORY")
+        raise fail("missing", "not-found", f"not found: {path}")
 
     def _fs_list(self, req):
         prefix = req["path"].decode(errors="surrogateescape").rstrip("/") + "/"
-        for path, data in sorted(self.files.get(req["machine"], {}).items()):
+        children = {}
+        for path in self.dirs.get(req["machine"], set()):
             if path.startswith(prefix) and "/" not in path[len(prefix):]:
-                yield self._fs_entry(path.encode(), size=len(data))
+                children[path] = self._fs_entry(path.encode(),
+                                                "ENTRY_TYPE_DIRECTORY")
+        for path, data in self.files.get(req["machine"], {}).items():
+            if path.startswith(prefix):
+                rest = path[len(prefix):]
+                if "/" in rest:      # implicit parent directory
+                    sub = prefix + rest.split("/", 1)[0]
+                    children.setdefault(sub, self._fs_entry(
+                        sub.encode(), "ENTRY_TYPE_DIRECTORY"))
+                else:
+                    children[path] = self._fs_entry(path.encode(),
+                                                    size=len(data))
+        for path in sorted(children):
+            yield children[path]
 
     def _fs_remove(self, req):
-        path = req["path"].decode(errors="surrogateescape")
-        self.files.get(req["machine"], {}).pop(path, None)
+        path = req["path"].decode(errors="surrogateescape").rstrip("/")
+        files = self.files.get(req["machine"], {})
+        dirs = self.dirs.get(req["machine"], set())
+        files.pop(path, None)
+        if req.get("recursive"):
+            for p in [p for p in files if p.startswith(path + "/")]:
+                del files[p]
+            for d in [d for d in dirs if d == path or d.startswith(path + "/")]:
+                dirs.discard(d)
+        else:
+            dirs.discard(path)
         return {"removed": req["path"]}
 
     def _fs_rename(self, req):
         files = self.files.setdefault(req["machine"], {})
-        src = req["from"].decode(errors="surrogateescape")
-        dst = req["to"].decode(errors="surrogateescape")
+        dirs = self.dirs.setdefault(req["machine"], set())
+        src = req["from"].decode(errors="surrogateescape").rstrip("/")
+        dst = req["to"].decode(errors="surrogateescape").rstrip("/")
+        if src in dirs:
+            for d in [d for d in dirs if d == src or d.startswith(src + "/")]:
+                dirs.discard(d); dirs.add(dst + d[len(src):])
+            for p in [p for p in files if p.startswith(src + "/")]:
+                files[dst + p[len(src):]] = files.pop(p)
+            return self._fs_entry(req["to"], "ENTRY_TYPE_DIRECTORY")
         files[dst] = files.pop(src, b"")
         return self._fs_entry(req["to"], size=len(files[dst]))

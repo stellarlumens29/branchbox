@@ -764,7 +764,22 @@ class AsyncMachines:
 
     async def exec(self, machine, command, *, input=None, cwd=None,
                    env=None, user=None, timeout=None, keep=None, as_=None,
-                   terminal=None) -> ExecResult:
+                   terminal=None, max_output_bytes=None) -> ExecResult:
+        if not isinstance(command, (str, bytes)):
+            try:
+                command = list(command)
+            except TypeError:
+                command = []
+        if isinstance(command, (str, bytes)) or not command \
+                or not all(isinstance(c, str) and c for c in command):
+            raise fail("invalid", "bad-command",
+                       "command must be a non-empty list of strings")
+        if max_output_bytes is not None and (
+                isinstance(max_output_bytes, bool)
+                or not isinstance(max_output_bytes, int)
+                or max_output_bytes < 0):
+            raise fail("invalid", "bad-max-output",
+                       "max_output_bytes must be an int >= 0 or None")
         exec_req = {"command": list(command)}
         if cwd is not None:
             exec_req["cwd"] = cwd
@@ -791,11 +806,17 @@ class AsyncMachines:
             yield {"typed": {"end": True}}
 
         output, errors, code = [], [], 128
+        received = 0
         async for item in self._t.bidi("Inside", "Exec", requests()):
-            if "output" in item:
-                output.append(_as_bytes(item["output"]))
-            elif "errors" in item:
-                errors.append(_as_bytes(item["errors"]))
+            if "output" in item or "errors" in item:
+                chunk = _as_bytes(item["output"] if "output" in item
+                                  else item["errors"])
+                received += len(chunk)
+                if max_output_bytes is not None and received > max_output_bytes:
+                    raise fail("unavailable", "output-too-large",
+                               f"exec output exceeded {max_output_bytes} bytes",
+                               received=received)
+                (output if "output" in item else errors).append(chunk)
             elif "exited" in item:
                 exited = item["exited"] or {}
                 code = int(exited["code"]) if "code" in exited else 128
@@ -858,11 +879,12 @@ class AsyncClient:
 
 def aconnect(endpoint=None, *, api_key=None, session=None,
              transport: AsyncTransport | None = None,
-             descriptor_path=None) -> AsyncClient:
+             descriptor_path=None, timeout=None) -> AsyncClient:
     if transport is not None:
         return AsyncClient(transport)
     endpoint, proof = resolve_options(endpoint, api_key, session)
-    return AsyncClient(AsyncGrpcTransport(endpoint, proof, descriptor_path))
+    return AsyncClient(AsyncGrpcTransport(endpoint, proof, descriptor_path,
+                                          timeout=timeout))
 
 
 @dataclass(frozen=True)
@@ -881,7 +903,7 @@ class AsyncSignIn:
 
 
 async def asign_in(endpoint=None, *, descriptor_path=None,
-                   transport=None) -> AsyncSignIn:
+                   transport=None, timeout=None) -> AsyncSignIn:
     """Async sign_in(): pairing with no proof, TS signIn parity."""
     if transport is not None:
         client = AsyncClient(transport)
@@ -892,7 +914,8 @@ async def asign_in(endpoint=None, *, descriptor_path=None,
             raise fail("invalid", "no-endpoint",
                        "asign_in needs an endpoint or VIRTAX_API")
         client = AsyncClient(AsyncGrpcTransport(endpoint, None,
-                                                descriptor_path))
+                                                descriptor_path,
+                                                timeout=timeout))
     try:
         pairing = await client.access.pair()
     except BaseException:

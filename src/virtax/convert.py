@@ -29,24 +29,74 @@ def matching(name=None, labels=None, tags=None) -> dict:
 
 
 def enum_value(value: str, prefix: str) -> str:
-    return f"{prefix.upper()}_{value.upper().replace('-', '_')}"
+    v=str(value).strip().upper().replace('-', '_')
+    head=prefix.upper()+'_'
+    if v.startswith(head): v=v[len(head):]
+    return f"{head}{v}"
+
+
+def _egress_word(value, prefix, allowed):
+    # Canonicalise case/prefix like Branchbox, but reject anything else:
+    # an unknown enum on the wire may decode as the proto default, which
+    # must never be guessed at for a firewall rule.
+    if not isinstance(value, str):
+        raise ValueError(f"bad egress {prefix}: {value!r}")
+    v = value.strip().lower().replace("-", "_")
+    if v.startswith(prefix + "_"):
+        v = v[len(prefix) + 1:]
+    if v not in allowed:
+        raise ValueError(f"bad egress {prefix}: {value!r}")
+    return v
 
 
 def egress_in(egress) -> dict:
-    """True/False = everything/nothing; a list of Rule dicts = allow/deny."""
+    """True/False = everything/nothing; a list of Rule dicts = allow/deny.
+
+    Rules must name action, to, and a non-empty ports list explicitly;
+    defaults here would silently widen a firewall rule.
+    """
     if isinstance(egress, bool):
         return {"everything": egress}
+    if isinstance(egress, (str, bytes)) or not hasattr(egress, "__iter__"):
+        raise ValueError(f"bad egress: {egress!r}")
     rules = []
     for rule in egress:
+        if not isinstance(rule, dict) or set(rule) - {"action", "to", "ports", "protocol"}:
+            raise ValueError(f"bad egress rule: {rule!r}")
+        if "action" not in rule or "to" not in rule:
+            raise ValueError(f"egress rule needs action and to: {rule!r}")
+        raw_ports = rule.get("ports")
+        if not raw_ports:
+            raise ValueError(f"egress rule needs explicit ports: {rule!r}")
         ports = []
-        for p in rule.get("ports") or []:
-            ports.append({"ports": {"from": p["from"], "to": p["to"]}}
-                         if isinstance(p, dict) else {"port": p})
-        wire = {"action": enum_value(rule["action"], "action"), "to": rule["to"],
-                "ports": ports}
-        if rule.get("protocol"):
-            wire["protocol"] = enum_value(rule["protocol"], "protocol")
+        for p in raw_ports:
+            if isinstance(p, dict):
+                if set(p) - {"from", "to"} or not p:
+                    raise ValueError(f"bad egress port range: {p!r}")
+                lo, hi = p.get("from", p.get("to")), p.get("to", p.get("from"))
+            elif isinstance(p, (tuple, list)):
+                if len(p) != 2:
+                    raise ValueError(f"bad egress port range: {p!r}")
+                lo, hi = p
+            else:
+                lo = hi = p
+            if isinstance(lo, bool) or isinstance(hi, bool) \
+                    or not isinstance(lo, int) or not isinstance(hi, int) \
+                    or not 1 <= lo <= hi <= 65535:
+                raise ValueError(f"bad egress port range: {p!r}")
+            ports.append({"ports": {"from": lo, "to": hi}} if lo != hi
+                         else {"port": lo})
+        wire = {"action": enum_value(
+                    _egress_word(rule["action"], "action", ("allow", "deny")),
+                    "action"),
+                "to": rule["to"], "ports": ports}
+        if rule.get("protocol") is not None:
+            wire["protocol"] = enum_value(
+                _egress_word(rule["protocol"], "protocol", ("tcp", "udp")),
+                "protocol")
         rules.append(wire)
+    if not rules:
+        raise ValueError("empty egress rule list; use False for nothing out")
     return {"rules": {"rules": rules}}
 
 

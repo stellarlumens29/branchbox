@@ -152,7 +152,7 @@ class DiffTest(unittest.TestCase):
         client.machine.fs.mkdir(sandbox, "/w")
         client.machine.fs.write(sandbox, "/w/big.bin", b"x" * 100)
         branch = box.fork(box.checkpoint(sandbox), 1)[0]
-        snap = box.snapshot(branch, "/w", max_file_bytes=10)
+        snap = box.snapshot(branch, "/w", max_hash_bytes=10)
         self.assertTrue(snap["/w/big.bin"].truncated)
         self.assertIsNone(snap["/w/big.bin"].sha256)
         with self.assertRaises(ValueError):
@@ -317,7 +317,8 @@ class CliFakeTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("FAKE MODE", out)
         self.assertIn("NOT a virtax cluster", out)
-        self.assertIn("winner branch-0 kept", out)
+        self.assertIn("winner branch-1 kept", out)
+        self.assertIn("hibernated while deciding", out)
         self.assertIn("diff branch-0 -> branch-1", out)
 
     def test_branch_run_diff_keep_chain(self):

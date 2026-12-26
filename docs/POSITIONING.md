@@ -1,0 +1,72 @@
+# Positioning: what Branchbox is, against the field
+
+Honest map, written for judges. Claims below are limited to what this
+repo proves with tests or a recorded real-cluster run; anything else is
+labelled as a gap, not dressed up.
+
+## The field (visible entries, late Dec 2026)
+
+| Entry | What it proves | Where it is deeper than Branchbox |
+|---|---|---|
+| vxpg (branchable, scale-to-zero PostgreSQL) | A real product shape on virtax points: branch a database, hibernate it to zero, pin points for warm starts. Claimed end-to-end. | Product focus: one workload, done end to end, with the pin/hibernate primitives used as the core loop. |
+| Patched virtax-vmm entry | Work inside the hypervisor itself. | Platform depth: changes the layer everyone else builds on. |
+| virtax source changes (OoJae) | Upstream-level fixes/features. | Direct upstream value; reviewers can merge it. |
+| Official virtax Python SDK (PyPI, from 0.1.19) | The SDK gap Branchbox originally filled is now filled officially. | Canonical, versioned with the cluster, maintained upstream. |
+| **Branchbox (this repo)** | Forkable AI-agent sandboxes: checkpoint a running sandbox, fork parallel attempts with per-branch egress, diff, human review gate, keep/rollback — plus a full Python SDK surface (177/177 methods sync+async) built before the official one landed. | Agent-workflow layer: containment + review, not a single workload and not the hypervisor. |
+
+## Gaps we closed locally (this revision)
+
+- **Hibernate while a person decides** (the vxpg scale-to-zero lesson,
+  applied to agents): `hold_for_review()` reviews a candidate then
+  hibernates it; `keep_approved()` wakes it and re-verifies the digest.
+  `hibernate_idle()` scales idle branches to zero; `run`/`snapshot`
+  wake transparently.
+- **Pin for warm forks**: `pin_point()` / `fork(..., pin_point=True)`.
+- **Nested attempts**: `fork_branch()` checkpoints a branch and forks
+  from it, with lineage in `Branch.parent` and `meter()`.
+- **Verified forks**: checkpoints write a random marker; a fork is only
+  `verified` when the marker stream-hashes back intact. External points
+  stay unverified until `adopt_point()` supplies the marker hash.
+- **Egress that cannot wear a costume**: canonicalised actions/protocols,
+  split catch-all unions rejected across ports/protocols, IPv4-embedded
+  IPv6 spaces (mapped + NAT64) rejected, empty/ambiguous rule lists
+  rejected, allowlist ends in deny catch-alls (measured on a real
+  cluster: allow rules alone do not close egress).
+- **Review completeness**: snapshots fingerprint directories, modes,
+  symlinks (never followed) and special files (recorded, never read);
+  unhashable same-size files are `unknown`, never `identical`.
+- **CLI parity**: `review --hold`, `keep-approved --digest`,
+  `hibernate`/`wake`/`discard`/`rollback`, atomic owner-only state files,
+  marker re-verification before any keep/discard from state.
+- **CI**: unit workflow on push/PR (Python 3.10–3.13) next to the manual
+  real-cluster workflows.
+
+## Gaps we did not close (named, not hidden)
+
+- **Same-network traffic is not egress-filtered** (measured). Branches
+  share one network; an egress-off branch can still reach siblings and
+  the gateway resolver. Per-branch networks are the fix and are not
+  implemented yet — containment claims rest on egress presets plus the
+  diff/review gate, and the prompt-injection write-up says so.
+- **Data disks do not fork.** A point with non-boot disks is refused
+  unless the caller passes `acknowledge_data_disks=True`; copying and
+  reattaching data disks with their mount points is future work.
+- **No PyPI release.** Install from the repo or a locally built wheel.
+  The official `virtax` Python SDK is the canonical SDK now; this repo's
+  SDK remains as the tested substrate Branchbox runs on, including the
+  in-memory fake the whole suite runs against.
+- **Real-cluster proof is recorded, not continuous.** Egress proof and
+  benchmarks were re-verified on virtax 0.1.21 on boxd (see
+  `docs/BOXD_PROOF.md`); the new hibernate/pin/nested paths are
+  fake-tested and still need a real-cluster pass before anyone claims
+  them measured.
+- **Metering is local bookkeeping**, labelled as such everywhere; it is
+  not cluster billing.
+
+## Why this shape
+
+Databases branch because attempts are cheap and reversible. Agents need
+the same primitive with two extra gates databases do not: egress that
+cannot leak while the attempt runs, and a human approval bound to the
+exact filesystem that was reviewed. That is the layer Branchbox builds,
+on the same point/pin/hibernate primitives the strongest entries use.

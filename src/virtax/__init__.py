@@ -21,7 +21,7 @@ from .runtime import (HostServiceRuntime, ServedGuestService,
 from .streams import (AsyncDuplex, AsyncGuestChannel, AsyncProcess, Duplex,
                       GuestChannel, Process)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 class _Ids:

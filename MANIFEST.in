@@ -1,4 +1,4 @@
-include README.md ARCHITECTURE.md DEMO.md NOTICE
+include README.md ARCHITECTURE.md DEMO.md NOTICE CHANGELOG.md
 include src/virtax/descriptor.bin
 recursive-include docs *.md
 recursive-include examples *.py

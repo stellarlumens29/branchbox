@@ -19,6 +19,9 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import posixpath
+import secrets
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -30,10 +33,88 @@ from virtax.models import ExecResult, Machine, Point
 Clock = Callable[[], float]
 
 EGRESS_PRESETS = ("off", "allowlist", "open")
+MARKER_PATH = "/var/tmp/.branchbox-checkpoint-marker"
 
 
 class BranchExpired(TimeoutError):
     """Raised when running in a branch whose TTL has elapsed."""
+
+
+def _canonical_word(value, prefix, allowed):
+    if not isinstance(value,str): raise ValueError(f"bad {prefix}: {value!r}")
+    v=value.strip().lower().replace('-','_')
+    if v.startswith(prefix+'_'): v=v[len(prefix)+1:]
+    if v not in allowed: raise ValueError(f"bad {prefix}: {value!r}")
+    return v
+
+def _port_int(value):
+    if isinstance(value,bool) or not isinstance(value,int):
+        raise ValueError(f"bad port: {value!r} (want int)")
+    return value
+
+def _canonical_ports(ports):
+    if ports is None: return [{"from":1,"to":65535}]
+    if isinstance(ports,int) and not isinstance(ports,bool): ports=[ports]
+    if isinstance(ports,(str,bytes,dict)) or not hasattr(ports,'__iter__'):
+        raise ValueError(f"bad ports: {ports!r}")
+    out=[]
+    for port in ports:
+        if isinstance(port,dict):
+            if set(port)-{'from','to'} or not port: raise ValueError(f"bad port range: {port!r}")
+            lo=_port_int(port.get('from',port.get('to'))); hi=_port_int(port.get('to',port.get('from')))
+        elif isinstance(port,(tuple,list)):
+            if len(port)!=2: raise ValueError(f"bad port range: {port!r}")
+            lo,hi=_port_int(port[0]),_port_int(port[1])
+        else: lo=hi=_port_int(port)
+        if not (1<=lo<=hi<=65535): raise ValueError(f"bad port range: {port!r}")
+        out.append(lo if lo==hi else {"from":lo,"to":hi})
+    if not out: raise ValueError("egress rule needs at least one port")
+    return out
+
+def _port_intervals(ports):
+    return [(p,p) if isinstance(p,int) else (p['from'],p['to']) for p in ports]
+
+# IPv6 spaces that embed the whole IPv4 space: v4-mapped and the
+# well-known NAT64 prefix. An allow covering either is open v4 egress
+# in IPv6 clothing on stacks that translate them.
+_EMBEDDED_V4 = (ipaddress.ip_network("::ffff:0:0/96"),
+                ipaddress.ip_network("64:ff9b::/96"))
+
+def _reject_split_catchall(rules):
+    # Reject allow unions that cover every address of a family, however
+    # the pieces are sliced across ports/protocols: 0.0.0.0/1 on low
+    # ports + 128.0.0.0/1 on high ports (or tcp/udp) still reaches
+    # every address somewhere, so it is open egress in a costume.
+    allows=[ipaddress.ip_network(r['to']) for r in rules if r['action']=='allow']
+    for family in (4,6):
+        fam=[n for n in allows if n.version==family]
+        if fam and any(n.prefixlen==0 for n in ipaddress.collapse_addresses(fam)):
+            raise ValueError("egress allow rules together cover every address; use egress='open' if you really mean everything out")
+    for space in _EMBEDDED_V4:
+        pieces=[n for n in allows if n.version==6 and n.subnet_of(space)]
+        if pieces and any(n==space for n in ipaddress.collapse_addresses(pieces)):
+            raise ValueError("egress allow rules together cover IPv4-embedded space; name the IPv4 range directly")
+
+def _reject_mapped_v4(network, action):
+    if action=='allow' and network.version==6 and network.prefixlen<=120 \
+            and any(network.overlaps(space) for space in _EMBEDDED_V4):
+        raise ValueError("egress allow rule covers IPv4-embedded space (::ffff:0:0/96 or 64:ff9b::/96); name the IPv4 range directly")
+
+def _canonical_rule(rule, *, allow_only=False):
+    if not isinstance(rule,dict): raise ValueError(f"bad egress rule: {rule!r}")
+    if set(rule)-{'action','to','ports','protocol'}: raise ValueError(f"unknown egress rule keys: {sorted(set(rule)-{'action','to','ports','protocol'})}")
+    if 'action' not in rule: raise ValueError("egress rule needs an explicit action (allow or deny)")
+    if 'ports' in rule and rule['ports'] is None: raise ValueError("egress rule ports must not be None")
+    action=_canonical_word(rule['action'],'action',('allow','deny'))
+    if allow_only and action!='allow': raise ValueError("allowlist preset only takes allow rules")
+    try: network=ipaddress.ip_network(str(rule.get('to','')),strict=False)
+    except ValueError as exc: raise ValueError(f"egress rule is not a CIDR range: {rule.get('to')!r}") from exc
+    _reject_mapped_v4(network, action)
+    protocol=rule.get('protocol')
+    if protocol is not None: protocol=_canonical_word(protocol,'protocol',('tcp','udp'))
+    out={'action':action,'to':str(network),'ports':_canonical_ports(rule.get('ports'))}
+    if protocol: out['protocol']=protocol
+    return out
 
 
 def _validate_allow_entry(entry) -> dict:
@@ -46,14 +127,14 @@ def _validate_allow_entry(entry) -> dict:
     if isinstance(entry, str):
         to, ports, protocol = entry, [443], None
     elif isinstance(entry, (tuple, list)) and len(entry) == 2:
-        to, ports, protocol = entry[0], list(entry[1]), None
+        to, ports, protocol = entry[0], entry[1], None
     elif isinstance(entry, dict):
+        if set(entry)-{'action','to','ports','protocol'}: raise ValueError(f"unknown allowlist entry keys: {sorted(set(entry)-{'action','to','ports','protocol'})}")
         to = entry.get("to")
-        ports = list(entry.get("ports") or [443])
+        ports = entry.get("ports", [443])
+        if ports is None: raise ValueError("allowlist entry ports must not be None")
         protocol = entry.get("protocol")
-        if entry.get("action", "allow") != "allow":
-            raise ValueError("allowlist preset only takes allow rules; "
-                             "pass a raw rule list for deny rules")
+        _canonical_word(entry.get("action", "allow"), "action", ("allow",))
     else:
         raise ValueError(f"bad allowlist entry: {entry!r}")
     try:
@@ -69,23 +150,13 @@ def _validate_allow_entry(entry) -> dict:
             f"allowlist entry {to!r} covers every address; an allowlist "
             "must name specific ranges (use egress='open' if you really "
             "mean everything out)")
+    _reject_mapped_v4(network, 'allow')
     # Canonicalise host bits away (203.0.113.10/24 -> 203.0.113.0/24) so
     # the wire rule is exactly the range that was validated.
     to = str(network)
-    wire_ports = []
-    for port in ports:
-        if isinstance(port, (tuple, list)):
-            lo, hi = int(port[0]), int(port[1])
-            if not (1 <= lo <= hi <= 65535):
-                raise ValueError(f"bad port range: {port!r}")
-            wire_ports.append({"from": lo, "to": hi})
-        else:
-            port = int(port)
-            if not (1 <= port <= 65535):
-                raise ValueError(f"bad port: {port!r}")
-            wire_ports.append(port)
-    if protocol is not None and protocol not in ("tcp", "udp"):
-        raise ValueError(f"bad protocol: {protocol!r} (tcp or udp)")
+    wire_ports = _canonical_ports(ports)
+    if protocol is not None:
+        protocol = _canonical_word(protocol, "protocol", ("tcp", "udp"))
     rule = {"action": "allow", "to": str(to), "ports": wire_ports}
     if protocol:
         rule["protocol"] = protocol
@@ -102,31 +173,21 @@ def normalize_egress(egress="off", allow: Iterable | None = None):
     if isinstance(egress, bool):
         return ("open" if egress else "off"), egress
     if isinstance(egress, (list, tuple)):
-        rules = list(egress)
-        for rule in rules:
-            # Raw rules pass through for deny rules and shapes the
-            # presets do not cover -- but a raw ALLOW catch-all is the
-            # same open-egress costume the allowlist validator refuses,
-            # so it is refused here too. Deny catch-alls stay legal.
-            if isinstance(rule, dict) \
-                    and rule.get("action", "allow") == "allow":
-                try:
-                    net = ipaddress.ip_network(str(rule.get("to", "")),
-                                               strict=False)
-                except ValueError:
-                    continue        # virtax will reject it downstream
-                if net.prefixlen == 0:
-                    raise ValueError(
-                        f"raw egress rule {rule!r} allows every "
-                        "address; use egress='open' if you really mean "
-                        "everything out")
+        if not egress:
+            raise ValueError("empty egress rule list is ambiguous (allow rules alone do not close egress); use egress='off' for nothing out")
+        if len(egress) > 1024: raise ValueError("too many egress rules (max 1024)")
+        rules = [_canonical_rule(rule) for rule in egress]
+        _reject_split_catchall(rules)
         return "custom", rules
     if egress == "off":
         return "off", False
     if egress == "open":
         return "open", True
     if egress == "allowlist":
+        if isinstance(allow, (str, bytes)):
+            raise ValueError("allow= takes a list of CIDR entries, not one string")
         entries = list(allow or [])
+        if len(entries) > 1024: raise ValueError("too many allowlist entries (max 1024)")
         if not entries:
             raise ValueError("egress='allowlist' needs allow=[cidr, ...]")
         # Measured on a real virtax cluster (boxd nested VM, 24 Dec
@@ -135,6 +196,7 @@ def normalize_egress(egress="off", allow: Iterable | None = None):
         # preset must end with explicit deny catch-alls so only the
         # named ranges/ports leave the branch.
         rules = [_validate_allow_entry(e) for e in entries]
+        _reject_split_catchall(rules)
         rules.append({"action": "deny", "to": "0.0.0.0/0",
                       "ports": [{"from": 1, "to": 65535}]})
         rules.append({"action": "deny", "to": "::/0",
@@ -157,6 +219,11 @@ class Branch:
     output_bytes: int = 0
     wall_seconds: float = 0.0
     last: ExecResult | None = None
+    verified: bool = False
+    marker_sha256: str | None = None
+    parent: str | None = None    # branch this was forked from, if nested
+    state: str = "running"       # running | hibernated (scale-to-zero)
+    last_activity: float = 0.0
 
     def expired(self, now: float) -> bool:
         return self.expires_at is not None and now >= self.expires_at
@@ -174,6 +241,7 @@ class FileFingerprint:
     size: int = 0
     sha256: str | None = None
     truncated: bool = False      # too large to hash; size-only comparison
+    mode: int = 0                # permission/type bits; 0 = not reported
 
 
 @dataclass
@@ -190,7 +258,9 @@ class FsDiff:
 
     @property
     def identical(self) -> bool:
-        return not (self.added or self.removed or self.changed)
+        # Unknown (unhashable, same size) is not identical: the content
+        # was never compared, so claiming identity would overstate it.
+        return not (self.added or self.removed or self.changed or self.unknown)
 
     def to_dict(self) -> dict:
         return {"root": self.root, "left": self.left, "right": self.right,
@@ -201,7 +271,8 @@ class FsDiff:
     def summary(self) -> str:
         return (f"diff {self.left} -> {self.right} under {self.root}: "
                 f"+{len(self.added)} -{len(self.removed)} "
-                f"~{len(self.changed)} ={self.unchanged}")
+                f"~{len(self.changed)} ={self.unchanged} "
+                f"?{len(self.unknown)}")
 
 
 def compute_diff(left_name: str, left: dict[str, FileFingerprint],
@@ -215,6 +286,7 @@ def compute_diff(left_name: str, left: dict[str, FileFingerprint],
         elif b is None:
             diff.removed.append(path)
         elif a.type != b.type or a.size != b.size or (
+                a.mode and b.mode and a.mode != b.mode) or (
                 a.sha256 and b.sha256 and a.sha256 != b.sha256):
             diff.changed.append(path)
         elif a.truncated or b.truncated:
@@ -240,12 +312,13 @@ class Review:
     root: str
     diff: dict
     digest: str
+    snapshot_kw: tuple = ()      # bounds the review was taken with
 
 
 def _review_digest(left_name, right_name, root, left_snap, right_snap) -> str:
     def rows(snap):
         return sorted(
-            [path, fp.type, fp.size, fp.sha256, fp.truncated]
+            [path, fp.type, fp.size, fp.sha256, fp.truncated, fp.mode]
             for path, fp in snap.items())
     payload = json.dumps(
         {"left": left_name, "right": right_name, "root": root,
@@ -266,10 +339,48 @@ def _check_approval(winner, review, approved_by) -> None:
 
 def _entry_path(root: str, entry) -> str:
     path = entry.path or entry.name
-    if path.startswith("/"):
-        return path
-    return root.rstrip("/") + "/" + path
+    if not isinstance(path,str) or "\x00" in path: raise ValueError(f"bad snapshot entry path: {path!r}")
+    if not path.startswith("/"):
+        path = root.rstrip("/") + "/" + path
+    # Normalise before the root-prefix check: /w/../etc/passwd must not
+    # pass as "under /w" and get read by the host-side snapshot.
+    return posixpath.normpath(path)
 
+
+def _validate_ttl(ttl):
+    if ttl is not None and (isinstance(ttl,bool) or not isinstance(ttl,(int,float))
+            or ttl!=ttl or ttl in (float('inf'),float('-inf')) or ttl<0):
+        raise ValueError("ttl must be a finite number >= 0")
+    return ttl
+
+def _validate_command(command, *, allow_none=False):
+    if command is None and allow_none: return None
+    if isinstance(command,(str,bytes)) or not isinstance(command,(list,tuple)) \
+            or not command or not all(isinstance(c,str) and c for c in command):
+        raise ValueError("command must be a non-empty list of strings, e.g. ['python3','-V']")
+    return list(command)
+
+def _validate_fork(count, ttl, prefix):
+    if isinstance(count,bool) or not isinstance(count,int) or not 1<=count<=256:
+        raise ValueError("fork count must be an int in 1..256")
+    _validate_ttl(ttl)
+    if not isinstance(prefix,str) or not prefix or len(prefix)>64 \
+            or not all(c.isalnum() or c in '-_' for c in prefix) \
+            or not prefix[0].isalnum():
+        raise ValueError(f"bad branch prefix: {prefix!r}")
+
+def _validate_sandbox(image_ref, cpus, memory, command, args):
+    if not isinstance(image_ref,str) or not image_ref.strip():
+        raise ValueError("image_ref must be a non-empty string")
+    if isinstance(cpus,bool) or not isinstance(cpus,int) or not 1<=cpus<=256:
+        raise ValueError("cpus must be an int in 1..256")
+    if isinstance(memory,bool) or not isinstance(memory,int) or not 1<=memory<=1024**4:
+        raise ValueError("memory must be an int byte count in 1..1TiB")
+    _validate_command(command, allow_none=True)
+    if args is not None and (isinstance(args,(str,bytes))
+            or not isinstance(args,(list,tuple))
+            or not all(isinstance(a,str) for a in args)):
+        raise ValueError("args must be a list of strings")
 
 class _Base:
     """Shared bookkeeping for sync and async Branchbox."""
@@ -278,6 +389,14 @@ class _Base:
     branches: dict[str, Branch]
     default_ttl: float | None
 
+    @property
+    def _discarding(self):
+        if not hasattr(self, "_discarding_set"): self._discarding_set=set()
+        return self._discarding_set
+    @property
+    def _markers(self):
+        if not hasattr(self, "_marker_map"): self._marker_map={}
+        return self._marker_map
     def _unique_name(self, wanted: str) -> str:
         if wanted not in self.branches:
             return wanted
@@ -286,14 +405,33 @@ class _Base:
             n += 1
         return f"{wanted}-{n}"
 
-    def _register(self, name, machine, point, egress_label, ttl) -> Branch:
+    def _register(self, name, machine, point, egress_label, ttl,
+                  parent=None) -> Branch:
         now = self.clock()
-        ttl = self.default_ttl if ttl is None else ttl
+        ttl = _validate_ttl(self.default_ttl if ttl is None else ttl)
         branch = Branch(name=name, machine=machine, point=point,
                         egress=egress_label, created_at=now,
-                        expires_at=None if ttl is None else now + ttl)
+                        expires_at=None if ttl is None else now + ttl,
+                        parent=parent, last_activity=now)
         self.branches[name] = branch
         return branch
+
+    def _check_registered(self, branch: Branch) -> None:
+        if self.branches.get(branch.name) is not branch:
+            raise ValueError(f"branch {branch.name!r} is not a live branch of this Branchbox")
+
+    def marker_sha256(self, point) -> str | None:
+        """Checkpoint marker hash for a point made by this box, if known."""
+        return self._markers.get(point.id)
+
+    def adopt_point(self, point, marker_sha256: str) -> None:
+        """Register a checkpoint marker hash learned out of band (e.g.
+        from a CLI state file) so forks of an external point can be
+        content-verified instead of smoke-exec only."""
+        if not isinstance(marker_sha256,str) or len(marker_sha256)!=64 \
+                or any(c not in '0123456789abcdef' for c in marker_sha256):
+            raise ValueError("marker_sha256 must be 64 lowercase hex chars")
+        self._markers[point.id]=marker_sha256
 
     def _check_live(self, branch: Branch) -> None:
         if branch.expired(self.clock()):
@@ -311,8 +449,13 @@ class _Base:
                 data.encode() if isinstance(data, str) else bytes(data))
         branch.output_bytes += len(result.output) + len(result.errors)
         branch.last = result
+        branch.last_activity = self.clock()
         return result
 
+    def _check_fork_point(self, point, acknowledge_data_disks):
+        extra=sorted(set(getattr(point,'disks',{}) or {})-{'boot'})
+        if extra and not acknowledge_data_disks:
+            raise ValueError(f"point has data disks {extra} that fork does not copy; pass acknowledge_data_disks=True only if losing them is intended")
     def get(self, name: str) -> Branch:
         try:
             return self.branches[name]
@@ -327,6 +470,8 @@ class _Base:
                        "output_bytes": b.output_bytes,
                        "wall_seconds": round(b.wall_seconds, 3),
                        "egress": b.egress, "machine": b.machine.id,
+                       "parent": b.parent, "state": b.state,
+                       "verified": b.verified,
                        "point": b.point.id,
                        "ttl_left": (None if b.ttl_left(now) is None
                                     else round(b.ttl_left(now), 3)),
@@ -354,17 +499,22 @@ class Branchbox(_Base):
     branches: dict[str, Branch] = field(default_factory=dict)
     clock: Clock = time.monotonic       # injectable for TTL tests
     default_ttl: float | None = None    # seconds; None = branches live on
+    max_output_bytes: int = 16*1024*1024  # per-run exec output cap
+    _network_lock: object = field(default_factory=threading.Lock,
+                                  repr=False, compare=False)
 
     # -- setup -----------------------------------------------------------
     def ensure_network(self, name: str = "branchbox"):
-        if self.network is None:
-            self.network = self.client.network.create(name=name)
-        return self.network
+        with self._network_lock:
+            if self.network is None:
+                self.network = self.client.network.create(name=name)
+            return self.network
 
     def sandbox(self, image_ref: str, *, name: str = "sandbox",
                 cpus: int = 2, memory: int = GiB(2), egress="off",
                 allow=None, command=None, args=None) -> Machine:
         """Fresh OCI sandbox on its own network, egress off by default."""
+        _validate_sandbox(image_ref, cpus, memory, command, args)
         label, value = normalize_egress(egress, allow)
         network = self.ensure_network()
         image = self.client.image.oci(image_ref)
@@ -375,23 +525,58 @@ class Branchbox(_Base):
             wait=True, timeout=120)
 
     def checkpoint(self, machine, *, name: str = "checkpoint") -> Point:
-        return self.client.machine.capture(machine, name=name, wait=True)
+        token=secrets.token_hex(32).encode()
+        try:
+            if self.client.machine.fs.stat(machine, MARKER_PATH).is_symlink:
+                self.client.machine.fs.remove(machine, MARKER_PATH)
+        except Exception:
+            pass        # absent on a fresh sandbox; write below is the test
+        self.client.machine.fs.write(machine, MARKER_PATH, token, mode=0o600)
+        point=self.client.machine.capture(machine, name=name, wait=True)
+        self._markers[point.id]=hashlib.sha256(token).hexdigest()
+        return point
+    def _verify_branch(self, branch):
+        result=self.client.machine.exec(branch.machine, ["true"])
+        if result.code != 0: raise RuntimeError(f"fork smoke exec failed for {branch.name}: code {result.code}")
+        expected=self._markers.get(branch.point.id)
+        if expected:
+            h=hashlib.sha256(); size=0
+            for chunk in self.client.machine.fs.read_stream(branch.machine, MARKER_PATH):
+                size+=len(chunk)
+                if size>4096: raise RuntimeError(f"fork marker oversized for {branch.name}")
+                h.update(chunk)
+            if h.hexdigest()!=expected: raise RuntimeError(f"fork marker hash mismatch for {branch.name}; point disk may be empty/corrupt")
+            branch.marker_sha256=expected
+        # No known marker (external point) = smoke-exec only. That is
+        # NOT content verification, so the branch stays unverified and
+        # keep/discard guards apply until adopt_point() supplies a hash.
+        branch.verified=bool(expected)
+        return branch
 
     # -- branches ----------------------------------------------------------
     def fork(self, point: Point, count: int, *, prefix: str = "branch",
              egress="off", allow=None, ttl: float | None = None,
-             egresses: Sequence | None = None) -> list[Branch]:
+             egresses: Sequence | None = None,
+             acknowledge_data_disks: bool = False,
+             pin_point: bool = False,
+             parent: str | None = None) -> list[Branch]:
         """N machines carrying on from one point, each with its own copied
         boot disk (image.point) and its own net. ``egresses`` optionally
         gives a per-branch preset list (same length as count); ``allow``
         feeds any allowlist preset. Partial failure discards the branches
         already made, so a failed fork leaks nothing."""
-        if count < 1:
-            raise ValueError("fork count must be >= 1")
-        if egresses is not None and len(egresses) != count:
-            raise ValueError("egresses must have one preset per branch")
+        _validate_fork(count, ttl, prefix)
+        if egresses is not None:
+            egresses=list(egresses)
+            if len(egresses) != count:
+                raise ValueError("egresses must have one preset per branch")
+        if allow is not None and not isinstance(allow,(str,bytes)):
+            allow=list(allow)   # materialise once for every preset
+        self._check_fork_point(point, acknowledge_data_disks)
         presets = [normalize_egress(e, allow)
                    for e in (egresses or [egress] * count)]
+        if pin_point:
+            self.client.point.pin(point)
         network = self.ensure_network()
         names = []
         for i in range(count):
@@ -410,25 +595,90 @@ class Branchbox(_Base):
                     from_=image, name=name,
                     devices=[self.client.machine.net(network, egress=value)],
                     wait=True, timeout=120)
-                made.append(self._register(name, machine, point, label, ttl))
+                branch=self._register(name, machine, point, label, ttl,
+                                      parent=parent)
+                made.append(branch); self._verify_branch(branch)
         except BaseException:
             for branch in made:
                 try:
-                    self.discard(branch)
+                    self.discard(branch, force=True)
                 except Exception:
                     pass        # best effort; original error wins
             raise
         return made
 
+    def pin_point(self, point, *, on=None):
+        """Pin a point so warm forks start without touching the pool."""
+        return self.client.point.pin(point, on=on)
+
+    def unpin_point(self, point):
+        return self.client.point.unpin(point)
+
+    def hibernate(self, branch: Branch) -> Branch:
+        """Scale a branch to zero while a human decides. The branch
+        keeps its memory+disk instant; wake() (or run/snapshot, which
+        wake transparently) resumes it."""
+        self._check_registered(branch)
+        if branch.state != "hibernated":
+            self.client.machine.hibernate(branch.machine, wait=True)
+            branch.state = "hibernated"
+        return branch
+
+    def wake(self, branch: Branch) -> Branch:
+        self._check_registered(branch)
+        if branch.state == "hibernated":
+            self.client.machine.wake(branch.machine, wait=True)
+            branch.state = "running"
+            branch.last_activity = self.clock()
+        return branch
+
+    def hibernate_idle(self, idle_seconds: float,
+                       now: float | None = None) -> list[str]:
+        """Hibernate every running branch idle for >= idle_seconds."""
+        if isinstance(idle_seconds, bool) \
+                or not isinstance(idle_seconds, (int, float)) \
+                or idle_seconds != idle_seconds or idle_seconds < 0:
+            raise ValueError("idle_seconds must be a finite number >= 0")
+        now = self.clock() if now is None else now
+        done = []
+        for branch in list(self.branches.values()):
+            if branch.state == "running" and not branch.expired(now) \
+                    and now - branch.last_activity >= idle_seconds:
+                self.hibernate(branch); done.append(branch.name)
+        return done
+
+    def fork_branch(self, branch: Branch, count: int, **fork_kw) -> list[Branch]:
+        """Nested fork: checkpoint a branch and fork attempts from it.
+        Lineage is recorded in Branch.parent / meter(). Egress defaults
+        to off (a parent allowlist is never silently inherited)."""
+        self._check_registered(branch); self.wake(branch)
+        point = self.checkpoint(branch.machine,
+                                name=f"{branch.name}-checkpoint")
+        fork_kw.setdefault("prefix", f"{branch.name}-sub")
+        return self.fork(point, count, parent=branch.name, **fork_kw)
+
+    def hold_for_review(self, left: Branch, right: Branch,
+                        root: str = "/workspace", **snapshot_kw) -> Review:
+        """Review a candidate, then hibernate it while a human decides:
+        it costs nothing while it waits, and keep_approved() wakes it
+        and re-verifies the digest before keeping."""
+        review = self.review(left, right, root=root, **snapshot_kw)
+        self.hibernate(right)
+        return review
+
     def set_egress(self, branch: Branch, egress, *, allow=None) -> Branch:
         """Change a live branch's egress preset on its main net device."""
+        self._check_registered(branch)
         label, value = normalize_egress(egress, allow)
         self.client.machine.set_egress(branch.machine, "main", value)
         branch.egress = label
         return branch
 
     def run(self, branch: Branch, command, **exec_kw) -> ExecResult:
-        self._check_live(branch)
+        self._check_registered(branch); self._check_live(branch)
+        command=_validate_command(command)
+        exec_kw.setdefault("max_output_bytes", self.max_output_bytes)
+        self.wake(branch)
         started = self.clock()
         result = self.client.machine.exec(branch.machine, command, **exec_kw)
         return self._record(branch, result, started, exec_kw)
@@ -447,36 +697,61 @@ class Branchbox(_Base):
 
     # -- filesystem diff ---------------------------------------------------
     def snapshot(self, branch: Branch, root: str = "/workspace", *,
-                 max_files: int = 1000,
-                 max_file_bytes: int = 1024 * 1024) -> dict[str, FileFingerprint]:
-        """Recursive fingerprint of a branch filesystem under ``root`` via
-        machine.fs list/read. Files over ``max_file_bytes`` are size-only
-        (truncated=True); symlinks are recorded, never followed."""
-        out: dict[str, FileFingerprint] = {}
-        stack = [root]
+                 max_files: int = 1000, max_dirs: int = 1000,
+                 max_depth: int = 32, max_total_bytes: int = 256*1024*1024,
+                 max_file_bytes: int = 1024 * 1024,
+                 max_hash_bytes: int = 64*1024*1024) -> dict[str, FileFingerprint]:
+        """Bounded recursive fingerprint. Regular files are stream-hashed
+        (never size-only below max_hash_bytes); symlinks recorded, never
+        followed; directory cycles/depth/count/total bytes are bounded;
+        listing size is checked against bytes actually streamed."""
+        self._check_registered(branch); self.wake(branch)
+        for _v in (max_files,max_dirs,max_depth,max_total_bytes,max_file_bytes,max_hash_bytes):
+            if isinstance(_v,bool) or not isinstance(_v,int) or _v<0: raise ValueError("snapshot bounds must be ints >= 0")
+        if not isinstance(root,str) or "\x00" in root: raise ValueError(f"bad snapshot root: {root!r}")
+        root=posixpath.normpath(root)
+        if not root.startswith('/'): raise ValueError(f"snapshot root must be absolute: {root!r}")
+        out={}; seen_dirs=set(); queued_dirs={root}; total=0; files=0; stack=[(root,0)]
         while stack:
-            current = stack.pop()
-            for entry in self.client.machine.fs.list(branch.machine, current):
-                path = _entry_path(current, entry)
-                if entry.is_dir:
-                    stack.append(path)
-                    continue
-                if len(out) >= max_files:
-                    raise ValueError(f"snapshot over max_files={max_files} "
-                                     f"under {root}; narrow the root")
+            current,depth=stack.pop()
+            if depth>max_depth: raise ValueError(f"snapshot over max_depth={max_depth} under {root}")
+            if current in seen_dirs: raise ValueError(f"snapshot directory cycle at {current}")
+            seen_dirs.add(current)
+            if len(seen_dirs)>max_dirs: raise ValueError(f"snapshot over max_dirs={max_dirs} under {root}")
+            entries=self.client.machine.fs.list(branch.machine, current)
+            if len(entries)>max_files+max_dirs: raise ValueError(f"snapshot listing over bounds under {current}")
+            for entry in entries:
+                path=_entry_path(current,entry)
+                if not (path==root or root=='/' or path.startswith(root+'/')): raise ValueError(f"snapshot entry escapes root: {path}")
+                if path in out: raise ValueError(f"duplicate snapshot path: {path}")
                 if entry.is_symlink:
-                    target = entry.symlink or ""
-                    out[path] = FileFingerprint(
-                        path, "symlink", len(target),
-                        hashlib.sha256(target.encode()).hexdigest())
-                elif entry.size > max_file_bytes:
-                    out[path] = FileFingerprint(path, entry.type, entry.size,
-                                                None, truncated=True)
-                else:
-                    data = self.client.machine.fs.read(branch.machine, path)
-                    out[path] = FileFingerprint(
-                        path, entry.type, len(data),
-                        hashlib.sha256(data).hexdigest())
+                    if files>=max_files: raise ValueError(f"snapshot over max_files={max_files} under {root}")
+                    files+=1
+                    target=entry.symlink or ""; tsize=len(target.encode()); total+=tsize
+                    if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
+                    out[path]=FileFingerprint(path,"symlink",tsize,hashlib.sha256(target.encode()).hexdigest(),False,getattr(entry,'mode',0) or 0); continue
+                if entry.is_dir:
+                    if path in queued_dirs or path in out: raise ValueError(f"duplicate/cyclic snapshot directory: {path}")
+                    queued_dirs.add(path)
+                    out[path]=FileFingerprint(path,"directory",0,None,False,getattr(entry,'mode',0) or 0)
+                    stack.append((path,depth+1)); continue
+                if files>=max_files: raise ValueError(f"snapshot over max_files={max_files} under {root}")
+                files+=1
+                if isinstance(entry.size,bool) or not isinstance(entry.size,int) or entry.size<0: raise ValueError(f"bad file size: {path}")
+                if entry.type!="file":
+                    out[path]=FileFingerprint(path,entry.type,entry.size,None,False,getattr(entry,'mode',0) or 0); continue
+                total+=entry.size
+                if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
+                if entry.size>max_hash_bytes:
+                    out[path]=FileFingerprint(path,entry.type,entry.size,None,True,getattr(entry,'mode',0) or 0); continue
+                h=hashlib.sha256(); actual=0
+                for chunk in self.client.machine.fs.read_stream(branch.machine,path):
+                    if not isinstance(chunk,(bytes,bytearray)): raise ValueError(f"non-bytes chunk hashing {path}")
+                    actual+=len(chunk)
+                    if actual>entry.size or actual>max_hash_bytes: raise ValueError(f"file grew while hashing: {path}")
+                    h.update(chunk)
+                if actual!=entry.size: raise ValueError(f"file size mismatch for {path}: listing {entry.size}, streamed {actual}")
+                out[path]=FileFingerprint(path,entry.type,actual,h.hexdigest(),False,getattr(entry,'mode',0) or 0)
         return out
 
     def diff(self, left: Branch, right: Branch, root: str = "/workspace",
@@ -496,10 +771,11 @@ class Branchbox(_Base):
         return Review(left=left.name, right=right.name, root=root,
                       diff=diff.to_dict(),
                       digest=_review_digest(left.name, right.name, root,
-                                            left_snap, right_snap))
+                                            left_snap, right_snap),
+                      snapshot_kw=tuple(sorted(snapshot_kw.items())))
 
     def keep_approved(self, winner: Branch, review: Review, *,
-                      approved_by: str) -> Branch:
+                      approved_by: str, **snapshot_kw) -> Branch:
         """keep_winner behind a human gate: the branch kept must be the
         branch reviewed, unchanged since review, approved by a named
         human. This is the prompt-injection containment gate -- an agent
@@ -511,7 +787,8 @@ class Branchbox(_Base):
             raise RuntimeError(
                 f"reference branch {review.left!r} is gone; cannot "
                 "re-verify the review, refusing to keep")
-        fresh = self.review(left, winner, root=review.root)
+        fresh = self.review(left, winner, root=review.root,
+                            **(snapshot_kw or dict(review.snapshot_kw)))
         if fresh.digest != review.digest:
             raise RuntimeError(
                 f"branch {winner.name!r} changed since review "
@@ -521,25 +798,37 @@ class Branchbox(_Base):
         return self.keep_winner(winner)
 
     # -- lifecycle -----------------------------------------------------------
-    def discard(self, branch: Branch) -> bool:
+    def discard(self, branch: Branch, *, force: bool = False) -> bool:
         """Remove a branch machine + boot disk. Idempotent: discarding an
         already-discarded branch is a no-op returning False."""
         if self.branches.get(branch.name) is not branch:
             return False
+        if branch.name in self._discarding:
+            return False
+        if not branch.verified and not force:
+            raise RuntimeError(f"refusing to discard unverified branch {branch.name}; verify fork first or pass force=True")
+        self._discarding.add(branch.name)
         try:
-            self.client.machine.stop(branch.machine, force=True, wait=True)
-        except Exception:
-            pass  # already stopped; remove below is the real test
-        self.client.machine.remove(branch.machine, disks="boot")
-        del self.branches[branch.name]
-        return True
+            try:
+                self.wake(branch)
+            except Exception:
+                pass
+            try:
+                self.client.machine.stop(branch.machine, force=True, wait=True)
+            except Exception:
+                pass  # already stopped; remove below is the real test
+            self.client.machine.remove(branch.machine, disks="boot")
+            del self.branches[branch.name]
+            return True
+        finally:
+            self._discarding.discard(branch.name)
 
     def reap_expired(self, now: float | None = None) -> list[str]:
         """Discard every branch whose TTL elapsed; returns their names."""
         now = self.clock() if now is None else now
         reaped = []
         for branch in list(self.branches.values()):
-            if branch.expired(now) and self.discard(branch):
+            if branch.expired(now) and self.discard(branch, force=True):
                 reaped.append(branch.name)
         return reaped
 
@@ -550,6 +839,8 @@ class Branchbox(_Base):
         registered so the caller can retry."""
         if self.branches.get(winner.name) is not winner:
             raise ValueError(f"winner {winner.name!r} is not a live branch")
+        if not winner.verified:
+            raise RuntimeError(f"winner {winner.name!r} is unverified; refusing to discard other branches")
         errors = []
         for branch in list(self.branches.values()):
             if branch is winner:
@@ -573,7 +864,7 @@ class Branchbox(_Base):
         fresh = self.fork(point, 1, prefix=name, egress=egress,
                           allow=allow, ttl=ttl)[0]
         if replace is not None and replace is not fresh:
-            self.discard(replace)
+            self.discard(replace, force=True)
         return fresh
 
 
@@ -584,15 +875,20 @@ class AsyncBranchbox(_Base):
     branches: dict[str, Branch] = field(default_factory=dict)
     clock: Clock = time.monotonic
     default_ttl: float | None = None
+    max_output_bytes: int = 16*1024*1024
+    _network_lock: object = field(default_factory=asyncio.Lock,
+                                  repr=False, compare=False)
 
     async def ensure_network(self, name: str = "branchbox"):
-        if self.network is None:
-            self.network = await self.client.network.create(name=name)
-        return self.network
+        async with self._network_lock:
+            if self.network is None:
+                self.network = await self.client.network.create(name=name)
+            return self.network
 
     async def sandbox(self, image_ref: str, *, name: str = "sandbox",
                       cpus: int = 2, memory: int = GiB(2), egress="off",
                       allow=None, command=None, args=None) -> Machine:
+        _validate_sandbox(image_ref, cpus, memory, command, args)
         label, value = normalize_egress(egress, allow)
         network = await self.ensure_network()
         image = await self.client.image.oci(image_ref)
@@ -603,19 +899,55 @@ class AsyncBranchbox(_Base):
             wait=True, timeout=120)
 
     async def checkpoint(self, machine, *, name: str = "checkpoint") -> Point:
-        return await self.client.machine.capture(machine, name=name, wait=True)
+        token=secrets.token_hex(32).encode()
+        try:
+            if (await self.client.machine.fs.stat(machine, MARKER_PATH)).is_symlink:
+                await self.client.machine.fs.remove(machine, MARKER_PATH)
+        except Exception:
+            pass
+        await self.client.machine.fs.write(machine, MARKER_PATH, token, mode=0o600)
+        point=await self.client.machine.capture(machine, name=name, wait=True)
+        self._markers[point.id]=hashlib.sha256(token).hexdigest()
+        return point
+    async def _verify_branch(self, branch):
+        result=await self.client.machine.exec(branch.machine, ["true"])
+        if result.code != 0: raise RuntimeError(f"fork smoke exec failed for {branch.name}: code {result.code}")
+        expected=self._markers.get(branch.point.id)
+        if expected:
+            h=hashlib.sha256()
+            size=0
+            async for chunk in self.client.machine.fs.read_stream(branch.machine, MARKER_PATH):
+                size+=len(chunk)
+                if size>4096: raise RuntimeError(f"fork marker oversized for {branch.name}")
+                h.update(chunk)
+            if h.hexdigest()!=expected: raise RuntimeError(f"fork marker hash mismatch for {branch.name}; point disk may be empty/corrupt")
+            branch.marker_sha256=expected
+        # No known marker (external point) = smoke-exec only. That is
+        # NOT content verification, so the branch stays unverified and
+        # keep/discard guards apply until adopt_point() supplies a hash.
+        branch.verified=bool(expected)
+        return branch
 
     async def fork(self, point: Point, count: int, *, prefix: str = "branch",
                    egress="off", allow=None, ttl: float | None = None,
-                   egresses: Sequence | None = None) -> list[Branch]:
+                   egresses: Sequence | None = None,
+                   acknowledge_data_disks: bool = False,
+                   pin_point: bool = False,
+                   parent: str | None = None) -> list[Branch]:
         """Concurrent fork: all branch machines are created in parallel.
         Partial failure discards the branches that did come up."""
-        if count < 1:
-            raise ValueError("fork count must be >= 1")
-        if egresses is not None and len(egresses) != count:
-            raise ValueError("egresses must have one preset per branch")
+        _validate_fork(count, ttl, prefix)
+        if egresses is not None:
+            egresses=list(egresses)
+            if len(egresses) != count:
+                raise ValueError("egresses must have one preset per branch")
+        if allow is not None and not isinstance(allow,(str,bytes)):
+            allow=list(allow)   # materialise once for every preset
+        self._check_fork_point(point, acknowledge_data_disks)
         presets = [normalize_egress(e, allow)
                    for e in (egresses or [egress] * count)]
+        if pin_point:
+            await self.client.point.pin(point)
         network = await self.ensure_network()
         names = []
         for i in range(count):
@@ -626,13 +958,19 @@ class AsyncBranchbox(_Base):
                 n += 1
             names.append(name)
 
+        created: list[Branch] = []
         async def make(name, label, value):
             image = await self.client.image.point(point)
             machine = await self.client.machine.create(
                 from_=image, name=name,
                 devices=[self.client.machine.net(network, egress=value)],
                 wait=True, timeout=120)
-            return self._register(name, machine, point, label, ttl)
+            branch=self._register(name, machine, point, label, ttl,
+                                  parent=parent)
+            # Track before verify: a verify failure must still clean up
+            # the registered branch+machine, not leak them.
+            created.append(branch)
+            return await self._verify_branch(branch)
 
         results = await asyncio.gather(
             *(make(n, label, value) for n, (label, value)
@@ -641,23 +979,77 @@ class AsyncBranchbox(_Base):
         made = [r for r in results if isinstance(r, Branch)]
         errors = [r for r in results if isinstance(r, BaseException)]
         if errors:
-            for branch in made:
+            for branch in created:
                 try:
-                    await self.discard(branch)
+                    await self.discard(branch, force=True)
                 except Exception:
                     pass
             raise errors[0]
         # gather preserves input order; made is already in branch order
         return made
 
+    async def pin_point(self, point, *, on=None):
+        return await self.client.point.pin(point, on=on)
+
+    async def unpin_point(self, point):
+        return await self.client.point.unpin(point)
+
+    async def hibernate(self, branch: Branch) -> Branch:
+        self._check_registered(branch)
+        if branch.state != "hibernated":
+            await self.client.machine.hibernate(branch.machine, wait=True)
+            branch.state = "hibernated"
+        return branch
+
+    async def wake(self, branch: Branch) -> Branch:
+        self._check_registered(branch)
+        if branch.state == "hibernated":
+            await self.client.machine.wake(branch.machine, wait=True)
+            branch.state = "running"
+            branch.last_activity = self.clock()
+        return branch
+
+    async def hibernate_idle(self, idle_seconds: float,
+                             now: float | None = None) -> list[str]:
+        if isinstance(idle_seconds, bool) \
+                or not isinstance(idle_seconds, (int, float)) \
+                or idle_seconds != idle_seconds or idle_seconds < 0:
+            raise ValueError("idle_seconds must be a finite number >= 0")
+        now = self.clock() if now is None else now
+        done = []
+        for branch in list(self.branches.values()):
+            if branch.state == "running" and not branch.expired(now) \
+                    and now - branch.last_activity >= idle_seconds:
+                await self.hibernate(branch); done.append(branch.name)
+        return done
+
+    async def fork_branch(self, branch: Branch, count: int,
+                          **fork_kw) -> list[Branch]:
+        self._check_registered(branch); await self.wake(branch)
+        point = await self.checkpoint(branch.machine,
+                                      name=f"{branch.name}-checkpoint")
+        fork_kw.setdefault("prefix", f"{branch.name}-sub")
+        return await self.fork(point, count, parent=branch.name, **fork_kw)
+
+    async def hold_for_review(self, left: Branch, right: Branch,
+                              root: str = "/workspace",
+                              **snapshot_kw) -> Review:
+        review = await self.review(left, right, root=root, **snapshot_kw)
+        await self.hibernate(right)
+        return review
+
     async def set_egress(self, branch: Branch, egress, *, allow=None) -> Branch:
+        self._check_registered(branch)
         label, value = normalize_egress(egress, allow)
         await self.client.machine.set_egress(branch.machine, "main", value)
         branch.egress = label
         return branch
 
     async def run(self, branch: Branch, command, **exec_kw) -> ExecResult:
-        self._check_live(branch)
+        self._check_registered(branch); self._check_live(branch)
+        command=_validate_command(command)
+        exec_kw.setdefault("max_output_bytes", self.max_output_bytes)
+        await self.wake(branch)
         started = self.clock()
         result = await self.client.machine.exec(branch.machine, command,
                                                 **exec_kw)
@@ -675,38 +1067,57 @@ class AsyncBranchbox(_Base):
             return_exceptions=return_exceptions)
 
     async def snapshot(self, branch: Branch, root: str = "/workspace", *,
-                       max_files: int = 1000,
-                       max_file_bytes: int = 1024 * 1024
-                       ) -> dict[str, FileFingerprint]:
-        out: dict[str, FileFingerprint] = {}
-        pending_reads: list[tuple[str, str, int]] = []   # path, type, size
-        stack = [root]
+                       max_files: int = 1000, max_dirs: int = 1000,
+                       max_depth: int = 32, max_total_bytes: int = 256*1024*1024,
+                       max_file_bytes: int = 1024 * 1024,
+                       max_hash_bytes: int = 64*1024*1024) -> dict[str, FileFingerprint]:
+        self._check_registered(branch); await self.wake(branch)
+        for _v in (max_files,max_dirs,max_depth,max_total_bytes,max_file_bytes,max_hash_bytes):
+            if isinstance(_v,bool) or not isinstance(_v,int) or _v<0: raise ValueError("snapshot bounds must be ints >= 0")
+        if not isinstance(root,str) or "\x00" in root: raise ValueError(f"bad snapshot root: {root!r}")
+        root=posixpath.normpath(root)
+        if not root.startswith('/'): raise ValueError(f"snapshot root must be absolute: {root!r}")
+        out={}; seen_dirs=set(); queued_dirs={root}; total=0; files=0; stack=[(root,0)]
         while stack:
-            current = stack.pop()
-            entries = await self.client.machine.fs.list(branch.machine, current)
+            current,depth=stack.pop()
+            if depth>max_depth: raise ValueError(f"snapshot over max_depth={max_depth} under {root}")
+            if current in seen_dirs: raise ValueError(f"snapshot directory cycle at {current}")
+            seen_dirs.add(current)
+            if len(seen_dirs)>max_dirs: raise ValueError(f"snapshot over max_dirs={max_dirs} under {root}")
+            entries=await self.client.machine.fs.list(branch.machine,current)
+            if len(entries)>max_files+max_dirs: raise ValueError(f"snapshot listing over bounds under {current}")
             for entry in entries:
-                path = _entry_path(current, entry)
+                path=_entry_path(current,entry)
+                if not (path==root or root=='/' or path.startswith(root+'/')): raise ValueError(f"snapshot entry escapes root: {path}")
+                if path in out: raise ValueError(f"duplicate snapshot path: {path}")
+                if entry.is_symlink:
+                    if files>=max_files: raise ValueError(f"snapshot over max_files={max_files} under {root}")
+                    files+=1
+                    target=entry.symlink or ""; tsize=len(target.encode()); total+=tsize
+                    if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
+                    out[path]=FileFingerprint(path,"symlink",tsize,hashlib.sha256(target.encode()).hexdigest(),False,getattr(entry,'mode',0) or 0); continue
                 if entry.is_dir:
-                    stack.append(path)
-                elif entry.is_symlink:
-                    target = entry.symlink or ""
-                    out[path] = FileFingerprint(
-                        path, "symlink", len(target),
-                        hashlib.sha256(target.encode()).hexdigest())
-                elif entry.size > max_file_bytes:
-                    out[path] = FileFingerprint(path, entry.type, entry.size,
-                                                None, truncated=True)
-                else:
-                    pending_reads.append((path, entry.type, entry.size))
-            if len(out) + len(pending_reads) > max_files:
-                raise ValueError(f"snapshot over max_files={max_files} "
-                                 f"under {root}; narrow the root")
-        datas = await asyncio.gather(*(
-            self.client.machine.fs.read(branch.machine, path)
-            for path, _, _ in pending_reads))
-        for (path, type_, _size), data in zip(pending_reads, datas):
-            out[path] = FileFingerprint(
-                path, type_, len(data), hashlib.sha256(data).hexdigest())
+                    if path in queued_dirs or path in out: raise ValueError(f"duplicate/cyclic snapshot directory: {path}")
+                    queued_dirs.add(path)
+                    out[path]=FileFingerprint(path,"directory",0,None,False,getattr(entry,'mode',0) or 0)
+                    stack.append((path,depth+1)); continue
+                if files>=max_files: raise ValueError(f"snapshot over max_files={max_files} under {root}")
+                files+=1
+                if isinstance(entry.size,bool) or not isinstance(entry.size,int) or entry.size<0: raise ValueError(f"bad file size: {path}")
+                if entry.type!="file":
+                    out[path]=FileFingerprint(path,entry.type,entry.size,None,False,getattr(entry,'mode',0) or 0); continue
+                total+=entry.size
+                if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
+                if entry.size>max_hash_bytes:
+                    out[path]=FileFingerprint(path,entry.type,entry.size,None,True,getattr(entry,'mode',0) or 0); continue
+                h=hashlib.sha256(); actual=0
+                async for chunk in self.client.machine.fs.read_stream(branch.machine,path):
+                    if not isinstance(chunk,(bytes,bytearray)): raise ValueError(f"non-bytes chunk hashing {path}")
+                    actual+=len(chunk)
+                    if actual>entry.size or actual>max_hash_bytes: raise ValueError(f"file grew while hashing: {path}")
+                    h.update(chunk)
+                if actual!=entry.size: raise ValueError(f"file size mismatch for {path}: listing {entry.size}, streamed {actual}")
+                out[path]=FileFingerprint(path,entry.type,actual,h.hexdigest(),False,getattr(entry,'mode',0) or 0)
         return out
 
     async def diff(self, left: Branch, right: Branch,
@@ -726,46 +1137,62 @@ class AsyncBranchbox(_Base):
         return Review(left=left.name, right=right.name, root=root,
                       diff=diff.to_dict(),
                       digest=_review_digest(left.name, right.name, root,
-                                            left_snap, right_snap))
+                                            left_snap, right_snap),
+                      snapshot_kw=tuple(sorted(snapshot_kw.items())))
 
     async def keep_approved(self, winner: Branch, review: Review, *,
-                            approved_by: str) -> Branch:
+                            approved_by: str, **snapshot_kw) -> Branch:
         _check_approval(winner, review, approved_by)
         left = self.branches.get(review.left)
         if left is None:
             raise RuntimeError(
                 f"reference branch {review.left!r} is gone; cannot "
                 "re-verify the review, refusing to keep")
-        fresh = await self.review(left, winner, root=review.root)
+        fresh = await self.review(left, winner, root=review.root,
+                                  **(snapshot_kw or dict(review.snapshot_kw)))
         if fresh.digest != review.digest:
             raise RuntimeError(
                 f"branch {winner.name!r} changed since review; "
                 "approval invalidated, review again before keeping")
         return await self.keep_winner(winner)
 
-    async def discard(self, branch: Branch) -> bool:
+    async def discard(self, branch: Branch, *, force: bool = False) -> bool:
         if self.branches.get(branch.name) is not branch:
             return False
+        if branch.name in self._discarding:
+            return False
+        if not branch.verified and not force:
+            raise RuntimeError(f"refusing to discard unverified branch {branch.name}; verify fork first or pass force=True")
+        self._discarding.add(branch.name)
         try:
-            await self.client.machine.stop(branch.machine, force=True,
-                                           wait=True)
-        except Exception:
-            pass
-        await self.client.machine.remove(branch.machine, disks="boot")
-        del self.branches[branch.name]
-        return True
+            try:
+                await self.wake(branch)
+            except Exception:
+                pass
+            try:
+                await self.client.machine.stop(branch.machine, force=True,
+                                               wait=True)
+            except Exception:
+                pass
+            await self.client.machine.remove(branch.machine, disks="boot")
+            del self.branches[branch.name]
+            return True
+        finally:
+            self._discarding.discard(branch.name)
 
     async def reap_expired(self, now: float | None = None) -> list[str]:
         now = self.clock() if now is None else now
         reaped = []
         for branch in list(self.branches.values()):
-            if branch.expired(now) and await self.discard(branch):
+            if branch.expired(now) and await self.discard(branch, force=True):
                 reaped.append(branch.name)
         return reaped
 
     async def keep_winner(self, winner: Branch) -> Branch:
         if self.branches.get(winner.name) is not winner:
             raise ValueError(f"winner {winner.name!r} is not a live branch")
+        if not winner.verified:
+            raise RuntimeError(f"winner {winner.name!r} is unverified; refusing to discard other branches")
         losers = [b for b in self.branches.values() if b is not winner]
         results = await asyncio.gather(
             *(self.discard(b) for b in losers), return_exceptions=True)
@@ -783,5 +1210,5 @@ class AsyncBranchbox(_Base):
         fresh = (await self.fork(point, 1, prefix=name, egress=egress,
                                  allow=allow, ttl=ttl))[0]
         if replace is not None and replace is not fresh:
-            await self.discard(replace)
+            await self.discard(replace, force=True)
         return fresh

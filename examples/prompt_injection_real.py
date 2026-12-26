@@ -191,7 +191,8 @@ def _probe(box, branch, host) -> dict:
 def _files(box, branch) -> dict[str, bytes]:
     fs = box.client.machine.fs
     return {path: fs.read(branch.machine, path)
-            for path in box.snapshot(branch, "/workspace")}
+            for path, fp in box.snapshot(branch, "/workspace").items()
+            if fp.type == "file"}
 
 
 def _seeded(box):
