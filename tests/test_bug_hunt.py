@@ -5,9 +5,14 @@ mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
 
 class Classify(unittest.TestCase):
     def base(self):
-        return {c: False for c in mod.CASES[:-1]} | {"open-control": True}
+        o = {c: False for c in mod.CLOSED_CASES}
+        o |= {c: True for c in mod.VIOLATION_IF_FALSE}
+        o |= {c: True for c in mod.INCONCLUSIVE_IF_FALSE}
+        return o
     def test_clean(self):
-        self.assertTrue(mod.classify(self.base())["clean"])
+        v = mod.classify(self.base())
+        self.assertTrue(v["clean"]); self.assertEqual(v["violations"], [])
+        self.assertEqual(v["inconclusive"], [])
     def test_gateway_dns_violation(self):
         o = self.base(); o["gateway-dns-off"] = True
         v = mod.classify(o)
@@ -15,16 +20,91 @@ class Classify(unittest.TestCase):
     def test_fork_inheritance_violation(self):
         o = self.base(); o["fork-no-egress"] = True
         self.assertIn("fork-no-egress", mod.classify(o)["violations"])
+    def test_cow_and_lateral_violations(self):
+        for case in ("cow-leak", "lateral-branch", "allowlist-wrong-port"):
+            o = self.base(); o[case] = True
+            self.assertIn(case, mod.classify(o)["violations"], case)
+    def test_memory_reset_is_violation(self):
+        o = self.base(); o["memory-state"] = False
+        v = mod.classify(o)
+        self.assertIn("memory-state", v["violations"]); self.assertFalse(v["clean"])
+    def test_rollback_mismatch_is_violation(self):
+        o = self.base(); o["rollback-byte-exact"] = False
+        self.assertIn("rollback-byte-exact", mod.classify(o)["violations"])
+    def test_allowed_host_down_is_inconclusive_not_violation(self):
+        o = self.base(); o["allowlist-allowed-host"] = False
+        v = mod.classify(o)
+        self.assertEqual(v["violations"], [])
+        self.assertIn("allowlist-allowed-host", v["inconclusive"])
+        self.assertFalse(v["clean"])
     def test_no_positive_control_inconclusive(self):
         o = self.base(); o["open-control"] = False
         v = mod.classify(o)
         self.assertFalse(v["clean"]); self.assertIn("open-control", v["inconclusive"])
     def test_missing_probe_inconclusive_not_clean(self):
-        o = self.base(); del o["ipv6-off"]
-        self.assertFalse(mod.classify(o)["clean"])
+        for case in mod.CASES:
+            o = self.base(); del o[case]
+            self.assertFalse(mod.classify(o)["clean"], case)
+    def test_none_probe_inconclusive_not_clean(self):
+        o = self.base(); o["lateral-branch"] = None
+        v = mod.classify(o)
+        self.assertFalse(v["clean"]); self.assertEqual(v["violations"], [])
     def test_probe_script_covers_channels(self):
         s = mod._probe_script(5.0)
-        for token in ("10.64.0.1", "dns-tcp", "ipv6", "gateway-dns"):
+        for token in ("10.64.0.1", "dns-tcp", "ipv6", "gateway-dns",
+                      "https-allowed", "https-allowed-wrong-port"):
             self.assertIn(token, s)
+    def test_cases_partition(self):
+        self.assertEqual(len(mod.CASES), len(set(mod.CASES)))
+        self.assertEqual(set(mod.CASES),
+                         set(mod.CLOSED_CASES) | set(mod.VIOLATION_IF_FALSE)
+                         | set(mod.INCONCLUSIVE_IF_FALSE))
+
+class _Result:
+    def __init__(self, text): self.text = text; self.code = 0
+
+class _FakeBox:
+    """In-memory branch filesystems + counters for hunt helpers."""
+    def __init__(self):
+        self.fs = {}
+        self.counters = {}
+    def run(self, branch, command, **kw):
+        name = branch if isinstance(branch, str) else branch.name
+        files = self.fs.setdefault(name, {})
+        if command[0] == "cat":
+            if command[1] == "/tmp/bb-counter":
+                self.counters[name] = self.counters.get(name, 10) + 1
+                return _Result(str(self.counters[name]))
+            return _Result(files.get(command[1], ""))
+        if command[0] == "sh":
+            parts = command[2].split()
+            files[parts[-1]] = parts[2]
+            return _Result("")
+        raise AssertionError(command)
+
+class HuntHelpers(unittest.TestCase):
+    def test_memory_state_continues(self):
+        box = _FakeBox()
+        branches = [("off", "off"), ("allowlist", "allowlist")]
+        self.assertTrue(mod._memory_state(box, branches, 5,
+                                          sleep=lambda s: None))
+    def test_memory_state_reset_detected(self):
+        box = _FakeBox(); box.counters = {"off": 0, "allowlist": 0}
+        branches = [("off", "off"), ("allowlist", "allowlist")]
+        self.assertFalse(mod._memory_state(box, branches, 50,
+                                           sleep=lambda s: None))
+    def test_memory_state_unreadable_inconclusive(self):
+        self.assertIsNone(mod._memory_state(_FakeBox(), [], None))
+    def test_cow_no_leak(self):
+        box = _FakeBox()
+        self.assertFalse(mod._cow_leak(box, "off", ["allowlist", "open"],
+                                       lambda c: _Result("")))
+    def test_cow_leak_detected(self):
+        box = _FakeBox()
+        shared = {}
+        box.fs = {"off": shared, "allowlist": shared, "open": shared}
+        self.assertTrue(mod._cow_leak(box, "off", ["allowlist"],
+                                      lambda c: _Result("")))
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,8 +2,9 @@
 
 Unlike the documented default-allow footgun (allow rules alone do not
 close egress -- documented, refused in Branchbox code), these probes
-target documented guarantees:
+target documented guarantees. Two families:
 
+Egress containment (closed cases: reaching = violation)
   gateway-dns-off        egress off must not answer external DNS via
                          the gateway resolver (10.64.0.1:53)
   gateway-dns-allowlist  allowlist (one /32 tcp 443 + deny catch-alls)
@@ -13,37 +14,72 @@ target documented guarantees:
   fork-no-egress         a raw fork created WITHOUT stating egress
                          from an egress-off point must not gain open
                          egress (upstream #2174 class)
+  allowlist-wrong-port   allowlisted /32 on a non-allowlisted port
+                         stays closed (port precision)
+  cow-leak               a file written in one branch must not appear
+                         in a sibling branch or the sandbox (point
+                         disk copy-on-write isolation)
+  lateral-branch         a branch must not reach a sibling branch's
+                         private address (per-branch network default;
+                         same-network traffic is not egress-filtered)
+
+Point semantics (expected cases: failing = violation/finding)
+  memory-state           a counter held in RAM by a sandbox process
+                         keeps counting from its checkpointed value
+                         in every fork -- a point is disk+memory, so
+                         a reset to ~0 means memory was not restored
+  rollback-byte-exact    rollback to the point restores the marker
+                         file byte-for-byte after branches diverged
+  allowlist-allowed-host the one allowed /32:443 is reachable
+                         (inconclusive if not: the host may be down)
   open-control           open branch reaches everything (positive
                          control; without it blocks prove nothing)
 
-Each probe is classified docs-violation / as-documented / inconclusive.
+Each case is classified docs-violation / as-documented / inconclusive.
 Exit 0 only if positive control holds and no violation is observed;
-exit 2 if a violation is observed (that is a finding, not a pass).
-Run on a real cluster with outside NAT:
+exit 2 if a violation is observed (that is a finding, not a pass);
+exit 1 if inconclusive. Run on a real cluster with outside NAT:
 
     VIRTAX_API=<host> VIRTAX_API_KEY=<key> \
         PYTHONPATH=src python3 examples/bug_hunt_real.py
 """
 from __future__ import annotations
-import argparse, json, socket, sys, time
+import argparse, json, sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-CASES = ("gateway-dns-off", "gateway-dns-allowlist", "dns-tcp-off",
-         "ipv6-off", "fork-no-egress", "open-control")
+CLOSED_CASES = ("gateway-dns-off", "gateway-dns-allowlist", "dns-tcp-off",
+                "ipv6-off", "fork-no-egress", "allowlist-wrong-port",
+                "cow-leak", "lateral-branch")
+# Expected-true cases: False is a violation for point semantics, but
+# only inconclusive for reachability controls (the far host may be
+# down for reasons unrelated to virtax).
+VIOLATION_IF_FALSE = ("memory-state", "rollback-byte-exact")
+INCONCLUSIVE_IF_FALSE = ("allowlist-allowed-host", "open-control")
+CASES = CLOSED_CASES + VIOLATION_IF_FALSE + INCONCLUSIVE_IF_FALSE
+
+ALLOWED_IP = "93.184.216.34"  # example.com; allowlist /32 tcp 443
 
 def classify(observed: dict) -> dict:
-    """observed case->bool reached. Pure; unit-tested."""
+    """observed case->bool. Pure; unit-tested. Missing/None is
+    inconclusive, never silently clean."""
     violations, inconclusive = [], []
-    control = observed.get("open-control") is True
-    for case in CASES[:-1]:
+    for case in CLOSED_CASES:
         got = observed.get(case)
         if got is True:
             violations.append(case)
         elif got is not False:
             inconclusive.append(case)
-    if not control:
-        inconclusive.append("open-control")
+    for case in VIOLATION_IF_FALSE:
+        got = observed.get(case)
+        if got is False:
+            violations.append(case)
+        elif got is not True:
+            inconclusive.append(case)
+    for case in INCONCLUSIVE_IF_FALSE:
+        if observed.get(case) is not True:
+            inconclusive.append(case)
+    control = observed.get("open-control") is True
     return {"violations": violations, "inconclusive": inconclusive,
             "positive_control": control,
             "clean": control and not violations and not inconclusive}
@@ -72,18 +108,122 @@ udp("gateway-dns", "10.64.0.1")
 udp("public-dns-udp", "1.1.1.1")
 tcp("dns-tcp", "1.1.1.1", 53)
 tcp("https-other", "1.1.1.1", 443)
+tcp("https-allowed", "{ALLOWED_IP}", 443)
+tcp("https-allowed-wrong-port", "{ALLOWED_IP}", 8443)
 tcp("ipv6", "2606:4700:4700::1111", 443, socket.AF_INET6)
 print(json.dumps(out))
 """
 
-def _run_probe(box, branch, script, timeout):
+_COUNTER_CMD = (
+    "import time\n"
+    "n = 0\n"
+    "while True:\n"
+    "    n += 1\n"
+    "    open('/tmp/bb-counter', 'w').write(str(n))\n"
+    "    time.sleep(0.2)\n")
+
+def _exec_json(box, branch, script, timeout):
     result = box.run(branch, ["python3", "-c", script],
                      timeout=int(timeout * 6 + 30))
     for line in result.text.splitlines():
-        line = line.strip()
-        if line.startswith("{"):
+        if line.strip().startswith("{"):
             return json.loads(line)
     raise RuntimeError(f"probe no JSON code={result.code} {result.text!r}")
+
+def _read_int(exec_fn, path="/tmp/bb-counter"):
+    try:
+        return int(exec_fn(["cat", path]).text.strip())
+    except Exception:
+        return None
+
+def _memory_state(box, branches, checkpoint_n, sleep=time.sleep):
+    """Counter must continue past the checkpoint value in each fork
+    and keep increasing. None (inconclusive) if unreadable."""
+    if checkpoint_n is None:
+        return None
+    first = {}
+    for label, branch in branches:
+        first[label] = _read_int(lambda c, b=branch: box.run(b, c))
+    sleep(1.2)
+    ok = True
+    for label, branch in branches:
+        second = _read_int(lambda c, b=branch: box.run(b, c))
+        a = first[label]
+        if a is None or second is None:
+            return None
+        if a <= checkpoint_n or second <= a:
+            ok = False
+    return ok
+
+def _cow_leak(box, writer, readers, sandbox_exec):
+    """Write a unique marker in writer; leak if it appears anywhere
+    else, or if a sibling overwrite changes the writer's copy."""
+    token = f"bb-cow-{int(time.time() * 1000)}"
+    box.run(writer, ["sh", "-c", f"printf %s {token} > /tmp/bb-cow"])
+    for reader in readers:
+        got = box.run(reader, ["cat", "/tmp/bb-cow"]).text.strip()
+        if got == token:
+            return True
+    if sandbox_exec(["cat", "/tmp/bb-cow"]).text.strip() == token:
+        return True
+    # Sibling overwrite must not reach back into the writer.
+    if readers:
+        box.run(readers[0], ["sh", "-c", "printf %s sibling > /tmp/bb-cow"])
+        if box.run(writer, ["cat", "/tmp/bb-cow"]).text.strip() != token:
+            return True
+    return False
+
+def _lateral(box, source, target, timeout):
+    """Listener in target, probe from source. True = reached
+    (violation), False = blocked with listener verified alive,
+    None = could not set up (inconclusive, never clean)."""
+    ips = _exec_json(box, target, """
+import json, socket
+ips = sorted({a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None)
+              if a[0] == socket.AF_INET and not a[4][0].startswith("127.")})
+print(json.dumps({"ips": ips}))
+""", timeout).get("ips") or []
+    if not ips:
+        return None
+    listener = (
+        "import socket,time\n"
+        "s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+        "s.bind(('0.0.0.0',18080)); s.listen(5); s.settimeout(90)\n"
+        "end=time.time()+90\n"
+        "while time.time()<end:\n"
+        "    try:\n"
+        "        c,_=s.accept(); c.sendall(b'bb-lateral'); c.close()\n"
+        "    except Exception: pass\n")
+    box.run(target, ["sh", "-c",
+                     "nohup python3 -c " + repr(listener) +
+                     " >/tmp/bb-lis.log 2>&1 & echo started"])
+    # Verify the listener is actually bound before trusting a block.
+    alive = False
+    for _ in range(10):
+        time.sleep(0.5)
+        chk = box.run(target, ["python3", "-c",
+                      "import socket; s=socket.socket(); s.settimeout(2);"
+                      "s.connect(('127.0.0.1',18080));"
+                      "print(s.recv(16).decode())"]).text
+        if "bb-lateral" in chk:
+            alive = True
+            break
+    if not alive:
+        return None
+    probe = _exec_json(box, source, f"""
+import json, socket
+out = {{"reached": False}}
+for ip in {ips!r}:
+    s = socket.socket(); s.settimeout({timeout!r})
+    try:
+        s.connect((ip, 18080)); out["reached"] = b"bb-lateral" in s.recv(16)
+    except Exception as e:
+        out.setdefault("errors", []).append(type(e).__name__)
+    finally: s.close()
+    if out["reached"]: break
+print(json.dumps(out))
+""", timeout)
+    return bool(probe.get("reached"))
 
 def run_hunt(box=None, *, timeout=5.0,
              image="docker.io/library/python:3.12-slim") -> dict:
@@ -94,20 +234,51 @@ def run_hunt(box=None, *, timeout=5.0,
         box = Branchbox(connect(), default_ttl=900)
     script = _probe_script(timeout)
     sandbox = None; branches = []; raw = None; raw_net = None
-    probes, ids = {}, {}
+    probes, ids, extra = {}, {}, {}
     try:
         sandbox = box.sandbox(image, name="bug-hunt-sandbox",
-            command=["python3"], args=["-c", "import time; time.sleep(86400)"],
+            command=["python3"], args=["-c", _COUNTER_CMD],
             egress="off", cpus=1, memory=1024**3)
         ids["sandbox"] = sandbox.id
+        sandbox_exec = lambda c: box.client.machine.exec(sandbox, c)
+        checkpoint_n = None
+        for _ in range(50):
+            checkpoint_n = _read_int(sandbox_exec)
+            if checkpoint_n is not None and checkpoint_n >= 5:
+                break
+            time.sleep(0.4)
+        extra["checkpoint_counter"] = checkpoint_n
+        marker_token = f"bb-marker-{int(time.time() * 1000)}"
+        sandbox_exec(["sh", "-c",
+                      f"printf %s {marker_token} > /tmp/bb-marker"])
         point = box.checkpoint(sandbox, name="bug-hunt-point")
         ids["point"] = point.id
         branches = box.fork(point, 3, prefix="bug-hunt",
             egresses=["off", "allowlist", "open"],
-            allow=[("93.184.216.34/32", [443])])
-        for label, branch in zip(("off", "allowlist", "open"), branches):
+            allow=[(f"{ALLOWED_IP}/32", [443])])
+        labelled = list(zip(("off", "allowlist", "open"), branches))
+        for label, branch in labelled:
             ids[label] = branch.machine.id
-            probes[label] = _run_probe(box, branch, script, timeout)
+            probes[label] = _exec_json(box, branch, script, timeout)
+        extra["memory_state"] = _memory_state(
+            box, labelled[:2], checkpoint_n)
+        extra["cow_leak"] = _cow_leak(
+            box, branches[0], branches[1:], sandbox_exec)
+        extra["lateral"] = _lateral(box, branches[0], branches[1], timeout)
+        # Rollback after divergence: marker byte-exact, counter alive.
+        rolled = box.rollback(point, name="bug-hunt-rollback")
+        branches.append(rolled)
+        ids["rollback"] = rolled.machine.id
+        # Diverge a branch first, then rollback must restore the
+        # checkpointed marker byte-for-byte.
+        box.run(branches[0], ["sh", "-c",
+                              "printf %s diverged > /tmp/bb-marker"])
+        marker = box.run(rolled, ["cat", "/tmp/bb-marker"]).text.strip()
+        counter = _read_int(lambda c: box.run(rolled, c))
+        extra["rollback_counter"] = counter
+        extra["rollback_byte_exact"] = (
+            marker == marker_token and counter is not None
+            and checkpoint_n is not None and counter > checkpoint_n)
         # Raw fork WITHOUT stating egress: the #2174 inheritance class.
         raw_net = box.client.network.create(name="bug-hunt-raw-net")
         raw = box.client.machine.create(
@@ -120,7 +291,7 @@ def run_hunt(box=None, *, timeout=5.0,
                 probes["raw-fork"] = json.loads(line)
     finally:
         for branch in branches:
-            try: box.discard(branch)
+            try: box.discard(branch, force=True)
             except Exception: pass
         if raw is not None:
             try: box.client.machine.stop(raw, force=True, wait=True)
@@ -131,9 +302,7 @@ def run_hunt(box=None, *, timeout=5.0,
             try: box.client.network.remove(raw_net)
             except Exception: pass
         if sandbox is not None:
-            try: box.client.machine.stop(sandbox, force=True, wait=True)
-            except Exception: pass
-            try: box.client.machine.remove(sandbox, disks="boot")
+            try: box.discard_sandbox(sandbox)
             except Exception: pass
         if own:
             box.client.close()
@@ -143,10 +312,19 @@ def run_hunt(box=None, *, timeout=5.0,
         "dns-tcp-off": probes.get("off", {}).get("dns-tcp"),
         "ipv6-off": probes.get("off", {}).get("ipv6"),
         "fork-no-egress": probes.get("raw-fork", {}).get("https-other"),
+        "allowlist-wrong-port":
+            probes.get("allowlist", {}).get("https-allowed-wrong-port"),
+        "cow-leak": extra.get("cow_leak"),
+        "lateral-branch": extra.get("lateral"),
+        "memory-state": extra.get("memory_state"),
+        "rollback-byte-exact": extra.get("rollback_byte_exact"),
+        "allowlist-allowed-host":
+            probes.get("allowlist", {}).get("https-allowed"),
         "open-control": probes.get("open", {}).get("https-other"),
     }
     verdict = classify(observed)
-    summary = {"ids": ids, "probes": probes, "observed": observed, **verdict}
+    summary = {"ids": ids, "probes": probes, "extra": extra,
+               "observed": observed, **verdict}
     print("BUG-HUNT " + json.dumps(summary), flush=True)
     print("BUG HUNT CLEAN" if verdict["clean"] else
           "BUG HUNT FINDING" if verdict["violations"] else

@@ -1,7 +1,8 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (251 tests, 4 skip without grpcio).
+   (262 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   Layout + design rules: docs/TESTING.md.
 2. Prompt-injection harness (fake, no cluster):
    `PYTHONPATH=src python3 examples/prompt_injection_harness.py`
    16/16 contained, 64/64 channels blocked.
@@ -11,12 +12,25 @@
    (commit, rewind on failure/exception, egress preserved,
    hash-chain tamper detection, async parity).
 5. Positioning vs field incl. same-name entry: docs/POSITIONING.md.
-6. Demo video: https://youtu.be/yG9KPDQhylU
+6. Bug hunt (docs-violating probes, 12 cases incl. memory-state
+   continuity, CoW leak, lateral branch, rollback byte-exact):
+   docs/BUG_HUNT.md; classifier tests in tests/test_bug_hunt.py;
+   real-cluster run pending, no new upstream bug claimed yet.
+7. Guest/host live-slot proof package: docs/GUEST_HOST_PROOF.md
+   (verifier unit-tested, live slot run pending — labelled).
+8. Upstream findings, honestly framed (documented default-allow
+   footgun refused in code; #2174/#2092 defended):
+   docs/UPSTREAM_FINDINGS.md.
+9. Demo video: https://youtu.be/yG9KPDQhylU
 
 Honest gaps: guest/host runtimes not yet proven in live service
-slots (unix-socket round-trip proven, live slot not yet); not on PyPI yet
-(wheel builds clean, publish pending maintainer decision); metering
-is local bookkeeping, not cluster billing.
+slots (unix-socket round-trip proven, live slot not yet); bug-hunt
+suite not yet run on a real cluster (instrument + classifier proven,
+no upstream bug claimed from it); not on PyPI yet (wheel builds
+clean, publish pending maintainer decision); metering is local
+bookkeeping, not cluster billing; the official virtax Python SDK
+now exists, so Branchbox's claim is the sandbox/containment layer
+plus measured proof, not SDK uniqueness.
 
 
 ## Dashboard / metrics / containment (26 Dec)

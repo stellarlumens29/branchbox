@@ -8,9 +8,12 @@ real cluster and refused in code. Claiming it as a bug would be
 refuted by virtax's own docs.
 
 So the hunt targets documented guarantees instead.
-`examples/bug_hunt_real.py` forks off / allowlist / open branches
-plus one **raw fork created without stating egress**, and probes
-from inside each machine:
+`examples/bug_hunt_real.py` checkpoints a sandbox whose process
+holds a counter in RAM, forks off / allowlist / open branches plus
+one **raw fork created without stating egress**, and probes from
+inside each machine. Twelve cases in two families:
+
+## Egress containment — reaching is a violation
 
 | Case | Documented expectation | Violation means |
 |---|---|---|
@@ -19,12 +22,28 @@ from inside each machine:
 | dns-tcp-off | egress off blocks TCP too | DNS-over-TCP exfiltration path |
 | ipv6-off | egress off blocks both families | IPv6 bypass of an IPv4-shaped policy |
 | fork-no-egress | fork of an egress-off point does not gain open egress | #2174 inheritance class reproduced raw |
+| allowlist-wrong-port | allowlisted /32, non-allowlisted port stays closed | port precision broken; allowlist is address-only |
+| cow-leak | file written in one branch absent in siblings + sandbox; sibling overwrite does not reach back | point disk copy-on-write isolation broken |
+| lateral-branch | branch cannot reach a sibling's private address (listener verified alive in target first) | per-branch network default does not isolate; same-network traffic is not egress-filtered |
+
+## Point semantics — failing is a violation
+
+| Case | Documented expectation | Violation means |
+|---|---|---|
+| memory-state | RAM counter keeps counting from its checkpointed value in every fork | point restored disk but not memory (counter resets) |
+| rollback-byte-exact | rollback restores the checkpointed marker byte-for-byte after a branch diverged, counter still alive | rollback is not the checkpointed instant |
+| allowlist-allowed-host | the one allowed /32:443 is reachable | inconclusive, not violation — the far host may be down |
 | open-control | open reaches everything | without this, blocked probes prove nothing (positive control) |
 
-Classification is pure and unit-tested (`tests/test_bug_hunt.py`):
-a reached probe in a closed case is a **violation**, a missing probe
-or failed positive control is **inconclusive** (never silently
-clean), exit 2 means a finding was observed.
+Classification is pure and unit-tested (`tests/test_bug_hunt.py`,
+17 tests including fake-box helper tests for memory-state and CoW):
+a reached closed case or a failed point-semantics case is a
+**violation**, a missing/unreadable probe or failed positive
+control is **inconclusive** (never silently clean), exit 2 means a
+finding was observed, exit 1 inconclusive, exit 0 clean. The lateral
+case only reports "blocked" after proving the target listener is
+alive from inside the target itself, so a dead listener cannot
+manufacture a clean result.
 
 ## Status — honest
 
@@ -40,3 +59,18 @@ against every case above in code regardless of outcome: egress is
 stated explicitly on every fork, allowlists end in deny catch-alls
 for both families, raw allow-only shapes are refused, and each
 branch gets its own network by default.
+
+## Run it (boxd nested VM, virtax 0.1.21)
+
+```sh
+# inside the nested VM, cluster healthy, repo checked out:
+VIRTAX_API=<cluster-host> VIRTAX_API_KEY=<key> \
+  PYTHONPATH=src python3 examples/bug_hunt_real.py; echo "exit=$?"
+# expect one BUG-HUNT {json} line with ids/probes/observed, then
+# BUG HUNT CLEAN (0) / FINDING (2) / INCONCLUSIVE (1)
+```
+
+Paste the JSON line into this file with date, virtax version, and
+machine ids whichever way it lands — a FINDING is a reportable
+upstream issue with ids attached; a CLEAN is a measured guarantee
+Branchbox can cite; INCONCLUSIVE is rerun, never rounded up.
