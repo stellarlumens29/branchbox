@@ -91,7 +91,7 @@ Same surface with `await`. Differences worth knowing:
 | `"open"` | Everything out. |
 | `"allowlist"` + `allow=[...]` | Only the listed CIDRs. Entries: `"203.0.113.0/24"` (port 443), `("10.0.0.0/8", [53, (8000, 8100)])`, or `{"to": cidr, "ports": [...], "protocol": "tcp"\|"udp"}`. Deny rules are rejected here — pass raw rules for those. |
 | `True` / `False` | Raw bool passthrough (`open` / `off`). |
-| raw rule list | Canonicalised as `custom`; every rule needs explicit `action`, `to`, and ports. A list carrying `allow` rules must end with deny catch-alls for both families (allow rules alone do not close egress — measured on a real cluster); deny-only lists stay legal. |
+| raw rule list | Canonicalised as `custom`; every rule needs explicit `action`, `to`, and ports. A list carrying `allow` rules must end with deny catch-alls for both families (virtax egress is documented default-allow: traffic no rule matches leaves, so allow rules alone do not close egress — measured on a real cluster); deny-only lists stay legal. |
 
 Invalid CIDRs, ports outside 1–65535, reversed port ranges, unknown
 protocols/actions/keys, empty rule lists, and allow unions that cover

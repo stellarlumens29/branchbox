@@ -31,8 +31,9 @@ labelled as a gap, not dressed up.
 - **Egress that cannot wear a costume**: canonicalised actions/protocols,
   split catch-all unions rejected across ports/protocols, IPv4-embedded
   IPv6 spaces (mapped + NAT64) rejected, empty/ambiguous rule lists
-  rejected, allowlist ends in deny catch-alls (measured on a real
-  cluster: allow rules alone do not close egress).
+  rejected, allowlist ends in deny catch-alls (virtax egress is
+  documented default-allow — traffic no rule matches leaves —
+  measured on a real cluster; the unclosed shape is refused).
 - **Review completeness**: snapshots fingerprint directories, modes,
   symlinks (never followed) and special files (recorded, never read);
   unhashable same-size files are `unknown`, never `identical`.

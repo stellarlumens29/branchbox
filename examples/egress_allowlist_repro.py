@@ -2,8 +2,10 @@
 
 Measured on a real virtax cluster (0.1.19, re-verified 0.1.21): an
 egress rule list containing only allow rules does NOT close the
-rest — the branch reached non-allowlisted hosts until explicit
-deny catch-alls (0.0.0.0/0 and ::/0, ports 1-65535) were appended.
+rest — virtax egress is documented default-allow ("traffic no rule
+matches leaves"), so this is a footgun, not an upstream bug. The
+branch reached non-allowlisted hosts until explicit deny
+catch-alls (0.0.0.0/0 and ::/0, ports 1-65535) were appended.
 
 This script shows the two rule shapes and that Branchbox refuses
 the dangerous one in code. For the live differential on a real

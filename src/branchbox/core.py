@@ -101,8 +101,10 @@ def _reject_mapped_v4(network, action):
         raise ValueError("egress allow rule covers IPv4-embedded space (::ffff:0:0/96 or 64:ff9b::/96); name the IPv4 range directly")
 
 def _reject_unclosed_allow(rules):
-    # Measured on a real cluster: allow rules alone do NOT close the
-    # rest. A raw list carrying allow rules but no full deny catch-all
+    # virtax egress is documented default-allow ("traffic no rule
+    # matches leaves"), measured on a real cluster: allow rules alone
+    # do NOT close the rest -- a footgun, not an upstream bug. A raw
+    # list carrying allow rules but no full deny catch-all
     # (both families, all ports, both protocols, after the last allow)
     # is open egress wearing an allowlist costume -- same fail-open the
     # empty-list and allowlist-preset guards already refuse. Deny-only
@@ -212,8 +214,9 @@ def normalize_egress(egress="off", allow: Iterable | None = None):
         if not entries:
             raise ValueError("egress='allowlist' needs allow=[cidr, ...]")
         # Measured on a real virtax cluster (boxd nested VM, 24 Dec
-        # 2026): allow rules alone do NOT close the rest — the
-        # allowlist branch reached non-allowlisted hosts too. The
+        # 2026): allow rules alone do NOT close the rest -- virtax
+        # egress is documented default-allow, so the allowlist branch
+        # reached non-allowlisted hosts too. The
         # preset must end with explicit deny catch-alls so only the
         # named ranges/ports leave the branch.
         rules = [_validate_allow_entry(e) for e in entries]

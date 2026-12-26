@@ -30,7 +30,7 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 | Control-API coverage in the fake | 155/155 control RPCs have in-memory fake handlers (`virtax.testing`) | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md) |
 | Unit suite | 216 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
 | Egress actually filters (positive control) | Real cluster with outside NAT: off reached nothing, allowlist reached only the allowed host, open reached everything, `positive_control: true` — virtax 0.1.19, re-verified on 0.1.21 | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
-| Upstream findings | Allow rules alone do not close egress (measured on a real cluster, fixed with deny catch-alls and refused in code); fork/rollback egress non-inheritance (#2174) and gateway-DNS-under-egress-off defended explicitly | [docs/UPSTREAM_FINDINGS.md](docs/UPSTREAM_FINDINGS.md) |
+| Upstream findings | Allow rules alone do not close egress — virtax's documented default-allow semantics ("traffic no rule matches leaves"), a footgun for allowlist builders, measured on a real cluster and refused in code, not an upstream bug; fork/rollback egress non-inheritance (#2174) and gateway-DNS-under-egress-off defended explicitly | [docs/UPSTREAM_FINDINGS.md](docs/UPSTREAM_FINDINGS.md) |
 | Prompt-injection containment | 16/16 runs contained, 64/64 channel attempts blocked against the fake (wire config evaluated; the fake does not enforce policy), plus 8/8 runs / 32/32 channels in real machines on CI | [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
 | Checkpoint / fork speed | Checkpoint mean 0.112 s, fork 1/2/4/8 mean 0.134/0.227/0.434/0.883 s (n=3, boxd host, 16 vCPU; nested-VM 0.1.21 checkpoint mean was 0.314 s) | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
 | Transactional steps | `run_transactional`: checkpoint → commit on exit 0, rewind to the pre-step point on failure/exception, egress preset preserved, never silently widened | [docs/API.md](docs/API.md), `tests/test_transactional.py` |
@@ -207,9 +207,13 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
   nested Ubuntu VM (kernel 7.0 generic; the boxd host kernel lacks
   CONFIG_DUMMY/BPF_JIT) — off branch reached nothing, allowlist
   branch reached only the allowed host, open branch reached
-  everything, positive_control true. That run also caught a real
-  bug: allow rules alone did not close the rest, so the allowlist
-  preset now ends with deny catch-alls. Benchmark on the boxd host:
+  everything, positive_control true. That run also measured
+  virtax's documented default-allow egress semantics the hard way:
+  allow rules alone do not close the rest (traffic no rule matches
+  leaves), so the allowlist preset ends with deny catch-alls and
+  raw allow lists without them are refused in code. That is a
+  documented footgun, not an upstream bug — see
+  [docs/UPSTREAM_FINDINGS.md](docs/UPSTREAM_FINDINGS.md). Benchmark on the boxd host:
   checkpoint mean 0.112 s, fork 1/2/4/8 mean
   0.134/0.227/0.434/0.883 s (n=3). Full proof:
   [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md).

@@ -45,11 +45,15 @@ IP, DNS over UDP to a public resolver.
   `pnt_2b33b8b0b7a4fafab42e`, branches off
   `mch_60616f33e6d728c638e`, allowlist `mch_09e3e27d06222520121d`,
   open `mch_6b75bf13a874e21d4d98`
-- Finding that shaped the code: allow rules alone did not close the
-  rest on a real cluster — the allowlist branch reached
-  non-allowlisted hosts. The Branchbox allowlist preset now ends
-  with explicit deny catch-alls (`0.0.0.0/0`, `::/0`, ports
-  1–65535); with that fix the differential above held exactly.
+- Footgun that shaped the code: allow rules alone did not close
+  the rest on a real cluster — the allowlist branch reached
+  non-allowlisted hosts. That is virtax's documented default-allow
+  semantics ("traffic no rule matches leaves"), not an upstream
+  bug; it is simply easy to build an "allowlist" that is not one.
+  The Branchbox allowlist preset therefore ends with explicit deny
+  catch-alls (`0.0.0.0/0`, `::/0`, ports 1–65535) and raw allow
+  lists without them are refused in code; with the catch-alls the
+  differential above held exactly.
 
 Raw JSON:
 
