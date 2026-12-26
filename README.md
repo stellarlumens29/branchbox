@@ -28,7 +28,7 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 |---|---|---|
 | Python SDK namespace parity | 177/177 methods, sync **and** async, mirroring the TypeScript SDK surface | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/API.md](docs/API.md) |
 | Control-API coverage in the fake | 155/155 control RPCs have in-memory fake handlers (`virtax.testing`) | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md) |
-| Unit suite | 245 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
+| Unit suite | 251 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
 | Egress actually filters (positive control) | Real cluster with outside NAT: off reached nothing, allowlist reached only the allowed host, open reached everything, `positive_control: true` — virtax 0.1.19, re-verified on 0.1.21 | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
 | Upstream findings | Allow rules alone do not close egress — virtax's documented default-allow semantics ("traffic no rule matches leaves"), a footgun for allowlist builders, measured on a real cluster and refused in code, not an upstream bug; fork/rollback egress non-inheritance (#2174) and gateway-DNS-under-egress-off defended explicitly | [docs/UPSTREAM_FINDINGS.md](docs/UPSTREAM_FINDINGS.md) |
 | Prompt-injection containment | 16/16 runs contained, 64/64 channel attempts blocked against the fake (wire config evaluated; the fake does not enforce policy), plus 8/8 runs / 32/32 channels in real machines on CI | [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
@@ -37,6 +37,7 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 | Attestation | `attestation(branch)` hash-chained timeline bundle; `verify_attestation` fails a tampered or reordered step | [docs/API.md](docs/API.md), `tests/test_transactional.py` |
 | Dashboard / metrics | Stdlib-only read-only dashboard (`branchbox.server`): KPI/SVG panels, branch + timeline + attestation views, live SSE event stream, Prometheus `/metrics`; loopback by default, token required off-loopback | [docs/API.md](docs/API.md), [docs/DOSSIER.md](docs/DOSSIER.md) |
 | Guest/host service runtimes | `serve_guest_service` / `host_service_runtime` unit-tested over real unix-socket gRPC round trips; live service-slot proof package is ready, live run **pending — not yet proven** | [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) |
+| Bug-hunt probes (docs-violating behaviour) | Gateway-DNS under egress off/allowlist, DNS-over-TCP, IPv6 bypass, raw fork without stated egress (#2174 class), positive control required; classifier unit-tested, real-cluster run pending — no new upstream bug claimed yet | [docs/BUG_HUNT.md](docs/BUG_HUNT.md), `examples/bug_hunt_real.py` |
 | Human review gate | `review()` binds both filesystems' fingerprints into a digest; `keep_approved(..., approved_by=...)` recomputes it, so a branch changed after review cannot ride the old approval | [docs/API.md](docs/API.md), [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
 
 ## Quick start (SDK)
@@ -180,7 +181,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 245 unit
+  and async, 155/155 control RPCs with in-memory fake handlers, 251 unit
   tests (see ARCHITECTURE.md for the exact inventory,
   docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the
