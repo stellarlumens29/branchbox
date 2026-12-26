@@ -1,4 +1,4 @@
-import importlib.util, pathlib, unittest
+import hashlib, importlib.util, json, pathlib, stat, tempfile, unittest
 spec = importlib.util.spec_from_file_location(
     "bug_hunt_real", pathlib.Path(__file__).parents[1] / "examples" / "bug_hunt_real.py")
 mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
@@ -105,6 +105,41 @@ class HuntHelpers(unittest.TestCase):
         box.fs = {"off": shared, "allowlist": shared, "open": shared}
         self.assertTrue(mod._cow_leak(box, "off", ["allowlist"],
                                       lambda c: _Result("")))
+
+class FileOutputRoute(unittest.TestCase):
+    def summary(self):
+        return {"clean": True, "violations": [], "inconclusive": [],
+                "positive_control": True, "ids": {"sandbox": "mch_x"},
+                "api_key": "should-never-appear",
+                "nested": {"token": "nope", "ok": 1}}
+    def test_redact_drops_credential_keys(self):
+        r = mod.redact_summary(self.summary())
+        self.assertNotIn("api_key", r)
+        self.assertNotIn("token", r["nested"]); self.assertEqual(r["nested"]["ok"], 1)
+        self.assertNotIn("should-never-appear", json.dumps(r))
+    def test_write_result_file_atomic_0600_digest(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = pathlib.Path(d) / "sub" / "result.json"
+            digest = mod.write_result_file(self.summary(), out)
+            data = out.read_bytes()
+            self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+            self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+            self.assertNotIn(b"should-never-appear", data)
+            self.assertTrue(json.loads(data)["clean"])
+            self.assertFalse(out.with_name(out.name + ".tmp").exists())
+    def test_short_status_no_json_no_ids_no_secrets(self):
+        line = mod.short_status(self.summary(), "abc123", "result.json")
+        self.assertTrue(line.startswith("BUG-HUNT-RESULT clean=true"))
+        self.assertIn("sha256=abc123", line)
+        for bad in ("{", "mch_x", "should-never-appear", "api_key"):
+            self.assertNotIn(bad, line)
+    def test_wrapper_never_echoes_env(self):
+        sh = (pathlib.Path(__file__).parents[1] / "examples"
+              / "run_bug_hunt_file.sh").read_text()
+        self.assertIn("set +x", sh); self.assertIn("--quiet", sh)
+        self.assertNotIn("set -x", sh.replace("no set -x", ""))
+        self.assertNotIn("echo $VIRTAX", sh)
+        self.assertNotIn('cat $ENV_FILE', sh)
 
 if __name__ == "__main__":
     unittest.main()

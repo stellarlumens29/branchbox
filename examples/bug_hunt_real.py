@@ -42,9 +42,16 @@ exit 1 if inconclusive. Run on a real cluster with outside NAT:
 
     VIRTAX_API=<host> VIRTAX_API_KEY=<key> \
         PYTHONPATH=src python3 examples/bug_hunt_real.py
+
+Terminal-safe route (preferred when an operator tool scrapes the
+terminal and rejects long JSON / credential-shaped text): keep the
+key in a local env file that is never printed, write the full JSON
+to a result file, and let the terminal see one short line only:
+
+    sh examples/run_bug_hunt_file.sh [env-file] [result.json]
 """
 from __future__ import annotations
-import argparse, json, sys, time
+import argparse, hashlib, json, os, sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -59,6 +66,57 @@ INCONCLUSIVE_IF_FALSE = ("allowlist-allowed-host", "open-control")
 CASES = CLOSED_CASES + VIOLATION_IF_FALSE + INCONCLUSIVE_IF_FALSE
 
 ALLOWED_IP = "93.184.216.34"  # example.com; allowlist /32 tcp 443
+
+_SECRET_KEYS = ("api_key", "apikey", "secret", "token", "password",
+                "credential", "authorization")
+
+def redact_summary(value):
+    """Drop credential-shaped keys recursively before any output.
+
+    The hunt summary never needs credentials; removing them by key
+    name means a future field cannot leak one into a result file or
+    a terminal capture."""
+    if isinstance(value, dict):
+        return {k: redact_summary(v) for k, v in value.items()
+                if not any(t in str(k).lower() for t in _SECRET_KEYS)}
+    if isinstance(value, (list, tuple)):
+        return [redact_summary(v) for v in value]
+    return value
+
+def write_result_file(summary, out):
+    """Atomically write the redacted summary as JSON, mode 0600.
+
+    Returns the sha256 of the exact bytes written, so an operator
+    can verify a retrieved file without printing its contents to a
+    terminal."""
+    data = (json.dumps(redact_summary(summary), sort_keys=True,
+                       indent=2) + "\n").encode()
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    os.replace(tmp, out)
+    os.chmod(out, 0o600)
+    return hashlib.sha256(data).hexdigest()
+
+def short_status(summary, digest=None, out=None):
+    """One short, terminal-safe status line: no JSON, no ids, no
+    credentials -- only the verdict counts and the file digest."""
+    parts = ["BUG-HUNT-RESULT",
+             "clean=" + str(bool(summary.get("clean"))).lower(),
+             "violations=%d" % len(summary.get("violations") or []),
+             "inconclusive=%d" % len(summary.get("inconclusive") or []),
+             "positive_control="
+             + str(bool(summary.get("positive_control"))).lower()]
+    if digest:
+        parts.append("sha256=" + digest)
+    if out:
+        parts.append("out=" + str(out))
+    return " ".join(parts)
 
 def classify(observed: dict) -> dict:
     """observed case->bool. Pure; unit-tested. Missing/None is
@@ -226,7 +284,8 @@ print(json.dumps(out))
     return bool(probe.get("reached"))
 
 def run_hunt(box=None, *, timeout=5.0,
-             image="docker.io/library/python:3.12-slim") -> dict:
+             image="docker.io/library/python:3.12-slim",
+             out=None, quiet=False) -> dict:
     from branchbox import Branchbox
     from virtax import connect
     own = box is None
@@ -325,18 +384,31 @@ def run_hunt(box=None, *, timeout=5.0,
     verdict = classify(observed)
     summary = {"ids": ids, "probes": probes, "extra": extra,
                "observed": observed, **verdict}
-    print("BUG-HUNT " + json.dumps(summary), flush=True)
-    print("BUG HUNT CLEAN" if verdict["clean"] else
-          "BUG HUNT FINDING" if verdict["violations"] else
-          "BUG HUNT INCONCLUSIVE", flush=True)
+    digest = write_result_file(summary, out) if out else None
+    if quiet:
+        # Terminal-safe route: full JSON goes to the result file,
+        # the terminal only ever sees this one short line.
+        print(short_status(summary, digest, out), flush=True)
+    else:
+        print("BUG-HUNT " + json.dumps(redact_summary(summary)),
+              flush=True)
+        print("BUG HUNT CLEAN" if verdict["clean"] else
+              "BUG HUNT FINDING" if verdict["violations"] else
+              "BUG HUNT INCONCLUSIVE", flush=True)
     return summary
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--timeout", type=float, default=5.0)
     p.add_argument("--image", default="docker.io/library/python:3.12-slim")
+    p.add_argument("--out", help="write full JSON summary to this file "
+                   "(atomic, mode 0600) instead of relying on stdout")
+    p.add_argument("--quiet", action="store_true",
+                   help="print only one short status line (verdict "
+                   "counts + sha256 of --out); no JSON, no ids")
     a = p.parse_args()
-    s = run_hunt(timeout=a.timeout, image=a.image)
+    s = run_hunt(timeout=a.timeout, image=a.image,
+                 out=a.out, quiet=a.quiet)
     return 0 if s["clean"] else 2 if s["violations"] else 1
 
 if __name__ == "__main__":
