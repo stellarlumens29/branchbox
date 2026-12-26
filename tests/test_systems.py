@@ -50,3 +50,29 @@ class SystemsDepth2(unittest.TestCase):
         self.assertFalse(p.readiness("no response",True)["ready"])
         self.assertTrue(PostgresBranchPlan.valid_lsn("0/16B3748"))
         self.assertFalse(PostgresBranchPlan.valid_lsn("0/16B3748;DROP"))
+
+class SystemsMax(unittest.TestCase):
+    def test_ebpf_source_actually_compilable_shape(self):
+        from branchbox.systems import verify_ebpf_source, ebpf_loader_plan
+        src=compile_ebpf_egress([("1.1.1.1/32",53,"udp")])
+        self.assertTrue(verify_ebpf_source(src)["passed"])
+        self.assertIn("__u8 proto",src); self.assertIn("bpf_endian.h",src)
+        self.assertTrue(ebpf_loader_plan("eth0"))
+        with self.assertRaises(ValueError): ebpf_loader_plan("eth0;id")
+    def test_postgres_evidence_all_legs_required(self):
+        p=PostgresBranchPlan("prod","feature_x","pnt_1")
+        ok=p.evidence(pg_isready_out="accepting connections",wal_replayed=True,lsn="0/16B3748",select_one=True)
+        self.assertTrue(ok["passed"] and ok["connection_published"])
+        bad=p.evidence(pg_isready_out="accepting connections",wal_replayed=True,lsn="bad",select_one=True)
+        self.assertFalse(bad["passed"] or bad["connection_published"])
+    def test_controllers_reject_nan_and_unknown(self):
+        with self.assertRaises(ValueError): WarmPool(slo_p95_ms=float("nan"))
+        with self.assertRaises(ValueError): WarmPool().plan(1,float("inf"))
+        r=IngressRouter(); r.add("a")
+        with self.assertRaises(ValueError): r.add("a")
+        with self.assertRaises(ValueError): r.complete("missing")
+        with self.assertRaises(ValueError): r.canary("a",10,float("nan"))
+        self.assertEqual(WarmPool().release(object()),"unknown")
+    def test_systems_proof_postgres_valid(self):
+        proof=systems_proof(); self.assertTrue(proof["postgres_valid"])
+        self.assertTrue(proof["postgres_evidence_passed"] and proof["ebpf_source_verified"])

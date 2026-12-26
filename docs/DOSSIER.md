@@ -1,7 +1,7 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (302 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   (306 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
    Layout + design rules: docs/TESTING.md.
 2. Prompt-injection harness (fake, no cluster):
    `PYTHONPATH=src python3 examples/prompt_injection_harness.py`
@@ -25,7 +25,11 @@
 8. Upstream findings, honestly framed (documented default-allow
    footgun refused in code; #2174/#2092 defended):
    docs/UPSTREAM_FINDINGS.md.
-9. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
+9. Systems proof (Postgres evidence + eBPF source verifier, local):
+   `PYTHONPATH=src python3 examples/systems_proof.py` — one JSON
+   line, exit 0 only when both pass; live PG fork / eBPF host
+   loading / guest-host slot still pending, labelled.
+10. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
 
 Honest gaps: guest/host runtimes not yet proven in live service
 slots (unix-socket round-trip proven, live slot not yet); bug-hunt

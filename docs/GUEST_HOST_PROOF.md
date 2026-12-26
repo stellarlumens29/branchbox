@@ -4,8 +4,7 @@ Status: proof package ready and unit-tested; live run pending on a
 cluster whose config declares the two services below. The runtimes
 themselves are unit-tested over real unix-socket gRPC round trips
 (`tests/test_runtime_signin.py`), and the verifier's pass/fail logic
-is unit-tested against a fake client (`tests/test_guest_host_proof.py`,
-32 tests) — this proof is the remaining step: exercising both
+is unit-tested against a fake client (`tests/test_guest_host_proof.py`) — this proof is the remaining step: exercising both
 runtimes inside actual virtax guest/host service slots. Until a run
 below exits 0 on a real cluster, do not claim the live slot works.
 
@@ -151,3 +150,9 @@ settings validation, whois responses, probe script, strict probe
 reply parsing, retry deadline) and the full client verifier against
 a fake client (happy path, each leg failing, cleanup failure
 failing the run, leaked-machine refusal, config errors).
+
+Hardening (26 Dec 2026): host service is threaded (a slow who_is
+cannot block probes), guest event log retains config keys only
+(never values), and the client RPC timeout is floored at 180s so
+it cannot cut the machine-create watch stream mid-boot — the
+exact failure class measured in the bug-hunt runs.

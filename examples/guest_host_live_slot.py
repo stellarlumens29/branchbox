@@ -272,8 +272,11 @@ class EchoContract:
         del self.events[:-self.MAX_EVENTS]
 
     def init(self, *, config, machine, why):
+        # Never retain config values in a long-lived proof service:
+        # keys only, so a secret-shaped config cannot leak via logs.
+        keys = sorted(config) if isinstance(config, dict) else []
         self._record({"init": why, "machine": machine,
-                      "config": config})
+                      "config_keys": keys})
 
     def hook(self, *, moment):
         self._record({"hook": moment})
@@ -300,7 +303,7 @@ def run_guest(argv):
 
 
 def run_host(argv):
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     from virtax.runtime import host_service_runtime
     runtime = host_service_runtime(args=argv)
@@ -318,7 +321,7 @@ def run_host(argv):
         def log_message(self, *args):
             pass
 
-    class Server(HTTPServer):
+    class Server(ThreadingHTTPServer):
         allow_reuse_address = True
         daemon_threads = True
 
@@ -378,7 +381,9 @@ def run_client(client=None, *, env=None, now=time.monotonic,
     try:
         if own_client:
             from virtax import connect
-            client = connect(timeout=settings["rpc_timeout"])
+            # Floor at 180s: machine-create wait is up to 180s and a
+            # shorter per-RPC timeout cuts the watch stream mid-boot.
+            client = connect(timeout=max(180.0, settings["rpc_timeout"]))
 
         # Legs 1-2: both services listed, with the declared shape.
         try:

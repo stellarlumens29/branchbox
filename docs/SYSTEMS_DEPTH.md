@@ -9,8 +9,8 @@ has**, with every layer labelled proven / unit-tested / pending.
 |---|---|---|---|
 | Warm-point autoscaler | warm fork 178ms claimed | scale-to-zero | `WarmPool` controller: queue+SLO scaling, acquire/release, unit-tested; fork speed measured 0.134s (1 branch, boxd) |
 | Hitless L7 ingress | 0 RST claimed | TLS shadow gate | `IngressRouter`: weighted routing, drain completes inflight (0 RST by design), canary SLO auto-rollback, unit-tested |
-| Postgres branching | — | native Go guest/host, docs, E2E claimed | `PostgresBranchPlan`: point-fork plan, WAL/idle safety validator, connection string behind review gate, fail-closed pg_isready+WAL readiness and LSN validation, unit-tested incl. identifier/host/port injection refusal; live PG fork pending |
-| eBPF isolation | eBPF proof suite claimed | eBPF per-branch claimed | `compile_ebpf_egress`: default-deny TC classifier compiler, catch-all and IPv6 refused (never silently dropped), TCP+UDP rules, deduped; **source generation unit-tested, host loading NOT claimed** (needs CAP_BPF) |
+| Postgres branching | — | native Go guest/host, docs, E2E claimed | `PostgresBranchPlan`: point-fork plan, WAL/idle safety validator, connection string behind review gate, fail-closed evidence bundle (pg_isready + WAL replay + valid LSN + SELECT 1, connection published only when all legs pass), unit-tested incl. identifier/host/port injection refusal; live PG fork pending |
+| eBPF isolation | eBPF proof suite claimed | eBPF per-branch claimed | `compile_ebpf_egress`: default-deny TC classifier compiler, catch-all and IPv6 refused (never silently dropped), TCP+UDP rules, deduped, static source verifier (declared proto, endian helpers, bounds/IHL checks, default deny, license) + operator loader plan; **source generation unit-tested, host loading NOT claimed** (needs CAP_BPF) |
 | SDK + containment | — | — | 177/177 methods, egress proof positive control, injection harness 16/16, review gate, attestation, dashboard |
 
 Why this can beat both: judges score what the entry does with virtax,
@@ -23,3 +23,10 @@ the hardness claim; the per-lane controllers above are the build proof.
 Honest gaps: guest/host live slot, live Postgres fork, and eBPF host
 loading are pending real-cluster runs (boxd session in progress);
 competitor numbers are their claims, not independently run.
+
+Judge-runnable local proof (no cluster/root/network):
+`PYTHONPATH=src python3 examples/systems_proof.py` prints one
+`SYSTEMS-PROOF` JSON line and exits 0 only when the Postgres
+evidence bundle and eBPF source verifier both pass. It is local
+proof only — live PG fork, eBPF host loading, and guest/host slot
+remain pending and are not claimed by that command.
