@@ -11,6 +11,7 @@ labelled as a gap, not dressed up.
 | vxpg (branchable, scale-to-zero PostgreSQL) | A real product shape on virtax points: branch a database, hibernate it to zero, pin points for warm starts. Claimed end-to-end. | Product focus: one workload, done end to end, with the pin/hibernate primitives used as the core loop. |
 | Patched virtax-vmm entry | Work inside the hypervisor itself. | Platform depth: changes the layer everyone else builds on. |
 | virtax source changes (OoJae) | Upstream-level fixes/features. | Direct upstream value; reviewers can merge it. |
+| Same-name transactional sandbox (gyubinh001/branchbox, 26 Dec) | Transactional `run` with rewind, fork/snapshot/sleep/wake, HTTP API + dashboard + Prometheus metrics, 16 tests, on the official Python SDK. | Product surface: dashboard/metrics/HTTP API we do not ship; sleep/wake as first-class CLI. |
 | Official virtax Python SDK (PyPI, from 0.1.19) | The SDK gap Branchbox originally filled is now filled officially. | Canonical, versioned with the cluster, maintained upstream. |
 | **Branchbox (this repo)** | Forkable AI-agent sandboxes: checkpoint a running sandbox, fork parallel attempts with per-branch egress, diff, human review gate, keep/rollback — plus a full Python SDK surface (177/177 methods sync+async) built before the official one landed. | Agent-workflow layer: containment + review, not a single workload and not the hypervisor. |
 
@@ -40,6 +41,15 @@ labelled as a gap, not dressed up.
   marker re-verification before any keep/discard from state.
 - **CI**: unit workflow on push/PR (Python 3.10–3.13) next to the manual
   real-cluster workflows.
+
+- **Transactional steps + attestation** (26 Dec, parity+): 
+  `run_transactional()` checkpoint->run->commit|rewind sync+async,
+  egress preset preserved on rewind, timeline recorded either way;
+  `attestation()` hash-chains the timeline into a verifiable evidence
+  bundle. This repo predates the same-name entry (21 Dec vs 26 Dec)
+  and differentiates on containment evidence -- SDK surface, egress
+  proof with positive control, prompt-injection harness, review gate
+  -- not on dashboard surface.
 
 ## Gaps we did not close (named, not hidden)
 

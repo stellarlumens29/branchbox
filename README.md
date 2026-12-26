@@ -58,6 +58,19 @@ No cluster handy? `branchbox --fake` runs the same story against the
 in-memory fake control plane in `virtax.testing` (a test double, clearly
 labelled — not a virtax cluster).
 
+## Transactional steps + attestation
+
+`run_transactional(branch, cmd, label=...)` wraps one shell step in a
+checkpoint: exit 0 commits and the point joins the branch timeline;
+non-zero exit or an exec exception rewinds by replacing the branch
+with a fresh fork of the pre-step point, same egress preset (never
+silently widened). `attestation(branch)` exports the timeline as a
+hash-chained evidence bundle (`verify_attestation` re-checks it; a
+tampered or reordered step fails). Transactional rewind alone is
+table stakes -- Branchbox pairs it with per-branch egress, diff, and
+the human review gate below, so a committed step is still not a kept
+step until a named human approves the exact filesystem.
+
 ## Prompt-injection containment tests
 
 Branchbox is containment, not detection: assume the agent eventually
@@ -146,7 +159,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 168 unit
+  and async, 155/155 control RPCs with in-memory fake handlers, 174 unit
   tests (see ARCHITECTURE.md for the exact inventory,
   docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the

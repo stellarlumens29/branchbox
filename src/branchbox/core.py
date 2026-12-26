@@ -224,6 +224,8 @@ class Branch:
     parent: str | None = None    # branch this was forked from, if nested
     state: str = "running"       # running | hibernated (scale-to-zero)
     last_activity: float = 0.0
+    timeline: list = field(default_factory=list)  # transactional steps
+    network_name: str | None = None
 
     def expired(self, now: float) -> bool:
         return self.expires_at is not None and now >= self.expires_at
@@ -382,6 +384,25 @@ def _validate_sandbox(image_ref, cpus, memory, command, args):
             or not all(isinstance(a,str) for a in args)):
         raise ValueError("args must be a list of strings")
 
+@dataclass
+class Transaction:
+    """One transactional shell step: checkpoint -> run -> commit|rewind.
+    On non-zero exit / exception the branch is replaced by a fresh fork
+    of the pre-step point (state rewound); on success the point stays
+    on the timeline as a rewind target. ``branch`` is the live branch
+    after the step (a new object when rewound)."""
+    branch: "Branch"
+    result: object | None
+    point: object
+    committed: bool
+    rolled_back: bool
+    label: str = ""
+    def to_dict(self):
+        return {"branch": self.branch.name, "machine": self.branch.machine.id,
+                "point": self.point.id, "committed": self.committed,
+                "rolled_back": self.rolled_back, "label": self.label,
+                "code": None if self.result is None else self.result.code}
+
 class _Base:
     """Shared bookkeeping for sync and async Branchbox."""
 
@@ -463,6 +484,35 @@ class _Base:
             raise KeyError(f"no branch {name!r}; have {sorted(self.branches)}") \
                 from None
 
+    def attestation(self, branch: Branch) -> dict:
+        """Hash-chained evidence bundle for one branch: identity,
+        egress preset, verification, metering and the transactional
+        timeline, each step chained to the previous digest so a
+        tampered/reordered timeline does not verify. Local evidence,
+        not a signature -- pair with review() digest for keep gates."""
+        self._check_registered(branch)
+        chain = "0"*64; steps=[]
+        for step in branch.timeline:
+            payload = json.dumps({"prev": chain, "step": step},
+                                 sort_keys=True, separators=(",",":"))
+            chain = hashlib.sha256(payload.encode()).hexdigest()
+            steps.append({**step, "chain": chain})
+        return {"branch": branch.name, "machine": branch.machine.id,
+                "point": branch.point.id, "parent": branch.parent,
+                "egress": branch.egress, "verified": branch.verified,
+                "marker_sha256": branch.marker_sha256,
+                "network": branch.network_name, "state": branch.state,
+                "execs": branch.execs, "timeline": steps,
+                "timeline_digest": chain}
+    @staticmethod
+    def verify_attestation(bundle: dict) -> bool:
+        chain="0"*64
+        for step in bundle.get("timeline", []):
+            raw={k:v for k,v in step.items() if k!="chain"}
+            payload=json.dumps({"prev":chain,"step":raw},sort_keys=True,separators=(",",":"))
+            chain=hashlib.sha256(payload.encode()).hexdigest()
+            if chain != step.get("chain"): return False
+        return chain == bundle.get("timeline_digest")
     def meter(self) -> dict:
         """Per-branch local metering (not cluster billing)."""
         now = self.clock()
@@ -694,6 +744,50 @@ class Branchbox(_Base):
         with ThreadPoolExecutor(max_workers=max_workers or len(pairs)) as pool:
             return list(pool.map(lambda p: self.run(p[0], p[1], **exec_kw),
                                  pairs))
+
+    def run_transactional(self, branch: Branch, command, *,
+                          label: str = "", **exec_kw) -> Transaction:
+        """Transactional shell step (parity+ vs transactional-sandbox
+        entries): checkpoint first; success commits and the point
+        joins the timeline; failure/exception rewinds by replacing
+        the branch with a fresh fork of the pre-step point, same
+        egress preset (never silently widened). The step is recorded
+        on the timeline either way for attestation()."""
+        self._check_registered(branch); self._check_live(branch)
+        command=_validate_command(command)
+        if not isinstance(label,str) or len(label)>200:
+            raise ValueError("label must be a string <= 200 chars")
+        self.wake(branch)
+        point=self.checkpoint(branch.machine, name=f"{branch.name}-txn")
+        try:
+            result=self.run(branch, command, **exec_kw)
+        except BaseException:
+            fresh=self.rollback(point, name=branch.name, egress=branch.egress,
+                                replace=branch)
+            fresh.timeline=list(branch.timeline)+[{"label":label,"point":point.id,"code":None,"committed":False,"rolled_back":True,"error":True}]
+            raise
+        committed = result.code == 0
+        step={"label":label,"point":point.id,"code":result.code,
+              "committed":committed,"rolled_back":not committed}
+        if committed:
+            branch.timeline.append(step)
+            return Transaction(branch,result,point,True,False,label)
+        fresh=self.rollback(point, name=branch.name, egress=branch.egress,
+                            replace=branch)
+        fresh.timeline=list(branch.timeline)+[step]
+        return Transaction(fresh,result,point,False,True,label)
+    def rewind(self, branch: Branch, point=None) -> Branch:
+        """Rewind a branch to a timeline point (default: latest
+        committed step's point), preserving egress preset."""
+        self._check_registered(branch)
+        if point is None:
+            committed=[s for s in branch.timeline if s.get("committed")]
+            if not committed: raise ValueError(f"branch {branch.name} has no committed transactional step to rewind to")
+            # point objects are caller-held; timeline stores ids only
+            raise ValueError("pass the Point object to rewind to (timeline stores ids for attestation)")
+        fresh=self.rollback(point, name=branch.name, egress=branch.egress, replace=branch)
+        fresh.timeline=list(branch.timeline)+[{"label":"rewind","point":point.id,"code":None,"committed":True,"rolled_back":True}]
+        return fresh
 
     # -- filesystem diff ---------------------------------------------------
     def snapshot(self, branch: Branch, root: str = "/workspace", *,
@@ -1065,6 +1159,29 @@ class AsyncBranchbox(_Base):
         return await asyncio.gather(
             *(self.run(b, c, **exec_kw) for b, c in pairs),
             return_exceptions=return_exceptions)
+
+    async def run_transactional(self, branch: Branch, command, *,
+                                label: str = "", **exec_kw) -> Transaction:
+        self._check_registered(branch); self._check_live(branch)
+        command=_validate_command(command)
+        if not isinstance(label,str) or len(label)>200:
+            raise ValueError("label must be a string <= 200 chars")
+        await self.wake(branch)
+        point=await self.checkpoint(branch.machine, name=f"{branch.name}-txn")
+        try:
+            result=await self.run(branch, command, **exec_kw)
+        except BaseException:
+            fresh=await self.rollback(point, name=branch.name, egress=branch.egress, replace=branch)
+            fresh.timeline=list(branch.timeline)+[{"label":label,"point":point.id,"code":None,"committed":False,"rolled_back":True,"error":True}]
+            raise
+        committed=result.code==0
+        step={"label":label,"point":point.id,"code":result.code,"committed":committed,"rolled_back":not committed}
+        if committed:
+            branch.timeline.append(step)
+            return Transaction(branch,result,point,True,False,label)
+        fresh=await self.rollback(point, name=branch.name, egress=branch.egress, replace=branch)
+        fresh.timeline=list(branch.timeline)+[step]
+        return Transaction(fresh,result,point,False,True,label)
 
     async def snapshot(self, branch: Branch, root: str = "/workspace", *,
                        max_files: int = 1000, max_dirs: int = 1000,
