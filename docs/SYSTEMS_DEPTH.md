@@ -9,8 +9,8 @@ has**, with every layer labelled proven / unit-tested / pending.
 |---|---|---|---|
 | Warm-point autoscaler | warm fork 178ms claimed | scale-to-zero | `WarmPool` controller: queue+SLO scaling, acquire/release, unit-tested; fork speed measured 0.134s (1 branch, boxd) |
 | Hitless L7 ingress | 0 RST claimed | TLS shadow gate | `IngressRouter`: weighted routing, drain completes inflight (0 RST by design), canary SLO auto-rollback, unit-tested |
-| Postgres branching | — | native Go guest/host, docs, E2E claimed | `PostgresBranchPlan`: point-fork plan, WAL/idle safety validator, connection string behind review gate, unit-tested; live PG fork pending |
-| eBPF isolation | eBPF proof suite claimed | eBPF per-branch claimed | `compile_ebpf_egress`: default-deny TC classifier compiler, catch-all refused; **source generation unit-tested, host loading NOT claimed** (needs CAP_BPF) |
+| Postgres branching | — | native Go guest/host, docs, E2E claimed | `PostgresBranchPlan`: point-fork plan, WAL/idle safety validator, connection string behind review gate, unit-tested incl. identifier/host/port injection refusal; live PG fork pending |
+| eBPF isolation | eBPF proof suite claimed | eBPF per-branch claimed | `compile_ebpf_egress`: default-deny TC classifier compiler, catch-all and IPv6 refused (never silently dropped), rules deduped; **source generation unit-tested, host loading NOT claimed** (needs CAP_BPF) |
 | SDK + containment | — | — | 177/177 methods, egress proof positive control, injection harness 16/16, review gate, attestation, dashboard |
 
 Why this can beat both: judges score what the entry does with virtax,

@@ -10,7 +10,8 @@ branching is a plan + safety validator over point forks, not a
 reimplementation of PostgreSQL storage.
 """
 from __future__ import annotations
-import hashlib, ipaddress, json
+import hashlib, ipaddress, json, re
+from urllib.parse import quote
 from dataclasses import dataclass, field
 
 # --- Warm-pool autoscaler (sluice-class: warm point CoW) ---
@@ -34,7 +35,7 @@ class WarmPool:
         b = self.warm.pop(); self.active.append(b); return b
     def release(self, b, *, healthy: bool = True):
         if b in self.active: self.active.remove(b)
-        if healthy and len(self.warm) < self.target_warm: self.warm.append(b)
+        if healthy and b not in self.warm and len(self.warm) < self.target_warm: self.warm.append(b)
         return "warm" if healthy and b in self.warm else "discard"
 
 # --- Hitless ingress drain (sluice-class L7) ---
@@ -57,7 +58,7 @@ class IngressRouter:
         for e in live:
             if slot < e.weight: e.inflight += 1; return e.name
             slot -= e.weight
-        return live[-1].name
+        live[-1].inflight += 1; return live[-1].name
     def complete(self, name):
         e = self.endpoints[name]; e.inflight = max(0, e.inflight - 1)
         if e.state == "draining" and e.inflight == 0: e.state = "drained"
@@ -83,10 +84,18 @@ class PostgresBranchPlan:
         if not self.point_id: errs.append("checkpoint point required before fork")
         if self.source == self.branch: errs.append("branch must differ from source")
         if self.scale_to_zero_idle_s < 30: errs.append("idle window too short: WAL checkpoint risk")
+        for label, value in (("source", self.source), ("branch", self.branch)):
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", value or ""):
+                errs.append(f"{label} must be a plain Postgres identifier")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", self.point_id or ""):
+            errs.append("point_id has unsafe characters")
         return errs
     def connection_string(self, host: str, port: int = 5432) -> str:
         if self.validate(): raise ValueError("; ".join(self.validate()))
-        return f"postgresql://postgres@{host}:{port}/{self.branch}?sslmode=require"
+        if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host or "") or ".." in host:
+            raise ValueError("host must be a plain hostname")
+        if not 1 <= port <= 65535: raise ValueError("port")
+        return f"postgresql://postgres@{host}:{port}/{quote(self.branch, safe='')}?sslmode=require"
     def steps(self) -> list[str]:
         return ["checkpoint source machine (point with memory)",
                 "fork branch from point on isolated network",
@@ -103,9 +112,11 @@ def compile_ebpf_egress(allow: list[tuple[str, int]]) -> str:
     rules = []
     for cidr, port in allow:
         net = ipaddress.ip_network(cidr, strict=False)
+        if net.version != 4: raise ValueError("IPv6 allow rules refused: compiler is IPv4-only, never silently dropped")
         if net.prefixlen == 0: raise ValueError("catch-all allow refused")
         if not 1 <= port <= 65535: raise ValueError("port")
-        rules.append((str(net.network_address), net.prefixlen, port))
+        rule=(str(net.network_address), net.prefixlen, port)
+        if rule not in rules: rules.append(rule)
     body = "\n".join(
         f'    if ((iph->daddr & htonl(0x{(0xffffffff << (32-p)) & 0xffffffff:08x}u)) '
         f'== htonl(0x{int(ipaddress.IPv4Address(a)):08x}u) && dport == htons({port})) return TC_ACT_OK;'

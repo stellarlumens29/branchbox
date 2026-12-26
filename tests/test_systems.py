@@ -20,3 +20,20 @@ class T(unittest.TestCase):
         with self.assertRaises(ValueError): compile_ebpf_egress([("0.0.0.0/0",443)])
     def test_proof(self): self.assertTrue(systems_proof()["ebpf_default_deny"])
 if __name__=="__main__": unittest.main()
+
+
+class TestSystemsHardening(unittest.TestCase):
+    def test_ebpf_ipv6_refused_not_dropped(self):
+        with self.assertRaises(ValueError): compile_ebpf_egress([("2606:2800::/32",443)])
+    def test_ebpf_dedupes_rules(self):
+        src=compile_ebpf_egress([("93.184.216.0/24",443),("93.184.216.0/24",443)])
+        self.assertEqual(src.count("TC_ACT_OK;"),1)
+    def test_postgres_rejects_injection(self):
+        self.assertTrue(PostgresBranchPlan("prod","x;DROP TABLE y","pnt_1").validate())
+        with self.assertRaises(ValueError):
+            PostgresBranchPlan("prod","feature_x","pnt_1").connection_string("evil/host")
+        with self.assertRaises(ValueError):
+            PostgresBranchPlan("prod","feature_x","pnt_1").connection_string("db.internal",70000)
+    def test_warmpool_release_no_duplicate(self):
+        pool=WarmPool(target_warm=2); pool.warm=["a"]; pool.active=["a"]
+        pool.release("a"); self.assertEqual(pool.warm,["a"])

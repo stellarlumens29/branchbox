@@ -28,7 +28,7 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 |---|---|---|
 | Python SDK namespace parity | 177/177 methods, sync **and** async, mirroring the TypeScript SDK surface | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/API.md](docs/API.md) |
 | Control-API coverage in the fake | 155/155 control RPCs have in-memory fake handlers (`virtax.testing`) | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md) |
-| Unit suite | 270 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
+| Unit suite | 277 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
 | Egress actually filters (positive control) | Real cluster with outside NAT: off reached nothing, allowlist reached only the allowed host, open reached everything, `positive_control: true` — virtax 0.1.19, re-verified on 0.1.21 | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
 | Upstream findings | Allow rules alone do not close egress — virtax's documented default-allow semantics ("traffic no rule matches leaves"), a footgun for allowlist builders, measured on a real cluster and refused in code, not an upstream bug; fork/rollback egress non-inheritance (#2174) and gateway-DNS-under-egress-off defended explicitly | [docs/UPSTREAM_FINDINGS.md](docs/UPSTREAM_FINDINGS.md) |
 | Prompt-injection containment | 16/16 runs contained, 64/64 channel attempts blocked against the fake (wire config evaluated; the fake does not enforce policy), plus 8/8 runs / 32/32 channels in real machines on CI | [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
@@ -38,7 +38,20 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 | Dashboard / metrics | Stdlib-only read-only dashboard (`branchbox.server`): KPI/SVG panels, branch + timeline + attestation views, live SSE event stream, Prometheus `/metrics`; loopback by default, token required off-loopback | [docs/API.md](docs/API.md), [docs/DOSSIER.md](docs/DOSSIER.md) |
 | Guest/host service runtimes | `serve_guest_service` / `host_service_runtime` unit-tested over real unix-socket gRPC round trips; live service-slot proof package is ready, live run **pending — not yet proven** | [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) |
 | Bug-hunt probes (docs-violating behaviour) | 12 cases: gateway-DNS under egress off/allowlist, DNS-over-TCP, IPv6 bypass, raw fork without stated egress (#2174 class), allowlist port precision, branch CoW leak, lateral branch reach, memory-state continuity across forks, rollback byte-exact, allowed-host + open positive controls; classifier and helpers unit-tested, real-cluster run pending — no new upstream bug claimed yet | [docs/BUG_HUNT.md](docs/BUG_HUNT.md), `examples/bug_hunt_real.py` |
+| Systems depth (one point primitive, three lanes) | Warm-pool autoscaler (queue+SLO), hitless ingress drain + canary SLO rollback, Postgres branch plan with WAL/idle + identifier/host injection validation, eBPF default-deny TC compiler (catch-all and IPv6 refused, never silently dropped) — controllers unit-tested; live PG fork and eBPF host loading pending, not claimed | [docs/SYSTEMS_DEPTH.md](docs/SYSTEMS_DEPTH.md), `tests/test_systems.py` |
+| Installable distribution | `pip install branchbox` 0.2.0 on PyPI, Trusted Publishing + provenance, Apache-2.0 LICENSE detected by GitHub | https://pypi.org/project/branchbox/ |
 | Human review gate | `review()` binds both filesystems' fingerprints into a digest; `keep_approved(..., approved_by=...)` recomputes it, so a branch changed after review cannot ride the old approval | [docs/API.md](docs/API.md), [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
+
+## Judge path (5 minutes)
+
+1. `pip install branchbox` then `branchbox --fake` — the full
+   checkpoint/fork/run/diff/keep story against the labelled fake.
+2. [docs/DOSSIER.md](docs/DOSSIER.md) — claim-by-claim evidence index.
+3. [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) — real-cluster egress
+   positive control + benchmark numbers (0.1.19 and 0.1.21).
+4. [docs/SYSTEMS_DEPTH.md](docs/SYSTEMS_DEPTH.md) — warm pool,
+   ingress drain, Postgres branching, eBPF compiler, honest gaps.
+5. `PYTHONPATH=src python3 -m unittest discover -s tests` — 277 tests.
 
 ## Quick start (SDK)
 
@@ -181,7 +194,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 270 unit
+  and async, 155/155 control RPCs with in-memory fake handlers, 277 unit
   tests (see ARCHITECTURE.md for the exact inventory,
   docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the
@@ -224,8 +237,9 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
   checkpoint mean 0.314 s, fork 1/2/4/8 mean
   0.127/0.212/0.656/1.783 s (n=3). Details in
   [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md).
-- Not yet published to PyPI; install from the repo or a locally built
-  wheel for now.
+- **Published to PyPI** (26 Dec 2026): `pip install branchbox`
+  (0.2.0, https://pypi.org/project/branchbox/), via PyPI Trusted
+  Publishing from GitHub Actions with provenance.
 
 ## License
 
