@@ -161,3 +161,8 @@ class ConclusiveTimeout(unittest.TestCase):
         with self.assertRaises(OSError):
             mod.preflight("127.0.0.1:1", timeout=2)
         self.assertLess(time.monotonic() - t, 5)
+
+class BugHuntBoxdLessons(unittest.TestCase):
+    def test_absolute_python_and_memory(self):
+        self.assertEqual(mod.PYTHON,"/usr/local/bin/python3")
+        self.assertGreaterEqual(mod.MEMORY_BYTES,4*1024**3)

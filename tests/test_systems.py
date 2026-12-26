@@ -37,3 +37,16 @@ class TestSystemsHardening(unittest.TestCase):
     def test_warmpool_release_no_duplicate(self):
         pool=WarmPool(target_warm=2); pool.warm=["a"]; pool.active=["a"]
         pool.release("a"); self.assertEqual(pool.warm,["a"])
+
+class SystemsDepth2(unittest.TestCase):
+    def test_ebpf_udp_and_bad_proto(self):
+        src=compile_ebpf_egress([("1.1.1.1/32",53,"udp"),("93.184.216.34/32",443)])
+        self.assertIn("proto == 17",src); self.assertIn("proto == 6",src)
+        with self.assertRaises(ValueError): compile_ebpf_egress([("1.1.1.1/32",53,"icmp")])
+    def test_postgres_readiness_fail_closed(self):
+        p=PostgresBranchPlan("prod","feat","pnt_1")
+        self.assertTrue(p.readiness("host:5432 - accepting connections",True)["ready"])
+        self.assertFalse(p.readiness("accepting connections",False)["ready"])
+        self.assertFalse(p.readiness("no response",True)["ready"])
+        self.assertTrue(PostgresBranchPlan.valid_lsn("0/16B3748"))
+        self.assertFalse(PostgresBranchPlan.valid_lsn("0/16B3748;DROP"))

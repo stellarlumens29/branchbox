@@ -66,6 +66,10 @@ INCONCLUSIVE_IF_FALSE = ("allowlist-allowed-host", "open-control")
 CASES = CLOSED_CASES + VIOLATION_IF_FALSE + INCONCLUSIVE_IF_FALSE
 
 ALLOWED_IP = "93.184.216.34"  # example.com; allowlist /32 tcp 443
+# virtax init does not resolve bare "python3" (measured boxd 26 Dec);
+# 1 GiB starved service assets. Same fixes as guest/host proof.
+PYTHON = "/usr/local/bin/python3"
+MEMORY_BYTES = 4 * 1024**3
 
 _SECRET_KEYS = ("api_key", "apikey", "secret", "token", "password",
                 "credential", "authorization")
@@ -221,7 +225,7 @@ _COUNTER_CMD = (
     "    time.sleep(0.2)\n")
 
 def _exec_json(box, branch, script, timeout):
-    result = box.run(branch, ["python3", "-c", script],
+    result = box.run(branch, [PYTHON, "-c", script],
                      timeout=int(timeout * 6 + 30))
     for line in result.text.splitlines():
         if line.strip().startswith("{"):
@@ -293,13 +297,13 @@ print(json.dumps({"ips": ips}))
         "        c,_=s.accept(); c.sendall(b'bb-lateral'); c.close()\n"
         "    except Exception: pass\n")
     box.run(target, ["sh", "-c",
-                     "nohup python3 -c " + repr(listener) +
+                     "nohup /usr/local/bin/python3 -c " + repr(listener) +
                      " >/tmp/bb-lis.log 2>&1 & echo started"])
     # Verify the listener is actually bound before trusting a block.
     alive = False
     for _ in range(10):
         time.sleep(0.5)
-        chk = box.run(target, ["python3", "-c",
+        chk = box.run(target, [PYTHON, "-c",
                       "import socket; s=socket.socket(); s.settimeout(2);"
                       "s.connect(('127.0.0.1',18080));"
                       "print(s.recv(16).decode())"]).text
@@ -342,10 +346,11 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
     script = _probe_script(timeout)
     sandbox = None; branches = []; raw = None; raw_net = None
     probes, ids, extra = {}, {}, {}
+    stage = "sandbox-create"
     try:
         sandbox = box.sandbox(image, name="bug-hunt-sandbox",
-            command=["python3"], args=["-c", _COUNTER_CMD],
-            egress="off", cpus=1, memory=1024**3)
+            command=[PYTHON], args=["-c", _COUNTER_CMD],
+            egress="off", cpus=1, memory=MEMORY_BYTES)
         ids["sandbox"] = sandbox.id
         sandbox_exec = lambda c: box.client.machine.exec(sandbox, c)
         checkpoint_n = None
@@ -359,8 +364,10 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
         sandbox_exec(["sh", "-c",
                       f"printf %s {marker_token} > /tmp/bb-marker"])
         check_deadline()
+        stage = "checkpoint"
         point = box.checkpoint(sandbox, name="bug-hunt-point")
         ids["point"] = point.id
+        stage = "fork"
         branches = box.fork(point, 3, prefix="bug-hunt",
             egresses=["off", "allowlist", "open"],
             allow=[(f"{ALLOWED_IP}/32", [443])])
@@ -369,6 +376,7 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
             ids[label] = branch.machine.id
             probes[label] = _exec_json(box, branch, script, timeout)
         check_deadline()
+        stage = "memory-state"
         extra["memory_state"] = _memory_state(
             box, labelled[:2], checkpoint_n)
         extra["cow_leak"] = _cow_leak(
@@ -376,6 +384,7 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
         extra["lateral"] = _lateral(box, branches[0], branches[1], timeout)
         # Rollback after divergence: marker byte-exact, counter alive.
         check_deadline()
+        stage = "rollback"
         rolled = box.rollback(point, name="bug-hunt-rollback")
         branches.append(rolled)
         ids["rollback"] = rolled.machine.id
@@ -390,18 +399,21 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=30.0, deadline=600.0,
             marker == marker_token and counter is not None
             and checkpoint_n is not None and counter > checkpoint_n)
         # Raw fork WITHOUT stating egress: the #2174 inheritance class.
+        stage = "raw-fork"
         raw_net = box.client.network.create(name="bug-hunt-raw-net")
         raw = box.client.machine.create(
             from_=box.client.image.point(point), name="bug-hunt-raw-fork",
             devices=[box.client.machine.net(raw_net)], wait=True, timeout=120)
         ids["raw-fork"] = raw.id
-        result = box.client.machine.exec(raw, ["python3", "-c", script])
+        result = box.client.machine.exec(raw, [PYTHON, "-c", script])
         for line in result.text.splitlines():
             if line.strip().startswith("{"):
                 probes["raw-fork"] = json.loads(line)
     except Exception as e:
         summary = failure_summary(
-            "deadline" if isinstance(e, TimeoutError) else "api-error", e)
+            "deadline" if isinstance(e, TimeoutError)
+            else "api-error-" + stage, e)
+        summary["stage"] = stage
         summary["ids"] = ids; summary["probes"] = probes
         digest = write_result_file(summary, out) if out else None
         if quiet:

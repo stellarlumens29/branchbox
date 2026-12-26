@@ -103,3 +103,5 @@ the printed sha256 matches the file bytes exactly -- retrieve the
 file, verify the digest, then paste the JSON here. Log output
 goes to `bug-hunt-result.json.log`, also never printed. Same
 flags work directly: `bug_hunt_real.py --out result.json --quiet`.
+
+26 Dec api-error lesson: sandbox used relative `python3` + 1 GiB (same root causes measured in guest/host proof). Fixed: absolute `/usr/local/bin/python3` everywhere in-machine, 4 GiB, and failures now report `reason=api-error-<stage>` (sandbox-create/checkpoint/fork/memory-state/rollback/raw-fork) so the next live run is conclusive about where it broke.
