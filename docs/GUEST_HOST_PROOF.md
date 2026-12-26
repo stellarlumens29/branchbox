@@ -19,9 +19,8 @@ operator-run verifier.
    26 Dec 2026 boxd run failed `guest_echo`/`host_probe`:
 
 ```sh
-docker build -f examples/Dockerfile.guest-host-proof \
-  -t <registry>/branchbox-proof:4 .
-docker push <registry>/branchbox-proof:4
+sh examples/push_proof_image.sh <registry>/branchbox-proof:5
+# must print: PROOF-IMAGE-RESULT ... manifest=ok digest=sha256:... tags=ok
 ```
 
    The image carries the repo at `/opt/branchbox` (layout
@@ -32,8 +31,16 @@ docker push <registry>/branchbox-proof:4
    the vendor dir with the site module disabled (`python3 -S`).
    Bump the tag on every rebuild: the worker keeps a host service
    it finds matching its configuration, so a same-tag rebuild may
-   never restart it. The service command is the image-root
-   launcher `/branchbox-service`, never python + an absolute
+   never restart it. The push script is fail-closed: single
+   platform, no provenance/SBOM attestation index (one plain
+   manifest per tag), then it reads the registry manifest
+   endpoint for the exact tag and requires HTTP 200, a
+   `Docker-Content-Digest`, and the tag in `tags/list` -- a
+   tags list alone never proved a manifest exists. Do not
+   touch `cluster.toml` or restart until it prints
+   `manifest=ok`; `manifest=missing` names the failing stage
+   (build / push / manifest / manifest-auth / tags). The service
+   command is the image-root launcher `/branchbox-service`, never python + an absolute
    script path -- see the no-chroot diagnosis below.
    Use it for both services in step 2 and as
    `BRANCHBOX_PROOF_IMAGE` in step 3. The client leg needs the
@@ -45,14 +52,14 @@ docker push <registry>/branchbox-proof:4
 ```toml
 [[cluster.guest_services]]
 name = "branchbox-echo"
-image = "<registry>/branchbox-proof:4"
+image = "<registry>/branchbox-proof:5"
 command = ["/branchbox-service", "guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 
 [[cluster.host_services]]
 name = "branchbox-whois"
 at = "10.64.0.10"
-image = "<registry>/branchbox-proof:4"
+image = "<registry>/branchbox-proof:5"
 command = ["/branchbox-service", "host"]
 ```
 
@@ -212,8 +219,9 @@ cannot find exits 127 with the reason on stderr (host log:
 worker). The host bind also no longer falls back to 0.0.0.0:
 the contract is listen at the service address and nowhere else,
 and a wildcard bind would expose `/whois` on worker interfaces.
-Live re-run must rebuild/push tag `:4`, apply it in
-`cluster.toml`, and restart via `up` before the client leg.
+Live re-run must rebuild/push the current tag (`:5`, see
+manifest-missing diagnosis below), apply it in `cluster.toml`,
+and restart via `up` before the client leg.
 
 Still-refused diagnosis (27 Dec 2026, launcher tag `:2` run): both
 legs refused again. The first launcher fixed the script path but
@@ -245,10 +253,10 @@ root and loader actually ran. Tag bumped `:2` -> `:3` on purpose:
 the worker keeps a host service whose image/command/config match
 its configuration, so reusing `:2` could keep the old process and
 files and refuse identically. Live re-run must rebuild/push
-`:4`, apply it in `cluster.toml` for both services and
-`BRANCHBOX_PROOF_IMAGE`, restart via `up`, then run the client
-leg; if a leg still refuses, read the startup line in the host
-log before changing anything else.
+the current tag (`:5`), apply it in `cluster.toml` for both
+services and `BRANCHBOX_PROOF_IMAGE`, restart via `up`, then
+run the client leg; if a leg still refuses, read the startup
+line in the host log before changing anything else.
 
 Missing-grpcio diagnosis (27 Dec 2026): a slot run reported the
 grpcio dependency missing even though the proof image pip-installed
@@ -268,7 +276,30 @@ stays as a belt, never the only copy); the build check imports with
 image whose deps are not vendored cannot build. The launcher startup
 line now also prints `pythonpath=`, so the host log shows the exact
 search path a refused leg ran with. Tag bumped `:3` -> `:4` on
-purpose (worker keeps a matching host service). Live re-run must
-rebuild/push `:4`, apply it in `cluster.toml` for both services and
-`BRANCHBOX_PROOF_IMAGE`, restart via `up`, then run the client leg;
-until that exits 0 the live slot is still not claimed.
+purpose (worker keeps a matching host service). Superseded by
+`:5` below; until a client leg exits 0 the live slot is still
+not claimed.
+
+Manifest-missing diagnosis (27 Dec 2026): a live run reached the
+cluster with a proof-image tag whose manifest was missing in the
+local registry, so there was nothing pullable under that name
+and neither service leg could start. The old recipe was two
+bare commands (`docker build`, `docker push`) with no check
+that the registry serves the pushed tag -- and checking
+`tags/list` (done on earlier runs) cannot prove a manifest
+exists. Fix in tag `:5`: `examples/push_proof_image.sh` builds
+one plain single-platform manifest (`--provenance=false
+--sbom=false`, no attestation index for a small local registry
+or the virtax puller to mis-resolve), pushes, then verifies
+`GET /v2/<repo>/manifests/<tag>` returns 200 with a
+`Docker-Content-Digest` (404 retried briefly for a registry
+still committing, 401/403 reported as `manifest-auth`, never
+as missing) and the tag appears in `tags/list`, printing one
+`PROOF-IMAGE-RESULT ... manifest=ok digest=sha256:...` line.
+Tag bumped `:4` -> `:5` on purpose: `:4` is the tag with the
+missing manifest, and the worker keeps a matching host
+service. Live re-run must run the push script for `:5` first
+and only on `manifest=ok` apply `:5` in `cluster.toml` for
+both services and `BRANCHBOX_PROOF_IMAGE`, restart via `up`,
+then run the client leg; until that exits 0 the live slot is
+still not claimed.

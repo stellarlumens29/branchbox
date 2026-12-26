@@ -3,8 +3,10 @@
 # which is exactly why the 26 Dec 2026 boxd run failed guest_echo /
 # host_probe. Build from the repo root and push to a registry the
 # cluster can pull (a local registry on the nested VM works):
-#   docker build -f examples/Dockerfile.guest-host-proof \
-#     -t <registry>/branchbox-proof:4 .
+#   sh examples/push_proof_image.sh <registry>/branchbox-proof:5
+# (builds one plain manifest, pushes, and verifies the registry
+# serves that exact tag's manifest + digest before any cluster
+# restart -- a bare build/push once left a tag with no manifest)
 # Then use that image in cluster.toml (guest + host services, via
 # the /branchbox-service launcher below) and as
 # BRANCHBOX_PROOF_IMAGE for the client leg. Bump the tag on every

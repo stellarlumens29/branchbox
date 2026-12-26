@@ -794,7 +794,7 @@ class ServiceLauncherTests(unittest.TestCase):
                       "/branchbox-service", dockerfile)
         self.assertIn("RUN chmod 755 /branchbox-service",
                       dockerfile)
-        self.assertIn("branchbox-proof:4", dockerfile)
+        self.assertIn("branchbox-proof:5", dockerfile)
 
     def test_grpcio_vendored_not_site_packages_only(self):
         # Slot run reported grpcio missing although the image
@@ -810,9 +810,134 @@ class ServiceLauncherTests(unittest.TestCase):
         self.assertIn("python3 -S -c", dockerfile)
         self.assertIn("grpc.__file__.startswith("
                       "'/opt/branchbox/vendor/')", dockerfile)
-        self.assertIn("branchbox-proof:4", dockerfile)
+        self.assertIn("branchbox-proof:5", dockerfile)
         launcher = (pathlib.Path(__file__).parent.parent /
                     "examples" / "branchbox-service.sh").read_text()
         self.assertIn('opt/branchbox/src:$prefix/opt/branchbox/vendor',
                       launcher)
         self.assertIn("pythonpath=$PYTHONPATH", launcher)
+
+
+class PushProofImageTests(unittest.TestCase):
+    """Registry tag manifest missing: the push must verify the
+    registry serves the exact tag's manifest, fail-closed."""
+
+    def _run_script(self, tmp, image, manifest_code="200"):
+        import os
+        import subprocess
+        import tempfile  # noqa: F401  (tmp is a TemporaryDirectory)
+        bindir = pathlib.Path(tmp) / "bin"
+        bindir.mkdir(exist_ok=True)
+        log = pathlib.Path(tmp) / "fake.log"
+        docker = bindir / "docker"
+        docker.write_text(
+            "#!/bin/sh\n"
+            'echo "docker $*" >>"$FAKE_LOG"\n'
+            "exit 0\n")
+        curl = bindir / "curl"
+        curl.write_text(
+            "#!/bin/sh\n"
+            'echo "curl $*" >>"$FAKE_LOG"\n'
+            "body= headers= url=\n"
+            "while [ $# -gt 0 ]; do\n"
+            '  case "$1" in\n'
+            "    -o) body=$2; shift 2 ;;\n"
+            "    -D) headers=$2; shift 2 ;;\n"
+            "    -w|-H) shift 2 ;;\n"
+            "    -K) cat >/dev/null; shift 2 ;;\n"
+            '    *) url=$1; shift ;;\n'
+            "  esac\n"
+            "done\n"
+            'case "$url" in\n'
+            "  */tags/list)\n"
+            "    printf '{\"tags\":[\"5\"]}' >\"$body\"\n"
+            "    printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' >\"$headers\"\n"
+            "    printf '200' ;;\n"
+            "  *)\n"
+            '    code="${FAKE_MANIFEST_CODE:-200}"\n'
+            "    printf '{}' >\"$body\"\n"
+            "    if [ \"$code\" = 200 ]; then\n"
+            "      printf 'HTTP/1.1 200 OK\\r\\nDocker-Content-Digest: "
+            "sha256:%s\\r\\n\\r\\n' "
+            "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "
+            ">\"$headers\"\n"
+            "    else\n"
+            "      printf 'HTTP/1.1 %s\\r\\n\\r\\n' \"$code\" >\"$headers\"\n"
+            "    fi\n"
+            "    printf '%s' \"$code\" ;;\n"
+            "esac\n")
+        docker.chmod(0o755)
+        curl.chmod(0o755)
+        env = dict(os.environ)
+        env["PATH"] = f"{bindir}:{env['PATH']}"
+        env["FAKE_LOG"] = str(log)
+        env["FAKE_MANIFEST_CODE"] = manifest_code
+        env["PROOF_MANIFEST_ATTEMPTS"] = "1"
+        env["PROOF_PUSH_LOG"] = str(pathlib.Path(tmp) / "push.log")
+        root = pathlib.Path(__file__).parent.parent
+        run = subprocess.run(
+            ["sh", str(root / "examples" / "push_proof_image.sh"),
+             image],
+            capture_output=True, text=True, env=env, cwd=tmp,
+            timeout=60)
+        return run, log.read_text() if log.exists() else ""
+
+    def test_manifest_verified_ok(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            run, log = self._run_script(
+                tmp, "10.0.2.15:5000/branchbox-proof:5")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("manifest=ok", run.stdout)
+            self.assertIn("digest=sha256:" + "a" * 64, run.stdout)
+            self.assertIn("tags=ok", run.stdout)
+            # One plain manifest: no attestation index.
+            self.assertIn("--provenance=false", log)
+            self.assertIn("--sbom=false", log)
+            self.assertIn("docker push 10.0.2.15:5000/branchbox-proof:5",
+                          log)
+            self.assertIn(
+                "http://10.0.2.15:5000/v2/branchbox-proof/manifests/5",
+                log)
+            self.assertIn("/v2/branchbox-proof/tags/list", log)
+
+    def test_manifest_404_fails_closed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            run, _ = self._run_script(
+                tmp, "10.0.2.15:5000/branchbox-proof:5",
+                manifest_code="404")
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("manifest=missing stage=manifest http=404",
+                          run.stdout)
+
+    def test_manifest_401_is_auth_not_missing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            run, _ = self._run_script(
+                tmp, "10.0.2.15:5000/branchbox-proof:5",
+                manifest_code="401")
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("stage=manifest-auth http=401", run.stdout)
+
+    def test_bad_references_rejected(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for image in ("branchbox-proof:5",
+                          "10.0.2.15:5000/branchbox-proof",
+                          "10.0.2.15:5000/branchbox-proof:latest"):
+                run, log = self._run_script(tmp, image)
+                self.assertEqual(run.returncode, 2, image)
+                self.assertNotIn("docker push", log)
+
+    def test_tag_five_consistent_everywhere(self):
+        root = pathlib.Path(__file__).parent.parent
+        dockerfile = (root / "examples" /
+                      "Dockerfile.guest-host-proof").read_text()
+        docs = (root / "docs" / "GUEST_HOST_PROOF.md").read_text()
+        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:5",
+                      dockerfile)
+        self.assertIn("push_proof_image.sh <registry>/branchbox-proof:5",
+                      docs)
+        self.assertIn('image = "<registry>/branchbox-proof:5"', docs)
+        self.assertNotIn('image = "<registry>/branchbox-proof:4"', docs)
