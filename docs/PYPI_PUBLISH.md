@@ -1,7 +1,10 @@
 # PyPI publish — branchbox 0.2.0 (free, no card)
 
-Status 26 Dec 2026: package audited and built; upload pending a PyPI
-account action by the owner. PyPI is free; no card is required.
+Status: **published** — `pip install branchbox` (0.2.0) is live on
+PyPI via Trusted Publishing with provenance (26 Dec 2026). The audit
+below is the pre-publish evidence, kept as the record; the route
+sections are the runbook for the next release. PyPI is free; no card
+is required. Never re-upload the same version.
 
 ## Audit evidence (26 Dec 2026)
 

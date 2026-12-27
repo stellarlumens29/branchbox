@@ -1,9 +1,12 @@
 # One-command live proof runner
 
 Status: runner ready and unit-tested with fakes
-(`tests/test_live_proof_runner.py`); the live legs it drives are
-still labelled pending until a run below exits 0 on the real
-cluster/host. The runner itself proves nothing.
+(`tests/test_live_proof_runner.py`). Its eBPF veth lane passed
+live in the nested guest twice on 27 Dec 2026
+(`EBPF-LOAD-RESULT passed=true dry_run=false failed=none
+sha256=da02e0e319abaeed cleanup=true`); guest/host and Postgres
+fork legs remain pending — not claimed. The runner itself
+proves nothing beyond the legs it drives.
 
 ## Why
 

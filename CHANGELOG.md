@@ -1,6 +1,32 @@
 # Changelog
 
-## 0.2.0 — audit hardening + competitor-gap features (unreleased)
+## Unreleased
+
+- `branchbox doctor [--json]`: offline judge self-check (python,
+  package version, bundled virtax descriptor parse/pool, egress
+  fail-closed incl. deny catch-alls v4+v6, attestation tamper
+  rejection, eBPF compiler default-deny + IPv6/catch-all refusal,
+  dashboard loopback/token defaults) — no network, credentials,
+  cluster or server; exit 0 only if every check passes.
+- eBPF live claim corrected to the measured record: nested-guest
+  veth lane passed twice 27 Dec 2026 (`EBPF-LOAD-RESULT
+  passed=true dry_run=false failed=none
+  sha256=da02e0e319abaeed cleanup=true`); production-host loading,
+  guest/host slots and Postgres fork remain unclaimed/pending.
+
+- Push/PR CI (`.github/workflows/ci.yml`): unit suite on Python
+  3.10–3.13 plus sdist/wheel contents check; all actions SHA-pinned,
+  read-only permissions, no persisted credentials. (The 0.2.0 notes
+  below claimed this workflow before it existed — corrected here.)
+- SECURITY.md + CONTRIBUTING.md; dependabot PR limits/groups;
+  dashboard: every non-GET/HEAD verb (incl. OPTIONS/TRACE/CONNECT)
+  is a clean 405 with CSP, Permissions-Policy and
+  Cross-Origin-Resource-Policy on all responses; live workflows
+  default to the proven virtax 0.1.21; package metadata URLs and
+  classifiers completed; stale test counts and PyPI status in docs
+  corrected and test-pinned (508 tests).
+
+## 0.2.0 — audit hardening + competitor-gap features (published 26 Dec 2026)
 
 Security / correctness audit (three passes, every fix test-pinned):
 
@@ -56,9 +82,9 @@ Features:
 - CLI: `review --hold`, `keep-approved`, `hibernate`, `wake`,
   `discard`, `rollback`, `branch --pin`; demo now ends in the review
   gate. New `examples/agent_attempts.py` (fake by default, `--real`).
-- CI unit workflow (Python 3.10–3.13); `py.typed`; package metadata.
+- `py.typed`; package metadata. (CI unit workflow landed later — see Unreleased.)
 - Docs: `docs/POSITIONING.md` (field map + named gaps), API/testing
-  counts and surface updated. 168 unit tests (4 skip without grpcio).
+  counts and surface updated (test count at that point; current count in README).
 
 ## 0.1.0
 

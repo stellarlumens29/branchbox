@@ -11,6 +11,7 @@ Subcommands:
   keep-approved  keep a reviewed candidate by digest + named approver
   hibernate/wake/discard/rollback  branch lifecycle from a state file
   meter   print the local metering summary from a state file
+  doctor  offline self-check (no network/credentials/cluster); --json
 
 ``--fake`` runs against the in-memory fake control plane in
 ``virtax.testing``. It is a test double, clearly labelled on every run --
@@ -639,6 +640,21 @@ def cmd_meter(args) -> int:
         client.close()
 
 
+def cmd_doctor(args) -> int:
+    from branchbox.doctor import run_doctor
+    report = run_doctor()
+    if args.json:
+        print(json.dumps(report))
+    else:
+        for check in report["checks"]:
+            mark = "PASS" if check["passed"] else "FAIL"
+            print(f"{mark} {check['name']}: {check['detail']}")
+        print("doctor: " + ("all checks passed (offline; no cluster "
+                            "contacted)" if report["passed"]
+                            else "FAILED checks above"))
+    return 0 if report["passed"] else 1
+
+
 # -- argument parsing ----------------------------------------------------------
 
 def _common(parser, *, state=False):
@@ -749,6 +765,12 @@ def build_parser() -> argparse.ArgumentParser:
     meter = _common(sub.add_parser("meter", help="local metering summary"),
                     state=True)
     meter.set_defaults(func=cmd_meter)
+
+    doctor = sub.add_parser(
+        "doctor", help="offline self-check, no network/credentials/cluster")
+    doctor.add_argument("--json", action="store_true",
+                        help="one JSON object; exit 0 only if all pass")
+    doctor.set_defaults(func=cmd_doctor)
     return parser
 
 

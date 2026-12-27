@@ -22,11 +22,17 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Topic :: Software Development :: Libraries",
+  "Topic :: Security",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
 ]
 
 [project.urls]
 Homepage = "https://github.com/stellarlumens29/branchbox"
 Repository = "https://github.com/stellarlumens29/branchbox"
+Documentation = "https://github.com/stellarlumens29/branchbox#readme"
+Changelog = "https://github.com/stellarlumens29/branchbox/blob/main/CHANGELOG.md"
+Issues = "https://github.com/stellarlumens29/branchbox/issues"
 
 [project.optional-dependencies]
 dev = ["grpcio-tools>=1.60,<2"]

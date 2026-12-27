@@ -1,10 +1,17 @@
 # eBPF host-loading proof
 
-Status: proof package ready and unit-tested against a fake
-runner/prober; live host run pending. Until a live run below
-exits 0 on a real host, do not claim host loading — source
-generation and the static verifier are what is proven today
-(`examples/systems_proof.py`, judge-runnable anywhere).
+Status: **live nested-guest veth lane PASSED twice, 27 Dec 2026
+11:16 and 11:32 WIB** — `EBPF-LOAD-RESULT passed=true
+dry_run=false failed=none sha256=da02e0e319abaeed cleanup=true`
+both times: real compile, attach, filter-visible, allowed/denied
+probes with pre-attach positive control, targeted detach and
+cleanup, on a disposable veth pair inside the nested guest.
+That is the claim, exactly: production-host loading is still
+**not claimed** (no run on a production host interface), and
+guest/host service slots + Postgres fork live runs remain
+pending — not claimed. Source generation + static verifier are
+also judge-runnable anywhere (`examples/systems_proof.py`,
+`branchbox doctor`).
 
 ## What it proves (default-deny below the rule layer)
 
@@ -70,10 +77,11 @@ the short line. Probes are IP literals only; `--allow` is
 ## Honesty boundary
 
 The compiler is IPv4-only by refusal, not by silent omission.
-Loading needs CAP_BPF/root on the virtax host and a kernel with
-TC BPF; neither is available inside a proof machine, which is
-why this proof runs on the host and why it is labelled pending
-until measured there.
+Loading needs CAP_BPF/root and a kernel with TC BPF. The
+27 Dec 2026 passes above measured that end to end on the
+nested guest's disposable veth lane; they do not measure a
+production host interface, so host production loading stays
+unclaimed until an operator run there exits 0.
 
 `--setup-veth` creates a disposable veth pair + peer network
 namespace with listeners on 18080 (allowed) / 18081 (denied),

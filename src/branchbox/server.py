@@ -432,6 +432,9 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Permissions-Policy",
+                             "camera=(), microphone=(), geolocation=()")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'none'; style-src 'unsafe-inline'; "
@@ -618,10 +621,21 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Permissions-Policy",
+                             "camera=(), microphone=(), geolocation=()")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; frame-ancestors 'none'; "
+                "base-uri 'none'")
             self.end_headers()
             self.wfile.write(body)
 
+        # Every non-GET/HEAD verb is the same clean 405 -- including
+        # OPTIONS/TRACE/CONNECT, which must not fall through to the
+        # stdlib 501 page.
         do_POST = do_PUT = do_DELETE = do_PATCH = _readonly
+        do_OPTIONS = do_TRACE = do_CONNECT = _readonly
 
     return _BoundedThreadingHTTPServer(
         (host, port), H, max_connections=max_connections)

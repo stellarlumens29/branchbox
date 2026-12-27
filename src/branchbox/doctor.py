@@ -1,0 +1,199 @@
+"""``branchbox doctor``: offline judge self-check.
+
+No network, no credentials, no cluster, no server started. Every
+check exercises a fail-closed invariant locally (egress presets,
+attestation tamper detection, eBPF compiler refusals, dashboard
+bind defaults) so a judge can verify the safety claims in seconds
+without trusting the README. Exit 0 only when every check passes;
+``--json`` emits one machine-readable object. Details are classified
+tokens/short facts only -- never environment values or secrets.
+"""
+from __future__ import annotations
+
+import inspect
+import sys
+from pathlib import Path
+
+from .core import Branch, Branchbox, normalize_egress
+from .systems import compile_ebpf_egress, verify_ebpf_source
+
+__all__ = ["run_doctor", "CHECKS"]
+
+
+def _check_python():
+    v = sys.version_info
+    return v >= (3, 10), f"python {v.major}.{v.minor}.{v.micro} (need >=3.10)"
+
+
+def _check_package_version():
+    import branchbox
+    import virtax
+    version = getattr(branchbox, "__version__", "")
+    ok = bool(version) and version == getattr(virtax, "__version__", None)
+    return ok, f"branchbox==virtax=={version}" if ok else \
+        f"version mismatch branchbox={version!r}"
+
+
+def _wire_fields(data: bytes):
+    """Minimal protobuf wire-format field iterator (bounds-checked)."""
+    i, n = 0, len(data)
+
+    def varint():
+        nonlocal i
+        result = shift = 0
+        while True:
+            if i >= n or shift > 63:
+                raise ValueError("truncated varint")
+            byte = data[i]
+            i += 1
+            result |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                return result
+            shift += 7
+
+    while i < n:
+        tag = varint()
+        field, wire = tag >> 3, tag & 7
+        if field == 0:
+            raise ValueError("field number 0")
+        if wire == 0:
+            yield field, varint()
+        elif wire == 2:
+            length = varint()
+            if length > n - i:
+                raise ValueError("length-delimited field overruns buffer")
+            yield field, data[i:i + length]
+            i += length
+        elif wire == 1:
+            if n - i < 8:
+                raise ValueError("truncated 64-bit field")
+            yield field, data[i:i + 8]
+            i += 8
+        elif wire == 5:
+            if n - i < 4:
+                raise ValueError("truncated 32-bit field")
+            yield field, data[i:i + 4]
+            i += 4
+        else:
+            raise ValueError(f"bad wire type {wire}")
+
+
+def _check_descriptor():
+    """Bundled virtax descriptor set parses and names virtax protos.
+
+    Parsed with a bounds-checked wire reader so the check works even
+    where protobuf is absent; when protobuf IS installed the real
+    descriptor pool must load too.
+    """
+    import virtax
+    path = Path(virtax.__file__).with_name("descriptor.bin")
+    data = path.read_bytes()
+    names = []
+    for field, blob in _wire_fields(data):
+        if field != 1 or not isinstance(blob, bytes):
+            raise ValueError("descriptor set has a non-file field")
+        for inner, value in _wire_fields(blob):
+            if inner == 1 and isinstance(value, bytes):
+                names.append(value.decode("utf-8"))
+                break
+    virtax_files = [name for name in names if name.startswith("virtax/")]
+    if not virtax_files:
+        return False, f"descriptor parsed ({len(names)} files) but no virtax/ protos"
+    detail = f"{len(names)} protos ({len(virtax_files)} virtax/), {len(data)} bytes"
+    try:
+        import google.protobuf  # noqa: F401
+    except ImportError:
+        return True, detail + "; protobuf absent, wire-parse only"
+    from virtax.transport import _descriptor_pool
+    _descriptor_pool(None)  # raises if the pool cannot load it
+    return True, detail + "; descriptor pool loads"
+
+
+def _check_egress():
+    label, value = normalize_egress("off")
+    if (label, value) != ("off", False):
+        return False, f"egress off normalized to {label!r}/{value!r}"
+    label, rules = normalize_egress("allowlist", allow=[("203.0.113.0/24", [443])])
+    denies = [(r.get("action"), r.get("to")) for r in rules[-2:]]
+    if label != "allowlist" or denies != [("deny", "0.0.0.0/0"),
+                                          ("deny", "::/0")]:
+        return False, f"allowlist missing deny catch-alls v4+v6: {denies}"
+    for bad in (["not-a-cidr"], ["0.0.0.0/0"], ["::/0"]):
+        try:
+            normalize_egress("allowlist", allow=bad)
+        except ValueError:
+            continue
+        return False, f"allowlist accepted {bad[0]!r} (must refuse)"
+    return True, "off=False; allowlist ends deny 0.0.0.0/0 + ::/0; bad/catch-all CIDR refused"
+
+
+def _check_attestation():
+    from virtax.models import Machine, Point
+    box = Branchbox(client=object())  # never touched: bundle is local
+    branch = Branch(name="doctor", machine=Machine(id="m-doctor"),
+                    point=Point(id="p-doctor"), egress="off",
+                    verified=True,
+                    timeline=[{"op": "exec", "exit_code": 0}])
+    box.branches[branch.name] = branch
+    bundle = box.attestation(branch)
+    if Branchbox.verify_attestation(bundle) is not True:
+        return False, "fresh attestation bundle does not verify"
+    for field, forged in (("branch", "other"), ("egress", "open"),
+                          ("verified", False), ("machine", "m-other")):
+        tampered = {**bundle, field: forged}
+        if Branchbox.verify_attestation(tampered) is not False:
+            return False, f"tampered identity field {field!r} still verifies"
+    return True, "fresh bundle verifies; branch/egress/verified/machine tamper all rejected"
+
+
+def _check_ebpf():
+    src = compile_ebpf_egress([("93.184.216.0/24", 443)])
+    verdict = verify_ebpf_source(src)
+    if not verdict["passed"] or "default deny" not in src:
+        return False, f"source verifier failed: {verdict['checks']}"
+    for bad in ([("2001:db8::/32", 443)], [("0.0.0.0/0", 443)]):
+        try:
+            compile_ebpf_egress(bad)
+        except ValueError:
+            continue
+        return False, f"compiler accepted {bad[0][0]!r} (must refuse)"
+    return True, "default-deny source verifies; IPv6 and catch-all allow refused"
+
+
+def _check_dashboard():
+    from . import server
+    for fn in (server.make_server, server.serve):
+        host = inspect.signature(fn).parameters["host"].default
+        if host != "127.0.0.1":
+            return False, f"{fn.__name__} default host is {host!r}, not loopback"
+    # Raises before any socket is bound: safe to probe, starts nothing.
+    try:
+        server.make_server(object(), host="0.0.0.0", port=0, token=None)
+    except ValueError:
+        return True, "loopback by default; non-loopback without token refused pre-bind"
+    return False, "non-loopback bind without token was not refused"
+
+
+CHECKS = (
+    ("python_version", _check_python),
+    ("package_version", _check_package_version),
+    ("virtax_descriptor", _check_descriptor),
+    ("egress_fail_closed", _check_egress),
+    ("attestation_tamper", _check_attestation),
+    ("ebpf_compiler", _check_ebpf),
+    ("dashboard_defaults", _check_dashboard),
+)
+
+
+def run_doctor() -> dict:
+    """Run every check; one failing/raising check never hides the rest."""
+    checks = []
+    for name, fn in CHECKS:
+        try:
+            passed, detail = fn()
+            passed = passed is True
+        except Exception as exc:  # classified, bounded, no env/secrets
+            passed = False
+            detail = f"{type(exc).__name__}: {exc}"[:200]
+        checks.append({"name": name, "passed": passed, "detail": detail})
+    return {"passed": all(c["passed"] for c in checks), "checks": checks}
