@@ -58,7 +58,7 @@ DEFAULT_IMAGE = "docker.io/library/postgres:17-alpine"
 # root, fail loudly in the boot log instead of hanging ready.
 BOOT = (
     "export PGDATA=/var/lib/postgresql/data; "
-    "mkdir -p \"$PGDATA\" /tmp /var/run/postgresql; "
+    "echo branchbox-pg-boot-start; mkdir -p \"$PGDATA\" /tmp /var/run/postgresql; chmod 1777 /tmp 2>/dev/null || true; "
     "RUNAS=; "
     "if [ \"$(id -u)\" = 0 ]; then "
     "chown -R postgres:postgres \"$PGDATA\" /var/run/postgresql "
@@ -68,8 +68,9 @@ BOOT = (
     "elif command -v su-exec >/dev/null 2>&1; then "
     "RUNAS='su-exec postgres'; "
     "else echo 'no gosu/su-exec to drop root' >&2; exit 1; fi; fi; "
+    "if [ -s \"$PGDATA/PG_VERSION\" ] && [ ! -s \"$PGDATA/postgresql.conf\" ]; then echo partial-initdb-clearing >&2; rm -rf \"$PGDATA\"/*; fi; "
     "if [ ! -s \"$PGDATA/PG_VERSION\" ]; then "
-    "$RUNAS initdb -U postgres --auth=trust "
+    "$RUNAS initdb -U postgres --auth=trust --locale=C --encoding=UTF8 "
     ">/tmp/initdb.log 2>&1 || "
     "{ tail -n 5 /tmp/initdb.log; exit 1; }; fi; "
     "chmod 0700 \"$PGDATA\" 2>/dev/null || true; "
@@ -102,6 +103,11 @@ def classify(stage, error):
             ("already exists", "already-exists"),
             ("cannot be run as root", "root-initdb"),
             ("no gosu", "no-privilege-drop"),
+            ("wrong ownership", "data-dir-ownership"),
+            ("could not create lock file", "lock-file"),
+            ("partial-initdb", "partial-initdb"),
+            ("no such file", "no-such-file"),
+            ("exec format", "exec-format"),
             ("cannot do this in the", "machine-not-running"),
             ("machine stopped", "machine-stopped"),
             ("source stopped", "machine-stopped")):

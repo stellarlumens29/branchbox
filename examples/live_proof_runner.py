@@ -1101,8 +1101,10 @@ def run_leg(name: str, argv, prefix: str, cfg: Config,
         ok = code == 0 and "manifest=ok" in line
     elif prefix == "CLUSTER-RESULT":
         ok = code == 0
+        reason = "" if ok else \
+            f" reason={classify_cluster_up(output)}"
         line = (f"CLUSTER-RESULT up={'ok' if ok else 'failed'} "
-                f"exit={code}")
+                f"exit={code}{reason}")
     else:
         ok = code == 0 and " passed=true" in line \
             and "dry_run=true" not in line
@@ -1189,6 +1191,16 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
                     [str(install), "up", str(toml_path)],
                     "CLUSTER-RESULT", cfg, env, runner,
                     cwd=str(toml_path.parent))
+                if not ok_up:
+                    # Converge is idempotent; a service
+                    # machine-create error on first up must
+                    # not wedge the whole run.
+                    line, code, ok_up = run_leg(
+                        "cluster-up",
+                        [str(install), "up", str(toml_path)],
+                        "CLUSTER-RESULT", cfg, env, runner,
+                        cwd=str(toml_path.parent))
+                    line += " attempts=2"
             except Exception as error:  # noqa: BLE001
                 line = ("CLUSTER-RESULT up=failed exit=1 "
                         f"reason={classify_reason(error)}")

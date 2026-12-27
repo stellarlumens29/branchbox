@@ -916,3 +916,22 @@ class VirtaxInstallBootstrapTests(unittest.TestCase):
             self.assertEqual(
                 installed, cfg.state / "bin" / "virtax-install")
             self.assertTrue(installed.is_file())
+
+
+class ClusterUpClassifyTests(unittest.TestCase):
+    def test_machine_create_named(self):
+        self.assertEqual(
+            runner_mod.classify_cluster_up(
+                "error: machine create failed for service"),
+            "cluster:machine-create")
+
+    def test_image_pull_named(self):
+        self.assertEqual(
+            runner_mod.classify_cluster_up(
+                "failed to pull image: manifest unknown"),
+            "cluster:image-pull")
+
+    def test_unknown_classified(self):
+        self.assertEqual(
+            runner_mod.classify_cluster_up("boom"),
+            "cluster:up-failed")
