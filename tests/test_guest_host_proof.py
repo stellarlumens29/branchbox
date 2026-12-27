@@ -1006,6 +1006,32 @@ class PushProofImageTests(unittest.TestCase):
             self.assertIn("blobs=2", run.stdout)
             self.assertIn("/manifests/sha256:2baa7be591cbb927c69a065c3bf691befdbf3867aa1194070ea096a50df65ea0", log)
 
+    def test_docker_schema2_media_types_verified_ok(self):
+        # buildx/crane can preserve Docker schema2 media
+        # types end to end; rejecting the rootfs layer type
+        # failed verification on a pullable image.
+        import hashlib
+        import tempfile
+        body = ('{"schemaVersion":2,"mediaType":'
+                '"application/vnd.docker.distribution.'
+                'manifest.v2+json","config":{"mediaType":'
+                '"application/vnd.docker.container.image.'
+                'v1+json","digest":"sha256:' + "b" * 64 +
+                '","size":42},"layers":[{"mediaType":'
+                '"application/vnd.docker.image.rootfs.diff.'
+                'tar.gzip","digest":"sha256:' + "c" * 64 +
+                '","size":123}]}')
+        digest = "sha256:" + hashlib.sha256(
+            body.encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            run, _ = self._run_script(
+                tmp, "10.0.2.15:5000/branchbox-proof:7",
+                manifest_body=body, manifest_digest=digest)
+            self.assertEqual(run.returncode, 0,
+                             run.stdout + run.stderr)
+            self.assertIn("manifest=ok", run.stdout)
+            self.assertIn("blobs=2", run.stdout)
+
     def test_manifest_404_fails_closed(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:

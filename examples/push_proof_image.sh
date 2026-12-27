@@ -441,20 +441,38 @@ if "manifests" in m or media.endswith("image.index.v1+json") \
               file=sys.stderr); sys.exit(6)
     print("CHILD " + children[0]["digest"])
     sys.exit(0)
-if media not in ("application/vnd.oci.image.manifest.v1+json", ""):
+# Docker schema2 equivalents are accepted alongside OCI:
+# buildx/crane can preserve docker media types end to end
+# (manifest v2, docker config, rootfs diff tar layers), and
+# rejecting those failed verification on a pullable image.
+# Unknown types still fail closed.
+if media not in ("application/vnd.oci.image.manifest.v1+json",
+                 "application/vnd.docker.distribution."
+                 "manifest.v2+json", ""):
     print("manifest-parse-media-type", file=sys.stderr); sys.exit(5)
 config = m.get("config") or {}
 layers = m.get("layers") or []
 if config.get("mediaType") not in (
-        "application/vnd.oci.image.config.v1+json", ""):
+        "application/vnd.oci.image.config.v1+json",
+        "application/vnd.docker.container.image.v1+json", ""):
     print("manifest-parse-config-media-type", file=sys.stderr)
     sys.exit(7)
 if not layers:
     print("manifest-parse-no-layers", file=sys.stderr); sys.exit(8)
 digests = [config.get("digest", "")]
 for layer in layers:
-    if not str(layer.get("mediaType", "")).startswith(
-            "application/vnd.oci.image.layer.v1.tar"):
+    layer_media = str(layer.get("mediaType", ""))
+    if not (layer_media.startswith(
+                "application/vnd.oci.image.layer.v1.tar")
+            or layer_media.startswith(
+                "application/vnd.oci.image.layer."
+                "nondistributable.v1.tar")
+            or layer_media.startswith(
+                "application/vnd.docker.image.rootfs."
+                "diff.tar")
+            or layer_media.startswith(
+                "application/vnd.docker.image.rootfs."
+                "foreign.diff.tar")):
         print("manifest-parse-layer-media-type", file=sys.stderr)
         sys.exit(9)
     digests.append(layer.get("digest", ""))

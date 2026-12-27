@@ -421,10 +421,45 @@ class ManifestEbpfDiagRegressionTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             with self.assertRaises(SystemExit) as ctx:
-                ebpf.main([])
+                ebpf.main(["--no-setup-veth"])
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("EBPF-LOAD-RESULT passed=false",
                       out.getvalue())
+
+    def test_ebpf_bare_invocation_defaults_to_veth(self):
+        seen = {}
+        original = ebpf.run_proof
+        ebpf.run_proof = lambda **kw: seen.update(kw) or 0
+        try:
+            self.assertEqual(ebpf.main([]), 0)
+            self.assertTrue(seen["setup_veth"])
+            self.assertEqual(seen["interface"], ebpf.VETH_HOST)
+            seen.clear()
+            self.assertEqual(
+                ebpf.main(["--interface", "eth0",
+                           "--allow", "10.0.0.0/24:443"]), 0)
+            self.assertFalse(seen["setup_veth"])
+        finally:
+            ebpf.run_proof = original
+
+    def test_postgres_deadline_timeout_short_line(self):
+        # Overall deadline already spent: the leg must print
+        # its short line naming the timeout, not die silent
+        # for the runner to kill.
+        out = io.StringIO()
+        ticks = iter([0.0] + [1000.0] * 50)
+        with contextlib.redirect_stdout(out):
+            code = pg.run_proof(
+                box=object(),
+                env={"BRANCHBOX_PG_QUIET": "1",
+                     "BRANCHBOX_PG_TIMEOUT": "10"},
+                now=lambda: next(ticks),
+                sleep=lambda s: None)
+        self.assertEqual(code, 1)
+        line = out.getvalue().strip()
+        self.assertTrue(line.startswith(
+            "POSTGRES-FORK-RESULT passed=false"))
+        self.assertIn("timed-out", line)
 
     def test_ebpf_detach_runner_raises_still_short_line(self):
         runner = FakeRunner()

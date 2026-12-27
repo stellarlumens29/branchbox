@@ -205,7 +205,11 @@ def config_from_env(env=None, argv=None) -> Config:
     # run that proved nothing), while a real operator
     # interface stays dry until explicitly confirmed.
     confirm_env = env.get("BRANCHBOX_EBPF_CONFIRM")
-    ebpf_veth = not env.get("BRANCHBOX_EBPF_INTERFACE")
+    # bbveth0 is our disposable veth name, not a real operator
+    # interface: an env file naming it must stay on the veth
+    # lane instead of probing a nonexistent real iface.
+    ebpf_veth = env.get("BRANCHBOX_EBPF_INTERFACE") in (
+        None, "", "bbveth0")
     if args.no_confirm_ebpf or confirm_env == "0":
         ebpf_confirm, confirm_explicit = False, True
     elif args.confirm_ebpf or confirm_env == "1":
@@ -782,15 +786,23 @@ def run_leg(name: str, argv, prefix: str, cfg: Config,
         output = (done.stdout or "") + (done.stderr or "")
         code = done.returncode
     except subprocess.TimeoutExpired as error:
-        output = ((error.stdout or b"").decode(errors="replace")
-                  if isinstance(error.stdout, bytes)
-                  else (error.stdout or ""))
+        def _part(value):
+            return (value.decode(errors="replace")
+                    if isinstance(value, bytes)
+                    else (value or ""))
+        output = _part(error.stdout) + _part(error.stderr)
         code = 124
     except OSError as error:
         output, code = f"{type(error).__name__}: {error}", 127
     log_path.write_text(output)
     os.chmod(log_path, 0o600)
     line = short_line(output, prefix, name)
+    if code == 124 and "no-short-line" in line:
+        # A killed leg must say timeout, not no-short-line:
+        # the two need opposite fixes (raise budget vs crash).
+        line = (f"{prefix} passed=false failed=runner "
+                f"reason={name}:timeout-{int(timeout)}s "
+                "cleanup=false")
     if prefix == "PROOF-IMAGE-RESULT":
         ok = code == 0 and "manifest=ok" in line
     elif prefix == "CLUSTER-RESULT":
@@ -903,6 +915,10 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         leg_env["BRANCHBOX_PROOF_IMAGE"] = cfg.image
         leg_env["BRANCHBOX_PROOF_QUIET"] = "1"
         leg_env["BRANCHBOX_PG_QUIET"] = "1"
+        # Postgres overall deadline must land before the
+        # runner's 900s leg kill, or cleanup eats the margin
+        # and the leg dies with no short line at all.
+        leg_env.setdefault("BRANCHBOX_PG_TIMEOUT", "780")
         leg_env["BRANCHBOX_EBPF_QUIET"] = "1"
         legs = [
             ("guest-host",

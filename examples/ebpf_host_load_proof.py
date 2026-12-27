@@ -554,8 +554,13 @@ def main(argv=None) -> int:
     parser = _Parser(description=__doc__)
     parser.add_argument("--interface", default=None)
     parser.add_argument("--setup-veth", action="store_true",
+                        default=None,
                         help="disposable veth+netns listener; "
-                             "probes reachable by construction")
+                             "probes reachable by construction "
+                             "(default when no --interface)")
+    parser.add_argument("--no-setup-veth", dest="setup_veth",
+                        action="store_false",
+                        help="use a real operator interface")
     parser.add_argument("--allow", action="append", default=None,
                         help="cidr:port[:tcp|udp], repeatable")
     parser.add_argument("--probe-allow")
@@ -567,6 +572,12 @@ def main(argv=None) -> int:
                         help="verify source + plan only; never "
                              "attaches, never claims loading")
     args = parser.parse_args(argv)
+    # Disposable veth is the default lane: a bare invocation
+    # (or the runner's bbveth0) must not demand a real
+    # interface/allow pair the nested guest does not have.
+    # Only an explicit non-veth --interface opts out.
+    if args.setup_veth is None:
+        args.setup_veth = args.interface in (None, VETH_HOST)
     if not args.setup_veth and (not args.interface
                                 or not args.allow):
         parser.error("--interface and --allow required "

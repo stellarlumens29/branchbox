@@ -166,16 +166,29 @@ def _exec(box, machine, script, timeout=60):
         _sanitize(errors)
 
 
+def _check_deadline(deadline, now, stage):
+    # Overall deadline is a hard wall: without checks between
+    # stages a slow create/checkpoint/fork chain ran past it
+    # and the runner killed the leg before any short line.
+    if now() >= deadline:
+        raise TimeoutError(
+            f"overall deadline timed out before {stage}")
+
+
 def _wait_ready(box, machine, deadline, now, sleep):
     attempts = 0
     last = ""
     while True:
         attempts += 1
         try:
+            remaining = deadline - now()
+            if remaining <= 0:
+                return False, attempts, last or "timed out"
             code, out, err = _exec(
                 box, machine,
                 "pg_isready -h /tmp -U postgres; "
-                + PSQL + "'SELECT 1'", timeout=30)
+                + PSQL + "'SELECT 1'",
+                timeout=max(1, min(30, int(remaining))))
             last = out or err
             if code == 0 and "accepting connections" in out \
                     and out.rstrip().endswith("1"):
@@ -219,6 +232,7 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
             from virtax import connect
             box = Branchbox(connect(timeout=180), default_ttl=900)
         stage = "source-create"
+        _check_deadline(deadline, now, "source-create")
         # Unique names per run: a leaked machine/point from a
         # failed run must not collide with (or be mistaken for)
         # this run's source.
@@ -237,6 +251,7 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         if not ok:
             raise RuntimeError(f"source not ready: {detail}")
         stage = "seed"
+        _check_deadline(deadline, now, "seed")
         code, out, err = _exec(box, source, PSQL + (
             "'CREATE TABLE IF NOT EXISTS branchbox_proof "
             "(id int PRIMARY KEY, note text); "
@@ -248,10 +263,12 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         if not result["seed_written"]:
             raise RuntimeError(f"seed failed: {out} {err}")
         stage = "checkpoint"
+        _check_deadline(deadline, now, "checkpoint")
         point = box.checkpoint(source, name=f"branchbox-pg-point-{suffix}")
         result["ids"]["point"] = point.id
         result["checkpoint"] = True
         stage = "fork"
+        _check_deadline(deadline, now, "fork")
         branches = box.fork(point, 1, prefix=f"branchbox-pg-branch-{suffix}",
                             egress="off")
         branch = branches[0]
@@ -266,10 +283,12 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         if not ok:
             raise RuntimeError(f"branch not ready: {detail}")
         stage = "marker"
+        _check_deadline(deadline, now, "marker")
         code, out, err = _exec(box, branch.machine, PSQL + (
             "'SELECT note FROM branchbox_proof WHERE id=1'"))
         result["marker_present"] = code == 0 and out == "pre-fork"
         stage = "divergence"
+        _check_deadline(deadline, now, "divergence")
         code, out, err = _exec(box, branch.machine, PSQL + (
             "'INSERT INTO branchbox_proof VALUES "
             "(2, $$branch-only$$) ON CONFLICT (id) DO NOTHING; "
@@ -281,6 +300,7 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         result["divergence_isolated"] = bool(
             branch_has and not source_has)
         stage = "evidence"
+        _check_deadline(deadline, now, "evidence")
         # Real evidence legs, measured on the branch now (not
         # hardcoded): pg_isready output, SELECT 1, LSN, and
         # recovery state. Boolean || text renders 'false' in

@@ -397,6 +397,34 @@ class LiveFailureRegressionTests(unittest.TestCase):
             env={"HOME": "/home/x",
                  "BRANCHBOX_EBPF_INTERFACE": "eth0"}, argv=[])
         self.assertFalse(cfg2.ebpf_veth)
+        # Env naming our own veth stays on the veth lane.
+        cfg3 = runner_mod.config_from_env(
+            env={"HOME": "/home/x",
+                 "BRANCHBOX_EBPF_INTERFACE": "bbveth0"}, argv=[])
+        self.assertTrue(cfg3.ebpf_veth)
+        self.assertTrue(cfg3.ebpf_confirm)
+
+    def test_leg_timeout_short_line_names_timeout(self):
+        import subprocess as sp
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            runner_mod.ensure_state(cfg)
+
+            def boom(argv, capture_output=True, text=True,
+                     timeout=900, env=None, cwd=None):
+                raise sp.TimeoutExpired(
+                    argv, timeout, output=b"partial",
+                    stderr=b"still working")
+
+            line, code, ok = runner_mod.run_leg(
+                "postgres-fork", ["x"], "POSTGRES-FORK-RESULT",
+                cfg, {}, boom, timeout=900)
+            self.assertEqual(code, 124)
+            self.assertFalse(ok)
+            self.assertIn("reason=postgres-fork:timeout-900s",
+                          line)
+            self.assertNotIn("no-short-line", line)
 
 
 class DiscoveryAndReasonTests(unittest.TestCase):
