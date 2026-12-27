@@ -15,10 +15,13 @@ nested guest from the repo root:
     python3 examples/live_proof_runner.py
 
 No env ritual: VIRTAX_API / VIRTAX_API_KEY are auto-discovered
-(explicit env wins, then an env file, then cluster.toml plus
-the operator key the installer minted into
-``.virtax-state/api-key`` next to it) and only the *source* is
-ever printed, never a value. The eBPF leg attaches live by
+as one pair from one trusted source -- both explicit env, both
+in a single env file, or cluster.toml plus the operator key
+the installer minted into ``.virtax-state/api-key`` next to
+that same file. A lone value is never paired with a value
+from another source (a planted env file must not redirect a
+real key to its endpoint), and only the *source* is ever
+printed, never a value. The eBPF leg attaches live by
 default on its disposable veth lane; a real operator interface
 still needs explicit BRANCHBOX_EBPF_CONFIRM=1.
 
@@ -28,35 +31,42 @@ It, in order:
    ``~/.local/share/branchbox-live-proof`` (override
    ``BRANCHBOX_PROOF_STATE``). State under /tmp or /var/tmp is
    refused: tmp state is exactly what kept disappearing.
-2. Ensures a persistent crane: ``$STATE/bin/crane`` wins; a crane
-   found on PATH or in /tmp is copied there atomically first
-   (migrating the old tmp download instead of depending on it),
-   then verified with ``crane version``. If no crane exists
-   anywhere (fresh nested guest: the tmp download died with the
-   reboot and nothing replaced it), a pinned go-containerregistry
-   release is bootstrapped into persistent state instead --
-   exact version, sha256 verified against the pin below before
-   anything is extracted, only the ``crane`` member taken, then
-   ``crane version`` verified like a migrated copy. Opt out with
-   ``BRANCHBOX_CRANE_BOOTSTRAP=0`` (fails closed naming the exact
-   persistent path to place one by hand).
+2. Ensures hash-verified persistent binaries. A binary is
+   executed only when its sha256 matches a pin: the
+   virtax-install pin below, or -- for crane, whose pin covers
+   the release tarball -- the binary hash recorded in state
+   when that tarball-verified bootstrap installed it. Adopted
+   copies (PATH, cwd, beside cluster.toml, home, /tmp, explicit
+   override) and the persistent copy alike are hash-checked
+   before any execution and never run on a mismatch; with no
+   pin to check against, adoption is refused and only the
+   pinned bootstrap may install the binary. Opt out with
+   ``BRANCHBOX_CRANE_BOOTSTRAP=0`` /
+   ``BRANCHBOX_VIRTAX_INSTALL_BOOTSTRAP=0`` (fails closed).
 3. Ensures the proof registry is serving on the cluster-facing
    reference (default ``10.0.2.15:5000``, the nested-guest
    address; override ``BRANCHBOX_PROOF_REGISTRY``): binds
-   ``0.0.0.0:<port>`` with ``crane registry serve --disk
-   $STATE/registry-data`` so pushed tags survive reboot, waits
-   for ``GET /v2/`` 200 on the exact reference, and leaves it
-   running (pidfile in state) for the next run to reuse.
+   that exact address only -- never ``0.0.0.0``, the registry
+   is unauthenticated plain HTTP -- with ``crane registry
+   serve --disk $STATE/registry-data`` so pushed tags survive
+   reboot, waits for ``GET /v2/`` + catalog 200 on the exact
+   reference, and stops the daemon when the run ends instead
+   of leaving an unauthenticated registry listening.
 4. Builds/pushes/verifies the proof image via
    ``examples/push_proof_image.sh`` (manifest + blobs, fail
-   closed) and only then touches cluster.toml.
+   closed) and only then touches cluster.toml. The verified
+   manifest digest is required: cluster.toml and
+   ``BRANCHBOX_PROOF_IMAGE`` get the digest-pinned reference
+   (``<registry>/branchbox-proof@sha256:...``), never the
+   mutable tag, so a tag swapped after verification cannot
+   change what the cluster pulls.
 5. Rewrites the two Branchbox service blocks in cluster.toml
    (``BRANCHBOX_CLUSTER_TOML``, default ./cluster.toml then
-   ~/cluster.toml) to the exact image reference -- other blocks
-   untouched, original backed up into state, result validated
-   with tomllib before an atomic replace -- and converges the
-   cluster with ``virtax-install up`` (binary resolved like
-   crane, tmp copies migrated to persistent state).
+   ~/cluster.toml) to the digest-pinned reference -- other
+   blocks untouched, original backed up into state, result
+   validated with tomllib before an atomic replace -- and
+   converges the cluster with ``virtax-install up`` (binary
+   hash-verified like crane).
 6. Runs guest/host, Postgres fork and eBPF legs, capturing each
    leg's full output to a 0600 log in state and printing only
    its short result line. eBPF attaches live by default on
@@ -92,6 +102,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -169,6 +180,23 @@ class Config:
     @property
     def image(self) -> str:
         return f"{self.registry}/branchbox-proof:{self.tag}"
+
+    @property
+    def registry_address(self) -> str:
+        """Bind address: the cluster-facing reference itself.
+
+        The registry is unauthenticated plain HTTP, so it
+        binds exactly the address the cluster pulls from --
+        never 0.0.0.0 (every interface) and never loopback
+        (the cluster could not pull)."""
+        if ":" in self.registry:
+            return self.registry
+        return f"{self.registry}:5000"
+
+    def pinned_image(self, digest: str) -> str:
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""):
+            raise ValueError("image digest must be sha256:<64 hex>")
+        return f"{self.registry}/branchbox-proof@{digest}"
 
 
 def _is_tmp(path: Path) -> bool:
@@ -390,16 +418,42 @@ def _api_from_cluster_toml(path: Path):
     return None
 
 
-def discover_virtax_env(cfg: Config, env, cwd=None, home=None):
-    """Fill missing VIRTAX_API / VIRTAX_API_KEY by discovery.
+def _trusted_file(path: Path) -> bool:
+    """Owner-held, not world-writable, not a symlink.
 
-    Explicit env wins. Then an env file (BRANCHBOX_PROOF_ENV,
-    ./.bug-hunt.env -- the bug-hunt convention -- ./.branchbox.env, ~/.branchbox.env, $STATE/env). Then cluster.toml for
-    the address and ``.virtax-state/api-key`` next to it (the
-    operator key virtax-install mints) for the key. Returns
-    (env, sources) where sources labels each value's origin
-    for the short line; values themselves are never printed,
-    logged, or copied into state.
+    Discovery reads credentials and the endpoint they will be
+    sent to; a file another local user can rewrite (or a
+    symlink planted where one is expected) is not a trusted
+    source for either half of the pair."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if info.st_mode & 0o002:
+        return False
+    return info.st_uid == os.geteuid()
+
+
+def discover_virtax_env(cfg: Config, env, cwd=None, home=None):
+    """Fill VIRTAX_API / VIRTAX_API_KEY from ONE trusted source.
+
+    The pair is accepted only whole, from a single source:
+    both explicit env, both in one env file
+    (BRANCHBOX_PROOF_ENV, ./.bug-hunt.env -- the bug-hunt
+    convention -- ./.branchbox.env, ~/.branchbox.env,
+    $STATE/env), or cluster.toml for the address plus
+    ``.virtax-state/api-key`` beside that same cluster.toml.
+    Values are never combined across sources: pairing a real
+    key with an endpoint from a planted env file would send
+    the key to that endpoint, and pairing a planted key with
+    the real endpoint is the same confusion reversed. A lone
+    explicit value therefore stays lone (the other half is
+    reported missing, legs fail closed). Env/key files must
+    be owner-held and not world-writable. Returns
+    (env, sources); values are never printed, logged, or
+    copied into state.
     """
     env = dict(env)
     cwd = Path.cwd() if cwd is None else Path(cwd)
@@ -408,8 +462,11 @@ def discover_virtax_env(cfg: Config, env, cwd=None, home=None):
         "api": "env" if env.get("VIRTAX_API") else "missing",
         "key": "env" if env.get("VIRTAX_API_KEY") else "missing",
     }
-    if sources["api"] != "missing" and sources["key"] != "missing":
+    if "missing" not in sources.values():
         return env, sources
+    if "missing" in sources.values() and \
+            sources != {"api": "missing", "key": "missing"}:
+        return env, sources  # lone explicit half: never pair it
     env_files = []
     if env.get("BRANCHBOX_PROOF_ENV"):
         env_files.append(Path(env["BRANCHBOX_PROOF_ENV"])
@@ -417,43 +474,30 @@ def discover_virtax_env(cfg: Config, env, cwd=None, home=None):
     env_files += [cwd / ".bug-hunt.env", cwd / ".branchbox.env",
                   home / ".branchbox.env", cfg.state / "env"]
     for env_file in env_files:
-        if not env_file.is_file():
+        if not _trusted_file(env_file):
             continue
         found = _parse_env_file(env_file)
-        for key, label in (("VIRTAX_API", "api"),
-                           ("VIRTAX_API_KEY", "key")):
-            if sources[label] == "missing" and found.get(key):
-                env[key] = found[key]
-                sources[label] = "env-file"
-        if sources["api"] != "missing" and \
-                sources["key"] != "missing":
-            return env, sources
+        if found.get("VIRTAX_API") and found.get("VIRTAX_API_KEY"):
+            env["VIRTAX_API"] = found["VIRTAX_API"]
+            env["VIRTAX_API_KEY"] = found["VIRTAX_API_KEY"]
+            return env, {"api": "env-file", "key": "env-file"}
     toml_path = find_cluster_toml(cfg, cwd=cwd, home=home)
-    if sources["api"] == "missing" and toml_path is not None:
+    if toml_path is not None:
         api = _api_from_cluster_toml(toml_path)
-        if api:
-            env["VIRTAX_API"] = api
-            sources["api"] = "cluster-toml"
-    if sources["key"] == "missing":
-        key_paths = []
-        if toml_path is not None:
-            key_paths.append(toml_path.parent /
-                             ".virtax-state" / "api-key")
-        key_paths += [cwd / ".virtax-state" / "api-key",
-                      home / ".virtax-state" / "api-key"]
-        for key_path in key_paths:
+        key_path = toml_path.parent / ".virtax-state" / "api-key"
+        if api and _trusted_file(key_path):
             try:
                 value = key_path.read_text(
                     errors="replace").strip().splitlines()
             except OSError:
-                continue
+                value = []
             if value and value[0].strip() and not any(
                     ch.isspace() for ch in value[0].strip()):
+                env["VIRTAX_API"] = api
                 env["VIRTAX_API_KEY"] = value[0].strip()
-                sources["key"] = "virtax-state"
-                break
+                return env, {"api": "cluster-toml",
+                             "key": "virtax-state"}
     return env, sources
-
 
 def ensure_state(cfg: Config) -> None:
     for sub in ("", "bin", "registry-data", "logs", "results"):
@@ -471,6 +515,72 @@ def _install_persistent(source: Path, dest: Path) -> Path:
     os.replace(tmp, dest)
     return dest
 
+
+
+def _sha256_file(path: Path):
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _binary_pin_path(name: str, cfg: Config) -> Path:
+    return cfg.state / "bin" / f"{name}.sha256"
+
+
+def _record_binary_pin(name: str, cfg: Config, digest: str) -> None:
+    """Record a bootstrap-verified binary hash in state (0600).
+
+    Crane's upstream pin covers the release tarball, not the
+    extracted binary, so the hash recorded here -- taken from
+    the tarball-verified extraction -- is the pin every later
+    persistent/adopted crane is checked against."""
+    path = _binary_pin_path(name, cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+    tmp.write_text(digest + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _binary_pin(name: str, cfg: Config, machine=None):
+    """The sha256 a binary must match before it may run, or
+    None when there is no pin to check against (bootstrap-only
+    then: an unverifiable binary is never adopted)."""
+    if name == "virtax-install":
+        arch = VIRTAX_INSTALL_ARCH.get(
+            (machine or platform.machine()).lower())
+        return VIRTAX_INSTALL_SHA256.get(arch) if arch else None
+    if name == "crane":
+        path = _binary_pin_path(name, cfg)
+        if not _trusted_file(path):
+            return None
+        try:
+            value = path.read_text(errors="replace").strip()
+        except OSError:
+            return None
+        return value if re.fullmatch(r"[0-9a-f]{64}", value) \
+            else None
+    return None
+
+
+def _probe_binary(name: str, path: Path, runner) -> bool:
+    probes = ("version",) if name == "crane" else \
+        ("--version", "--help")
+    for probe in probes:
+        try:
+            check = runner([str(path), probe],
+                           capture_output=True, text=True,
+                           timeout=30)
+        except Exception:  # noqa: BLE001 - try next probe
+            continue
+        if check.returncode == 0:
+            return True
+    return False
 
 def bootstrap_crane(cfg: Config, env=None, opener=None,
                     runner=subprocess.run, machine=None) -> Path:
@@ -532,6 +642,7 @@ def bootstrap_crane(cfg: Config, env=None, opener=None,
         dest.unlink(missing_ok=True)
         raise RuntimeError(
             "crane-bootstrap-failed: version-check")
+    _record_binary_pin("crane", cfg, _sha256_file(dest))
     return dest
 
 
@@ -584,6 +695,8 @@ def bootstrap_virtax_install(cfg: Config, env=None, opener=None,
         except Exception:  # noqa: BLE001 - try next probe
             continue
         if check.returncode == 0:
+            _record_binary_pin(
+                "virtax-install", cfg, _sha256_file(dest))
             return dest
     dest.unlink(missing_ok=True)
     raise RuntimeError(
@@ -594,50 +707,69 @@ def resolve_binary(name: str, cfg: Config, env=None,
                    which=shutil.which, runner=subprocess.run,
                    opener=None, machine=None, cwd=None,
                    home=None) -> Path:
-    """Persistent binary or fail closed.
+    """Hash-verified persistent binary or fail closed.
 
-    Order: $STATE/bin/<name>, explicit env override, PATH,
-    ./<name>, beside cluster.toml (where virtax-install is
-    documented to live -- the runner never looked there and
-    reported not-found with the binary one directory away),
-    ~/<name>, /tmp/<name>. Anything found outside
-    persistent state is copied in first, so a reboot (or a tmp
-    cleanup) cannot take the runner's tools with it. The copy
-    is verified by running `<name> version` when the tool has
-    one (crane) -- a truncated tmp download must not become
-    the persistent copy.
+    A binary runs only when its sha256 matches a pin (see
+    _binary_pin): the persistent copy, an explicit override,
+    PATH, ./<name>, beside cluster.toml, ~/<name> and
+    /tmp/<name> are all checked the same way, and a mismatch
+    is never executed -- the old resolve adopted whatever it
+    found first (a planted /tmp/crane became the persistent
+    registry daemon; virtax-install was not even probed).
+    With no pin to check against (crane before its first
+    bootstrap, an arch with no pinned release) adoption is
+    refused outright and only the pinned bootstrap may
+    install the binary. A persistent copy that fails its pin
+    is deleted, never run, and replaced by bootstrap.
     """
     env = os.environ if env is None else env
     dest = cfg.state / "bin" / name
-    if dest.is_file() and os.access(dest, os.X_OK):
-        return dest
-    override = env.get(f"BRANCHBOX_{name.upper().replace('-', '_')}_BIN")
-    candidates = []
-    if override:
-        candidates.append(Path(override).expanduser())
-    found = which(name)
-    if found:
-        candidates.append(Path(found))
-    cwd = Path.cwd() if cwd is None else Path(cwd)
-    home = Path.home() if home is None else Path(home)
-    candidates.append(cwd / name)
-    toml_path = find_cluster_toml(cfg, cwd=cwd, home=home)
-    if toml_path is not None:
-        candidates.append(toml_path.parent / name)
-    candidates += [home / name, Path("/tmp") / name]
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+    pin = _binary_pin(name, cfg, machine)
+    if dest.is_symlink():
+        dest.unlink()  # never execute through a planted link
+    elif dest.is_file():
+        if pin and os.access(dest, os.X_OK) and \
+                _sha256_file(dest) == pin:
+            return dest
+        # Unverifiable or tampered persistent copy: remove it
+        # (and a crane record that no longer describes a
+        # trusted binary) and fall through to bootstrap.
+        dest.unlink(missing_ok=True)
+        if name == "crane":
+            _binary_pin_path(name, cfg).unlink(missing_ok=True)
+            pin = None
+    if pin:
+        override = env.get(
+            f"BRANCHBOX_{name.upper().replace('-', '_')}_BIN")
+        candidates = []
+        if override:
+            candidates.append(Path(override).expanduser())
+        found = which(name)
+        if found:
+            candidates.append(Path(found))
+        cwd = Path.cwd() if cwd is None else Path(cwd)
+        home = Path.home() if home is None else Path(home)
+        candidates.append(cwd / name)
+        toml_path = find_cluster_toml(cfg, cwd=cwd, home=home)
+        if toml_path is not None:
+            candidates.append(toml_path.parent / name)
+        candidates += [home / name, Path("/tmp") / name]
+        for candidate in candidates:
+            if not (candidate.is_file()
+                    and os.access(candidate, os.X_OK)):
+                continue
+            if _sha256_file(candidate) != pin:
+                continue  # unverified: never copied, never run
             installed = _install_persistent(candidate, dest)
-            if name == "crane":
-                check = runner([str(installed), "version"],
-                               capture_output=True, text=True,
-                               timeout=30)
-                if check.returncode != 0:
-                    installed.unlink(missing_ok=True)
-                    raise RuntimeError(
-                        "crane-broken: copy failed "
-                        "`crane version`; place a working "
-                        f"crane at {dest}")
+            # Re-hash the installed copy: the candidate could
+            # have been swapped between check and copy.
+            if _sha256_file(installed) != pin or \
+                    not _probe_binary(name, installed, runner):
+                installed.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"{name}-broken: hash-verified copy failed "
+                    f"its version probe; bootstrap or place a "
+                    f"pin-matching {name} at {dest}")
             return installed
     if name == "crane" and \
             env.get("BRANCHBOX_CRANE_BOOTSTRAP") != "0":
@@ -647,9 +779,9 @@ def resolve_binary(name: str, cfg: Config, env=None,
         return bootstrap_virtax_install(
             cfg, env, opener, runner, machine)
     raise RuntimeError(
-        f"{name}-not-found: place it at {dest} (persistent, "
-        "not /tmp) and re-run")
-
+        f"{name}-not-found: no pin-verified {name} and "
+        f"bootstrap disabled; place a pin-matching copy at "
+        f"{dest} (persistent, not /tmp) and re-run")
 
 def registry_healthy(registry: str, opener=None,
                      timeout=2.0) -> bool:
@@ -681,17 +813,71 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _pid_cmdline(pid: int):
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return [part.decode(errors="replace")
+            for part in raw.split(b"\0") if part]
+
+
 def _pid_is_registry(pid: int, cfg: Config) -> bool:
+    """Our crane --disk daemon, bound to the exact
+    cluster-facing address. A daemon bound wider (the old
+    0.0.0.0 bind) is ours by disk but not reusable: it is
+    stopped and restarted on the exact address."""
     if not _pid_alive(pid):
         return False
+    argv = _pid_cmdline(pid)
+    if argv is None:
+        return False  # cannot identify it: never reuse/kill
+    def flag_value(flag):
+        return argv[argv.index(flag) + 1] \
+            if flag in argv and argv.index(flag) + 1 < len(argv) \
+            else None
+    return "registry" in argv and "serve" in argv and \
+        flag_value("--disk") == str(cfg.state / "registry-data") \
+        and flag_value("--address") == cfg.registry_address
+
+
+def _pid_is_our_disk_daemon(pid: int, cfg: Config) -> bool:
+    """Our --disk daemon whatever address it bound (used only
+    to stop a legacy wide-bound daemon before restarting)."""
+    if not _pid_alive(pid):
+        return False
+    argv = _pid_cmdline(pid)
+    if argv is None:
+        return False
+    return "registry" in argv and "serve" in argv and \
+        str(cfg.state / "registry-data") in argv
+
+
+def stop_registry(cfg: Config, killer=None, pid_alive=None,
+                  pid_checker=None, sleep=time.sleep) -> bool:
+    """Stop the pidfile registry daemon; True when none runs.
+
+    The registry is unauthenticated, so a run must not leave
+    it listening. Only a pid identified as our --disk daemon
+    is signalled; an unidentified pid is left alone and
+    reported unstopped (False) rather than killed blind."""
+    killer = killer or os.kill
+    pid_alive = pid_alive or _pid_alive
+    pid_checker = pid_checker or _pid_is_our_disk_daemon
+    pidfile = cfg.state / "registry.pid"
     try:
-        cmdline = pathlib.Path(
-            f"/proc/{pid}/cmdline").read_bytes() \
-            .replace(b"\0", b" ").decode(errors="replace")
-    except OSError:
-        return True  # no /proc to check against; alive is enough
-    return "registry" in cmdline and "serve" in cmdline and \
-        str(cfg.state / "registry-data") in cmdline
+        pid = int(pidfile.read_text().strip())
+    except (OSError, ValueError):
+        return True
+    if not pid or not pid_alive(pid):
+        pidfile.unlink(missing_ok=True)
+        return True
+    if not pid_checker(pid, cfg):
+        return False
+    stopped = _stop_daemon(pid, killer, pid_alive, sleep)
+    if stopped:
+        pidfile.unlink(missing_ok=True)
+    return stopped
 
 
 def _stop_daemon(pid: int, killer, pid_alive, sleep) -> bool:
@@ -720,13 +906,16 @@ def ensure_registry(cfg: Config, crane: Path, opener=None,
 
     Returns "reused", "started" or "restarted". A healthy
     registry this runner did not start (no pidfile, or pidfile
-    process is not our crane --disk daemon) is refused: the
-    old hand-started in-memory registry answered /v2/ exactly
-    like a persistent one, right up until reboot ate every
-    tag. The daemon is deliberately left running with its
-    pidfile in state; the next run reuses it, and a reboot
-    only costs a restart because binary and --disk data
-    persist.
+    process is not our crane --disk daemon on the exact
+    cluster-facing address) is refused: the old hand-started
+    in-memory registry answered /v2/ exactly like a persistent
+    one, right up until reboot ate every tag. Our own daemon
+    bound wider than the cluster-facing address (legacy
+    0.0.0.0) is stopped and restarted bound exactly. The
+    caller stops the daemon when the run ends (stop_registry):
+    unauthenticated plain HTTP must not be left listening,
+    and a reboot only costs a restart because binary and
+    --disk data persist.
 
     A pidfile daemon that is ours but not answering is stale
     (wedged listener, dead disk path): it still owns the
@@ -749,15 +938,27 @@ def ensure_registry(cfg: Config, crane: Path, opener=None,
         except (OSError, ValueError):
             return 0
 
+    restarted = False
     if registry_healthy(cfg.registry, opener):
         pid = read_pid()
         if pid and pid_checker(pid, cfg):
             return "reused"
-        raise RuntimeError(
-            "external-registry: already serving on the "
-            "reference but not the persistent crane --disk "
-            "daemon; stop it and re-run")
-    restarted = False
+        if pid and _pid_is_our_disk_daemon(pid, cfg):
+            # Ours by disk, bound wider than the exact
+            # cluster-facing address: stop and restart bound
+            # exactly instead of reusing the wide bind.
+            if not _stop_daemon(pid, killer, pid_alive, sleep):
+                raise RuntimeError(
+                    "registry-stale-unstoppable: wide-bound "
+                    f"registry pid {pid} could not be stopped; "
+                    "stop it and re-run")
+            pidfile.unlink(missing_ok=True)
+            restarted = True
+        else:
+            raise RuntimeError(
+                "external-registry: already serving on the "
+                "reference but not the persistent crane --disk "
+                "daemon; stop it and re-run")
     pid = read_pid()
     if pid and pid_checker(pid, cfg):
         # Ours but silent. One failed probe could be a slow
@@ -775,15 +976,13 @@ def ensure_registry(cfg: Config, crane: Path, opener=None,
         restarted = True
     elif pid and not pid_alive(pid):
         pidfile.unlink(missing_ok=True)  # stale pidfile only
-    port = cfg.registry.rsplit(":", 1)[1] \
-        if ":" in cfg.registry else "5000"
     for attempt in (1, 2):
         log = open(cfg.state / "logs" / "registry.log", "ab")
         os.chmod(cfg.state / "logs" / "registry.log", 0o600)
         try:
             proc = popen(
                 [str(crane), "registry", "serve",
-                 "--address", f"0.0.0.0:{port}",
+                 "--address", cfg.registry_address,
                  "--disk", str(cfg.state / "registry-data")],
                 stdout=log, stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL, start_new_session=True,
@@ -1020,7 +1219,17 @@ command = ["/branchbox-service", "host"]
     return rendered
 
 
-def apply_cluster_toml(cfg: Config, cwd=None, home=None) -> Path:
+def apply_cluster_toml(cfg: Config, image: str, cwd=None,
+                       home=None) -> Path:
+    # Digest-pinned only: a mutable tag in cluster.toml could
+    # be swapped in the unauthenticated registry between
+    # verification and the cluster pull.
+    if not re.fullmatch(
+            re.escape(cfg.registry)
+            + r"/branchbox-proof@sha256:[0-9a-f]{64}", image or ""):
+        raise RuntimeError(
+            "image-not-pinned: cluster.toml image must be "
+            f"{cfg.registry}/branchbox-proof@sha256:<digest>")
     path = find_cluster_toml(cfg, cwd=cwd, home=home)
     if path is None:
         raise RuntimeError(
@@ -1028,7 +1237,7 @@ def apply_cluster_toml(cfg: Config, cwd=None, home=None) -> Path:
             "BRANCHBOX_CLUSTER_TOML")
     original = path.read_text()
     try:
-        rendered = render_cluster_toml(original, cfg.image)
+        rendered = render_cluster_toml(original, image)
     except RuntimeError as error:
         # Last resort: the state backup from a previous good
         # apply. A guest file damaged outside the managed
@@ -1039,7 +1248,7 @@ def apply_cluster_toml(cfg: Config, cwd=None, home=None) -> Path:
                 or not backup.is_file():
             raise
         rendered = render_cluster_toml(
-            backup.read_text(), cfg.image)
+            backup.read_text(), image)
     if rendered != original:
         backup = cfg.state / "cluster.toml.bak"
         # Only a parseable original becomes the backup; a
@@ -1098,9 +1307,16 @@ def run_leg(name: str, argv, prefix: str, cfg: Config,
                 f"reason={name}:timeout-{int(timeout)}s "
                 "cleanup=false")
     if prefix == "PROOF-IMAGE-RESULT":
-        ok = code == 0 and "manifest=ok" in line
+        # manifest=ok without the verified digest cannot pin
+        # cluster.toml/env, so it does not count as verified.
+        ok = code == 0 and "manifest=ok" in line and bool(
+            re.search(r"\bdigest=sha256:[0-9a-f]{64}\b", line))
     elif prefix == "CLUSTER-RESULT":
         ok = code == 0
+        # exit=4 alone hid the cause for a whole live run:
+        # virtax-install up failing on service machine create
+        # must name that class in the short line, not only in
+        # the state log nobody can scrape from the terminal.
         reason = "" if ok else \
             f" reason={classify_cluster_up(output)}"
         line = (f"CLUSTER-RESULT up={'ok' if ok else 'failed'} "
@@ -1111,10 +1327,40 @@ def run_leg(name: str, argv, prefix: str, cfg: Config,
     return line, code, ok
 
 
+def classify_cluster_up(output: str) -> str:
+    """One-token reason for a failed ``virtax-install up``."""
+    text = (output or "").lower()
+    for needles, code in (
+            (("machine create", "create machine",
+              "creating machine", "machine-create"),
+             "machine-create"),
+            (("no such image", "manifest unknown",
+              "pull access denied", "failed to pull",
+              "image pull"), "image-pull"),
+            (("connection refused",), "connection-refused"),
+            (("permission denied",), "permission-denied"),
+            (("already exists",), "already-exists"),
+            (("timed out", "deadline"), "timed-out"),
+            (("toml", "parse error", "invalid config"),
+             "toml-invalid"),
+            (("no space", "disk full"), "assets-no-room"),
+            (("unauthorized", "authentication"),
+             "auth-failed")):
+        if any(needle in text for needle in needles):
+            return f"cluster:{code}"
+    return "cluster:up-failed"
+
+def proof_image_digest(line: str):
+    match = re.search(r"\bdigest=(sha256:[0-9a-f]{64})\b",
+                      line or "")
+    return match.group(1) if match else None
+
+
 def run_all(cfg: Config, env=None, runner=subprocess.run,
             opener=None, popen=subprocess.Popen,
             which=shutil.which, out=print, cwd=None,
-            home=None) -> int:
+            home=None, registry_killer=None,
+            registry_pid_alive=None) -> int:
     env = dict(os.environ if env is None else env)
     ensure_state(cfg)
     # Auto-discover API address/key (env file, cluster.toml,
@@ -1142,11 +1388,14 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
     os.close(fd)
     lines, exits, verdicts = [], {}, {}
     crane = None
+    registry_running = False
+    pinned = None
     try:
         # --- persistent registry -------------------------------
         try:
             crane = resolve_binary("crane", cfg, env, which, runner)
             state = ensure_registry(cfg, crane, opener, popen)
+            registry_running = True
             line = (f"REGISTRY-RESULT state={state} "
                     f"ref={cfg.registry} disk=persistent "
                     "crane=persistent")
@@ -1161,6 +1410,10 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
 
         # --- proof image (only then cluster.toml) --------------
         push_env = dict(env)
+        # The push/build leg never needs the cluster credential;
+        # do not hand it to docker/buildx or the push script.
+        push_env.pop("VIRTAX_API_KEY", None)
+        push_env.pop("VIRTAX_API", None)
         push_env["PROOF_PUSH_LOG"] = str(
             cfg.state / "logs" / "proof-image-push.log")
         # The registry is plain HTTP; docker/buildx would
@@ -1174,6 +1427,8 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
             ["sh", str(ROOT / "examples" / "push_proof_image.sh"),
              cfg.image],
             "PROOF-IMAGE-RESULT", cfg, push_env, runner)
+        if ok:
+            pinned = cfg.pinned_image(proof_image_digest(line))
         lines.append(line)
         exits["proof-image"] = code
         verdicts["image"] = ok
@@ -1182,7 +1437,8 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         # --- cluster converge ----------------------------------
         if ok:
             try:
-                toml_path = apply_cluster_toml(cfg, cwd=cwd, home=home)
+                toml_path = apply_cluster_toml(cfg, pinned, cwd=cwd,
+                                          home=home)
                 install = resolve_binary(
                     "virtax-install", cfg, env, which, runner,
                     cwd=cwd, home=home)
@@ -1193,8 +1449,10 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
                     cwd=str(toml_path.parent))
                 if not ok_up:
                     # Converge is idempotent; a service
-                    # machine-create error on first up must
-                    # not wedge the whole run.
+                    # machine-create error on first up (leaked
+                    # half-created service machine, registry
+                    # pull race) must not wedge the whole run
+                    # when a second converge can finish it.
                     line, code, ok_up = run_leg(
                         "cluster-up",
                         [str(install), "up", str(toml_path)],
@@ -1219,7 +1477,7 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         # --- live legs (independent; all attempted) ------------
         leg_env = dict(env)
         leg_env.pop("PROOF_REGISTRY_PASSWORD", None)
-        leg_env["BRANCHBOX_PROOF_IMAGE"] = cfg.image
+        leg_env["BRANCHBOX_PROOF_IMAGE"] = pinned or cfg.image
         leg_env["BRANCHBOX_PROOF_QUIET"] = "1"
         leg_env["BRANCHBOX_PG_QUIET"] = "1"
         # Postgres overall deadline must land before the
@@ -1278,6 +1536,15 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
             verdicts[name] = ok_leg
             out(line)
 
+        # Unauthenticated registry must not outlive the run.
+        registry_stopped = True
+        if registry_running:
+            registry_stopped = stop_registry(
+                cfg, killer=registry_killer,
+                pid_alive=registry_pid_alive)
+            registry_running = False
+            if not registry_stopped:
+                verdicts["registry"] = False
         passed = all(verdicts.values())
         stamp = time.strftime("%Y%m%d-%H%M%S")
         results = cfg.state / "results" / \
@@ -1297,9 +1564,14 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
                 ("postgres", "postgres-fork"),
                 ("ebpf", "ebpf-load")))
         out(f"LIVE-PROOF-RESULT passed={str(passed).lower()} "
-            f"{flags} results={results} sha256={digest}")
+            f"{flags} registry_stopped="
+            f"{str(registry_stopped).lower()} "
+            f"results={results} sha256={digest}")
         return 0 if passed else 1
     finally:
+        if registry_running:
+            stop_registry(cfg, killer=registry_killer,
+                          pid_alive=registry_pid_alive)
         lock.unlink(missing_ok=True)
 
 
