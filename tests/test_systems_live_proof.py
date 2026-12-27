@@ -119,7 +119,7 @@ class FakePgBox:
         if "WHERE id=2" in script:
             return FakeExec(0, "1" if 2 in rows else "0")
         if "pg_current_wal_lsn" in script:
-            return FakeExec(0, "0/16B3748|f")
+            return FakeExec(0, "0/16B3748|false")  # boolean||text renders false, not f
         return FakeExec(0, "")
 
 
@@ -414,3 +414,27 @@ class LiveFailureRegressionTests(unittest.TestCase):
         result = json.loads(lines[1].split(" ", 1)[1])
         self.assertTrue(result["positive_control"])
         self.assertTrue(result["cleanup"])
+
+
+class ManifestEbpfDiagRegressionTests(unittest.TestCase):
+    def test_ebpf_bad_cli_still_short_line(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as ctx:
+                ebpf.main([])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("EBPF-LOAD-RESULT passed=false",
+                      out.getvalue())
+
+    def test_ebpf_detach_runner_raises_still_short_line(self):
+        runner = FakeRunner()
+        orig = runner.__call__
+        def boom(argv, capture_output=True, text=True, timeout=60):
+            if argv[:3] == ["tc", "filter", "del"]:
+                raise FileNotFoundError("tc missing")
+            return orig(argv, capture_output=capture_output,
+                        text=text, timeout=timeout)
+        code, lines, _ = run_ebpf(runner=boom)
+        self.assertEqual(code, 1)
+        self.assertTrue(lines[0].startswith("EBPF-LOAD-RESULT"))
+        self.assertIn("cleanup", lines[0])

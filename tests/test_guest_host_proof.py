@@ -853,7 +853,8 @@ class PushProofImageTests(unittest.TestCase):
 
     def _run_script(self, tmp, image, manifest_code="200", extra=(),
                     blob_code="200", crane=True, docker_fail="",
-                    env_extra=None):
+                    env_extra=None, manifest_body=None,
+                    manifest_digest=None):
         import os
         import subprocess
         import tempfile  # noqa: F401  (tmp is a TemporaryDirectory)
@@ -923,10 +924,9 @@ class PushProofImageTests(unittest.TestCase):
             "    printf '%s' \"$code\" ;;\n"
             "  *)\n"
             '    code="${FAKE_MANIFEST_CODE:-200}"\n'
-            '    printf \'%s\' \'{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":42},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","size":123}]}\' >"$body"\n'
+            '    case "$url" in */manifests/sha256:*) FAKE_MANIFEST_BODY= ;; esac; if [ -n "$FAKE_MANIFEST_BODY" ]; then printf \'%s\' "$FAKE_MANIFEST_BODY" >"$body"; else printf \'%s\' \'{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":42},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","size":123}]}\' >"$body"; fi\n'
             "    if [ \"$code\" = 200 ]; then\n"
-            "      printf 'HTTP/1.1 200 OK\\r\\nDocker-Content-Digest: "
-            "sha256:2baa7be591cbb927c69a065c3bf691befdbf3867aa1194070ea096a50df65ea0\\r\\n\\r\\n' >\"$headers\"\n"
+            '      printf "HTTP/1.1 200 OK\\r\\nDocker-Content-Digest: ${FAKE_MANIFEST_DIGEST:-sha256:2baa7be591cbb927c69a065c3bf691befdbf3867aa1194070ea096a50df65ea0}\\r\\n\\r\\n" >"$headers"\n'
             "    else\n"
             "      printf 'HTTP/1.1 %s\\r\\n\\r\\n' \"$code\" >\"$headers\"\n"
             "    fi\n"
@@ -940,6 +940,8 @@ class PushProofImageTests(unittest.TestCase):
         env["FAKE_MANIFEST_CODE"] = manifest_code
         env["FAKE_BLOB_CODE"] = blob_code
         env["FAKE_DOCKER_FAIL"] = docker_fail
+        env["FAKE_MANIFEST_BODY"] = manifest_body or ""
+        env["FAKE_MANIFEST_DIGEST"] = manifest_digest or ""
         env["PROOF_MANIFEST_ATTEMPTS"] = "1"
         env["PROOF_PUSH_LOG"] = str(pathlib.Path(tmp) / "push.log")
         # Never touch the real daemon.json from tests, and
@@ -977,7 +979,7 @@ class PushProofImageTests(unittest.TestCase):
             # HTTPS and dies); crane pushes the OCI layout
             # over plain HTTP instead.
             self.assertIn("type=oci,dest=", log)
-            self.assertIn("crane push --insecure", log)
+            self.assertIn("crane push --insecure --platform linux/amd64", log)
             self.assertIn("10.0.2.15:5000/branchbox-proof:7", log)
             self.assertNotIn("push=true", log)
             self.assertNotIn("registry.insecure", log)
@@ -989,6 +991,20 @@ class PushProofImageTests(unittest.TestCase):
                 "http://10.0.2.15:5000/v2/branchbox-proof/manifests/7",
                 log)
             self.assertIn("/v2/branchbox-proof/tags/list", log)
+
+    def test_oci_index_manifest_resolved(self):
+        # crane push of an OCI layout without --platform pushes
+        # the index; verify must resolve the platform child.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            run, log = self._run_script(
+                tmp, "10.0.2.15:5000/branchbox-proof:7",
+                manifest_body='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:2baa7be591cbb927c69a065c3bf691befdbf3867aa1194070ea096a50df65ea0","size":400,"platform":{"os":"linux","architecture":"amd64"}}]}',
+                manifest_digest='sha256:5532da503c9906b614e5e73a3ae488dbfc66b492d2ce587866e0004f615b2f0a')
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("manifest=ok", run.stdout)
+            self.assertIn("blobs=2", run.stdout)
+            self.assertIn("/manifests/sha256:2baa7be591cbb927c69a065c3bf691befdbf3867aa1194070ea096a50df65ea0", log)
 
     def test_manifest_404_fails_closed(self):
         import tempfile

@@ -227,16 +227,21 @@ def write_diag(mode, stage, reason=None, exit_code=None,
                "reason": sanitize_token(reason) if reason else None,
                "exit": exit_code if isinstance(exit_code, int)
                else None}
+    written = 0
     for path in (diag_paths(mode) if paths is None else paths):
         try:
             tmp = f"{path}.tmp{os.getpid()}"
             with open(tmp, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, sort_keys=True)
             os.replace(tmp, path)
-            return 1  # first writable candidate wins
+            written += 1
         except OSError:
             continue
-    return 0
+    # ALL candidates, not first-wins: the guest service may run
+    # in a mount namespace whose /tmp is not the machine /tmp
+    # the client exec reads, while cwd (service files root) is
+    # shared -- first-wins /tmp hid the diag from the client.
+    return written
 
 
 def parse_diag_payload(text):
@@ -949,6 +954,8 @@ def run_client(client=None, *, env=None, now=time.monotonic,
                         f"declared hooks {HOOKS} not in listed {hooks}"
         except Exception as error:  # noqa: BLE001 - leg failure
             result["errors"]["guest_listed"] = _err(error)
+            result["guest_reason"] = startup_reason(
+                "guest-listed", error)
         try:
             hosts = client.host_service.list()
             result["listed_host"] = [s.name for s in hosts]
@@ -965,6 +972,8 @@ def run_client(client=None, *, env=None, now=time.monotonic,
                         "(BRANCHBOX_HOST_AT / cluster.toml drift)")
         except Exception as error:  # noqa: BLE001 - leg failure
             result["errors"]["host_listed"] = _err(error)
+            result["host_reason"] = startup_reason(
+                "host-listed", error)
 
         if result["guest_listed"] and result["host_listed"]:
             machine_id, network_id = _run_machine_legs(
@@ -1036,6 +1045,10 @@ def _run_machine_legs(client, settings, result, deadline, *,
             wait=True, timeout=max(1, int(min(180, remaining))))
     except Exception as error:  # noqa: BLE001 - leg failure
         result["errors"]["machine_create"] = _err(error)
+        result.setdefault("guest_reason", startup_reason(
+            "machine-create", error))
+        result.setdefault("host_reason", startup_reason(
+            "machine-create", error))
         # No machine id was handed back; the network (if created)
         # still goes through cleanup so it cannot leak either.
         return None, network_id
@@ -1048,6 +1061,8 @@ def _run_machine_legs(client, settings, result, deadline, *,
     except Exception as error:  # noqa: BLE001 - leg failure
         result["errors"]["guest_echo"] = \
             f"add_service failed: {_err(error)}"
+        result["guest_reason"] = startup_reason(
+            "add-service", error)
     else:
         def echo_attempt():
             try:

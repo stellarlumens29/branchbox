@@ -389,10 +389,17 @@ def run_proof(*, interface, allow, probe_allow=None,
         result["reason"] = classify(stage, error)
     finally:
         if not dry_run:
-            result["detached"], result["cleanup"] = _detach(
-                interface, attached, runner, result)
+            try:
+                result["detached"], result["cleanup"] = _detach(
+                    interface, attached, runner, result)
+            except Exception as error:  # noqa: BLE001
+                result["detached"] = result["cleanup"] = False
+                result["errors"]["cleanup"] = _sanitize(error)
             if setup_veth:
-                veth_errors = _teardown_veth(runner, veth_proc)
+                try:
+                    veth_errors = _teardown_veth(runner, veth_proc)
+                except Exception as error:  # noqa: BLE001
+                    veth_errors = [str(error)]
                 if veth_errors:
                     result["cleanup"] = False
                     result["errors"]["veth-cleanup"] = \
@@ -401,8 +408,12 @@ def run_proof(*, interface, allow, probe_allow=None,
             shutil.rmtree(tmp, ignore_errors=True)
     result.update(evaluate(result))
     if "source_sha256" in result:
-        evidence = ebpf_load_evidence(
-            result, compile_ebpf_egress(parse_allow(allow)))
+        try:
+            evidence = ebpf_load_evidence(
+                result, compile_ebpf_egress(parse_allow(allow)))
+        except Exception as error:  # noqa: BLE001
+            evidence = {"passed": False,
+                        "error": _sanitize(error)}
         result["load_evidence"] = evidence
         result["passed"] = bool(result["passed"]
                                 and evidence["passed"])
@@ -416,15 +427,21 @@ def _detach(interface, attached, runner, result):
     if not attached:
         return True, True
     errors = []
-    code, out, err = _run(
-        ["tc", "filter", "del", "dev", interface, "egress"],
-        runner)
-    if code != 0:
-        errors.append(f"filter del: {_sanitize(err)}")
-    code, out, err = _run(
-        ["tc", "filter", "show", "dev", interface, "egress"],
-        runner)
-    gone = code == 0 and "branchbox" not in out
+    try:
+        code, out, err = _run(
+            ["tc", "filter", "del", "dev", interface, "egress"],
+            runner)
+        if code != 0:
+            errors.append(f"filter del: {_sanitize(err)}")
+        code, out, err = _run(
+            ["tc", "filter", "show", "dev", interface, "egress"],
+            runner)
+        gone = code == 0 and "branchbox" not in out
+    except Exception as error:  # noqa: BLE001 - cleanup leg
+        # A missing tc / runner timeout in finally must fail
+        # the cleanup leg, never swallow the short result line.
+        errors.append(f"detach: {_sanitize(error)}")
+        gone = False
     if errors or not gone:
         result["errors"]["cleanup"] = "; ".join(errors)[:400] \
             or "filter still visible after detach"
@@ -439,8 +456,21 @@ def _print(result, env=None):
               json.dumps(result, sort_keys=True), flush=True)
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Terminal contract: even bad CLI usage prints the
+        # short result line (runner captures only that), never
+        # a bare usage error the leg reads as no-short-line.
+        print("EBPF-LOAD-RESULT passed=false dry_run=false "
+              "failed=preflight reason=config:"
+              + re.sub(r"[^a-z0-9:._-]+", "-",
+                       str(message).lower())[:64]
+              + " cleanup=true", flush=True)
+        raise SystemExit(2)
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _Parser(description=__doc__)
     parser.add_argument("--interface", default=None)
     parser.add_argument("--setup-veth", action="store_true",
                         help="disposable veth+netns listener; "
@@ -460,13 +490,20 @@ def main(argv=None) -> int:
                                 or not args.allow):
         parser.error("--interface and --allow required "
                      "unless --setup-veth")
-    return run_proof(interface=args.interface or VETH_HOST,
-                     allow=args.allow,
-                     setup_veth=args.setup_veth,
-                     probe_allow=args.probe_allow,
-                     probe_deny=args.probe_deny,
-                     confirm_attach=args.confirm_attach,
-                     dry_run=args.dry_run)
+    try:
+        return run_proof(
+            interface=args.interface or VETH_HOST,
+            allow=args.allow, setup_veth=args.setup_veth,
+            probe_allow=args.probe_allow,
+            probe_deny=args.probe_deny,
+            confirm_attach=args.confirm_attach,
+            dry_run=args.dry_run)
+    except Exception as error:  # noqa: BLE001 - short line always
+        print("EBPF-LOAD-RESULT passed=false dry_run=false "
+              "failed=preflight reason="
+              + classify("runner", error)
+              + " cleanup=false", flush=True)
+        return 1
 
 
 if __name__ == "__main__":

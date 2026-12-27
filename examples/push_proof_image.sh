@@ -93,6 +93,8 @@ fail() {
   if [ -f "$LOG" ]; then
     TAIL="$(tail -n 60 "$LOG" 2>/dev/null)"
     case "$TAIL" in
+      *manifest-parse-*)
+        REASON="$(printf '%s' "$TAIL" | grep -ao 'manifest-parse-[a-z-]*' | tail -n 1)" ;;
       *"server gave HTTP response to HTTPS client"*|*"first record does not look like a TLS handshake"*)
         REASON=https-to-http-registry ;;
       *"Cannot connect to the Docker daemon"*|*"Is the docker daemon running"*)
@@ -298,10 +300,10 @@ if docker buildx version >>"$LOG" 2>&1; then
         -f examples/Dockerfile.guest-host-proof . \
         >>"$LOG" 2>&1 \
         && tar -xf "$OCI_TAR" -C "$LAYOUT" >>"$LOG" 2>&1; then
-      if "$CRANE" push --insecure "$LAYOUT" "$IMAGE" \
+      if "$CRANE" push --insecure --platform "$PLATFORM" "$LAYOUT" "$IMAGE" \
           >>"$LOG" 2>&1; then
         PUSHED=1
-        echo "pushed via crane --insecure (http registry)" >>"$LOG"
+        echo "pushed via crane --insecure --platform $PLATFORM (http registry, single manifest not index)" >>"$LOG"
       else
         echo "crane push --insecure failed; daemon-config fallback" >>"$LOG"
       fi
@@ -397,38 +399,90 @@ fi
 # fetched (first byte, Range) from the cluster-facing registry,
 # and the config blob says the expected os/architecture.
 command -v python3 >/dev/null 2>&1 || fail manifest-parse -
-BLOBS="$(python3 - "$TMPDIR_WORK/manifest.json" "$DIGEST" <<'PYEOF'
+# crane push of an OCI layout without --platform pushes the
+# layout INDEX (manifests[]), not the image manifest -- that
+# was the manifest-parse live failure. Push now pins
+# --platform, and verify resolves a single-platform OCI index
+# defensively: fetch the child manifest by digest, verify its
+# bytes, then its blobs. Parse failures name their class in
+# the log so fail() can classify reason=manifest-parse-<kind>.
+parse_manifest() {
+  # $1 file, $2 expected digest; prints blob digests, or
+  # CHILD <digest> for an index, or exits with a class code.
+  python3 - "$1" "$2" "${PROOF_IMAGE_PLATFORM:-linux/amd64}" <<'PYEOF'
 import hashlib, json, re, sys
-path, digest = sys.argv[1], sys.argv[2]
+path, digest, platform = sys.argv[1], sys.argv[2], sys.argv[3]
 raw = open(path, "rb").read()
 if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
-    sys.exit(3)
+    print("manifest-parse-digest-mismatch", file=sys.stderr); sys.exit(3)
 try:
     m = json.loads(raw)
 except Exception:
-    sys.exit(4)
-if m.get("mediaType") != "application/vnd.oci.image.manifest.v1+json":
-    sys.exit(5)
-if "manifests" in m:
-    sys.exit(6)
+    print("manifest-parse-not-json", file=sys.stderr); sys.exit(4)
+if not isinstance(m, dict):
+    print("manifest-parse-not-object", file=sys.stderr); sys.exit(4)
+media = m.get("mediaType") or ""
+if "manifests" in m or media.endswith("image.index.v1+json") \
+        or media.endswith("manifest.list.v2+json"):
+    want_os, _, want_arch = platform.partition("/")
+    children = [c for c in (m.get("manifests") or [])
+                if isinstance(c, dict)
+                and (c.get("platform") or {}).get("os") == want_os
+                and (c.get("platform") or {}).get("architecture")
+                == want_arch]
+    if len(children) != 1:
+        # No platform annotation: a single child is unambiguous.
+        all_children = [c for c in (m.get("manifests") or [])
+                        if isinstance(c, dict)]
+        children = all_children if len(all_children) == 1 else []
+    if len(children) != 1 or not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", children[0].get("digest") or ""):
+        print("manifest-parse-index-no-platform-child",
+              file=sys.stderr); sys.exit(6)
+    print("CHILD " + children[0]["digest"])
+    sys.exit(0)
+if media not in ("application/vnd.oci.image.manifest.v1+json", ""):
+    print("manifest-parse-media-type", file=sys.stderr); sys.exit(5)
 config = m.get("config") or {}
 layers = m.get("layers") or []
-if config.get("mediaType") != "application/vnd.oci.image.config.v1+json":
+if config.get("mediaType") not in (
+        "application/vnd.oci.image.config.v1+json", ""):
+    print("manifest-parse-config-media-type", file=sys.stderr)
     sys.exit(7)
 if not layers:
-    sys.exit(8)
+    print("manifest-parse-no-layers", file=sys.stderr); sys.exit(8)
 digests = [config.get("digest", "")]
 for layer in layers:
     if not str(layer.get("mediaType", "")).startswith(
             "application/vnd.oci.image.layer.v1.tar"):
+        print("manifest-parse-layer-media-type", file=sys.stderr)
         sys.exit(9)
     digests.append(layer.get("digest", ""))
 for d in digests:
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", d or ""):
+        print("manifest-parse-bad-digest", file=sys.stderr)
         sys.exit(10)
 print("\n".join(digests))
 PYEOF
-)" || fail manifest-parse -
+}
+BLOBS="$(parse_manifest "$TMPDIR_WORK/manifest.json" "$DIGEST" \
+  2>>"$LOG")" || fail manifest-parse -
+case "$BLOBS" in
+  "CHILD sha256:"*)
+    CHILD_DIGEST="${BLOBS#CHILD }"
+    CHILD_URL="$SCHEME://$REGISTRY/v2/$REPO/manifests/$CHILD_DIGEST"
+    CODE="$(registry_get "$CHILD_URL" \
+      "$TMPDIR_WORK/child.json" "$TMPDIR_WORK/child.headers")" \
+      || CODE="000"
+    [ "$CODE" = "200" ] || fail manifest-child "${CODE:-000}"
+    BLOBS="$(parse_manifest "$TMPDIR_WORK/child.json" \
+      "$CHILD_DIGEST" 2>>"$LOG")" || fail manifest-parse -
+    case "$BLOBS" in
+      CHILD*) fail manifest-parse - ;;
+    esac
+    echo "resolved OCI index child $CHILD_DIGEST" >>"$LOG"
+    ;;
+esac
 BLOB_COUNT=0
 CONFIG_DIGEST=""
 for blob in $BLOBS; do

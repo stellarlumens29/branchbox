@@ -79,10 +79,15 @@ write_diag() {
   # $1 stage, $2 reason token or empty, $3 exit code or empty.
   # Tokens are [a-z0-9:._-] by construction (classify below), so
   # plain printf JSON cannot break out or carry a secret.
+  # Write BOTH /tmp and cwd: the guest service mount namespace
+  # /tmp may not be the machine /tmp the client exec reads,
+  # while cwd (service files root) is shared.
   if [ -n "$2" ]; then reason_json="\"$2\""; else reason_json="null"; fi
   if [ -n "$3" ]; then exit_json="$3"; else exit_json="null"; fi
-  printf '{"exit":%s,"mode":"%s","reason":%s,"stage":"%s"}\n' \
-    "$exit_json" "$mode" "$reason_json" "$1" >"$diag_file" 2>/dev/null || true
+  for target in "$diag_file" "./.branchbox-$mode-diag.json"; do
+    printf '{"exit":%s,"mode":"%s","reason":%s,"stage":"%s"}\n' \
+      "$exit_json" "$mode" "$reason_json" "$1" >"$target" 2>/dev/null || true
+  done
 }
 
 classify_stderr() {

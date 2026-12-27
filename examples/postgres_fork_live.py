@@ -272,18 +272,30 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         result["divergence_isolated"] = bool(
             branch_has and not source_has)
         stage = "evidence"
+        # Real evidence legs, measured on the branch now (not
+        # hardcoded): pg_isready output, SELECT 1, LSN, and
+        # recovery state. Boolean || text renders 'false' in
+        # Postgres, not 'f' -- accepting only 'f' failed this
+        # leg on every healthy branch.
+        code, ready_out, err = _exec(
+            box, branch.machine,
+            "pg_isready -h /tmp -U postgres; "
+            + PSQL + "'SELECT 1'")
+        select_one = code == 0 and ready_out.rstrip().endswith("1")
         code, lsn, err = _exec(box, branch.machine, PSQL + (
             "'SELECT pg_current_wal_lsn() || $$|$$ || "
             "pg_is_in_recovery()'"))
-        lsn_value, _, recovery = lsn.partition("|")
+        lsn_value, _, recovery = lsn.strip().splitlines()[-1] \
+            .partition("|") if lsn.strip() else ("", "", "")
         result["lsn"] = lsn_value.strip()
+        result["recovery"] = recovery.strip().lower()
         plan = PostgresBranchPlan("branchbox_pg_source",
                                   "branchbox_pg_branch", point.id)
         bundle = plan.evidence(
-            pg_isready_out="accepting connections",
-            wal_replayed=recovery.strip() == "f",
+            pg_isready_out=ready_out,
+            wal_replayed=result["recovery"] in ("f", "false"),
             lsn=result["lsn"],
-            select_one=result["branch_ready"])
+            select_one=select_one)
         result["evidence"] = bool(
             bundle["passed"] and result["marker_present"]
             and result["divergence_isolated"])
