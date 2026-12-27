@@ -199,17 +199,52 @@ def _machine_phase(box, machine):
     return phase, code
 
 
+def _boot_log_reasons(box, machine):
+    """Classified reason codes from the machine boot log.
+
+    A stopped source with only "ended-code=N" is a mystery;
+    the boot log tail names it (initdb refusal, no gosu,
+    permission). Reason codes only -- raw log text never
+    enters the result, same rule as guest/host diag."""
+    reasons = []
+    try:
+        for line in box.client.machine.logs(machine, tail=50):
+            text = getattr(line, "text", line)
+            if isinstance(text, (bytes, bytearray)):
+                text = bytes(text).decode(errors="replace")
+            low = str(text).lower()
+            if any(word in low for word in (
+                    "error", "fatal", "refused", "denied",
+                    "not found", "cannot", "no gosu",
+                    "permission", "exited")):
+                code = classify("boot", str(text))
+                if code not in reasons:
+                    reasons.append(code)
+            if len(reasons) >= 4:
+                break
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
+    return reasons
+
+
 def _wait_ready(box, machine, deadline, now, sleep):
     attempts = 0
     last = ""
     while True:
         attempts += 1
-        if attempts == 3 or attempts % 10 == 0:
+        # Phase check from the second attempt on: exec against
+        # a stopped machine can block up to its 30s timeout, so
+        # checking only at attempts 3/10/20 burned minutes of
+        # ready budget before naming a boot that already died.
+        if attempts >= 2:
             phase, code = _machine_phase(box, machine)
             if phase in ("stopped", "failed"):
+                reasons = _boot_log_reasons(box, machine)
+                suffix = (" boot=" + ",".join(reasons)
+                          if reasons else "")
                 return False, attempts, (
                     f"machine stopped phase={phase} "
-                    f"ended-code={code}")
+                    f"ended-code={code}{suffix}")
         try:
             remaining = deadline - now()
             if remaining <= 0:

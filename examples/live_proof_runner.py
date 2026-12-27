@@ -125,6 +125,22 @@ CRANE_SHA256 = {
 }
 CRANE_ARCH = {"x86_64": "x86_64", "amd64": "x86_64",
               "aarch64": "arm64", "arm64": "arm64"}
+# Pinned virtax-install bootstrap, same pattern as crane. The
+# proof cluster runs virtax 0.1.21 and must NOT be upgraded
+# casually (0.1.22 raises cluster rules irreversibly), so the
+# installer is pinned to the cluster's own release -- never
+# "latest". Digests from the release SHA256SUMS at
+# storage.googleapis.com/virtax-releases/releases/0.1.21/
+# (verified 27 Dec 2026). A fresh nested guest has no
+# virtax-install anywhere the runner looked, so the cluster
+# leg died not-found before converging the services.
+VIRTAX_INSTALL_VERSION = "0.1.21"
+VIRTAX_INSTALL_SHA256 = {
+    "x86_64": "dbb0571fd39cd406c2f942604082dab9ca03817319a75e8f544c7a84ae52b7fb",
+    "aarch64": "d7a3a0f9ac9713f7ad82cf39721f4feacbf0c0022aa56e1e26dd897eb6af111b",
+}
+VIRTAX_INSTALL_ARCH = {"x86_64": "x86_64", "amd64": "x86_64",
+                       "aarch64": "aarch64", "arm64": "aarch64"}
 SECRET_RE = re.compile(
     r"(?i)\b(api[_-]?key|token|secret|password|authorization|"
     r"bearer)\b\s*[:=]\s*\S+")
@@ -519,13 +535,72 @@ def bootstrap_crane(cfg: Config, env=None, opener=None,
     return dest
 
 
+def bootstrap_virtax_install(cfg: Config, env=None, opener=None,
+                             runner=subprocess.run,
+                             machine=None) -> Path:
+    """Download pinned virtax-install into persistent state.
+
+    Raw release binary (no tarball): size-capped, sha256 must
+    match the pin before it lands, installed copy must answer
+    --version or --help. Failures classified one token, same
+    bar as crane bootstrap -- a truncated download must not
+    become the persistent installer that converges the cluster.
+    """
+    arch = VIRTAX_INSTALL_ARCH.get(
+        (machine or platform.machine()).lower())
+    if arch is None:
+        raise RuntimeError(
+            "virtax-install-bootstrap-failed: unsupported-arch "
+            f"{machine or platform.machine()}")
+    url = ("https://storage.googleapis.com/virtax-releases/"
+           f"releases/{VIRTAX_INSTALL_VERSION}/"
+           f"virtax-install-linux-{arch}")
+    opener = opener or urllib.request.urlopen
+    try:
+        with opener(url, timeout=120) as response:
+            blob = response.read(128 * 1024 * 1024 + 1)
+    except Exception as error:  # noqa: BLE001 - classified
+        raise RuntimeError(
+            "virtax-install-bootstrap-failed: download "
+            f"{type(error).__name__}") from error
+    if len(blob) > 128 * 1024 * 1024:
+        raise RuntimeError(
+            "virtax-install-bootstrap-failed: oversize")
+    if hashlib.sha256(blob).hexdigest() != \
+            VIRTAX_INSTALL_SHA256[arch]:
+        raise RuntimeError(
+            "virtax-install-bootstrap-failed: sha256-mismatch")
+    dest = cfg.state / "bin" / "virtax-install"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + f".tmp-{os.getpid()}")
+    tmp.write_bytes(blob)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dest)
+    for probe in ("--version", "--help"):
+        try:
+            check = runner([str(dest), probe],
+                           capture_output=True, text=True,
+                           timeout=30)
+        except Exception:  # noqa: BLE001 - try next probe
+            continue
+        if check.returncode == 0:
+            return dest
+    dest.unlink(missing_ok=True)
+    raise RuntimeError(
+        "virtax-install-bootstrap-failed: version-check")
+
+
 def resolve_binary(name: str, cfg: Config, env=None,
                    which=shutil.which, runner=subprocess.run,
-                   opener=None, machine=None) -> Path:
+                   opener=None, machine=None, cwd=None,
+                   home=None) -> Path:
     """Persistent binary or fail closed.
 
     Order: $STATE/bin/<name>, explicit env override, PATH,
-    ./<name>, ~/<name>, /tmp/<name>. Anything found outside
+    ./<name>, beside cluster.toml (where virtax-install is
+    documented to live -- the runner never looked there and
+    reported not-found with the binary one directory away),
+    ~/<name>, /tmp/<name>. Anything found outside
     persistent state is copied in first, so a reboot (or a tmp
     cleanup) cannot take the runner's tools with it. The copy
     is verified by running `<name> version` when the tool has
@@ -543,7 +618,13 @@ def resolve_binary(name: str, cfg: Config, env=None,
     found = which(name)
     if found:
         candidates.append(Path(found))
-    candidates += [Path.home() / name, Path("/tmp") / name]
+    cwd = Path.cwd() if cwd is None else Path(cwd)
+    home = Path.home() if home is None else Path(home)
+    candidates.append(cwd / name)
+    toml_path = find_cluster_toml(cfg, cwd=cwd, home=home)
+    if toml_path is not None:
+        candidates.append(toml_path.parent / name)
+    candidates += [home / name, Path("/tmp") / name]
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             installed = _install_persistent(candidate, dest)
@@ -561,6 +642,10 @@ def resolve_binary(name: str, cfg: Config, env=None,
     if name == "crane" and \
             env.get("BRANCHBOX_CRANE_BOOTSTRAP") != "0":
         return bootstrap_crane(cfg, env, opener, runner, machine)
+    if name == "virtax-install" and env.get(
+            "BRANCHBOX_VIRTAX_INSTALL_BOOTSTRAP") != "0":
+        return bootstrap_virtax_install(
+            cfg, env, opener, runner, machine)
     raise RuntimeError(
         f"{name}-not-found: place it at {dest} (persistent, "
         "not /tmp) and re-run")
@@ -1097,7 +1182,8 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
             try:
                 toml_path = apply_cluster_toml(cfg, cwd=cwd, home=home)
                 install = resolve_binary(
-                    "virtax-install", cfg, env, which, runner)
+                    "virtax-install", cfg, env, which, runner,
+                    cwd=cwd, home=home)
                 line, code, ok_up = run_leg(
                     "cluster-up",
                     [str(install), "up", str(toml_path)],

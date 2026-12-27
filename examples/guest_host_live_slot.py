@@ -963,13 +963,18 @@ def run_client(client=None, *, env=None, now=time.monotonic,
             if match:
                 address = getattr(match[0], "address", "") or ""
                 result["host_address"] = address
-                result["host_listed"] = \
-                    not address or address == settings["host_ip"]
-                if not result["host_listed"]:
-                    result["errors"]["host_listed"] = (
-                        f"host service listed at {address!r}, "
-                        f"expected {settings['host_ip']!r} "
-                        "(BRANCHBOX_HOST_AT / cluster.toml drift)")
+                # The listed address is the truth the cluster
+                # will route to; env/cluster.toml drift must not
+                # skip the machine legs entirely. Probe the
+                # listed address and record the drift.
+                result["host_listed"] = True
+                if address and address != settings["host_ip"]:
+                    result["host_address_drift"] = (
+                        f"listed {address} != configured "
+                        f"{settings['host_ip']}; probing listed")
+                    settings = dict(settings, host_ip=address)
+                    result["host_at"] = (
+                        f"{address}:{settings['host_port']}")
         except Exception as error:  # noqa: BLE001 - leg failure
             result["errors"]["host_listed"] = _err(error)
             result["host_reason"] = startup_reason(
@@ -1004,22 +1009,15 @@ def _run_machine_legs(client, settings, result, deadline, *,
     """Create the proof machine and run the echo + host-probe legs
     independently (one failing never skips the other). Returns the
     machine id for cleanup, or None when nothing was created."""
-    # Refuse to pile onto a leaked machine from an earlier run:
-    # its presence means a previous cleanup failed and a human
-    # should look before another proof machine exists.
-    try:
-        existing = client.machine.list(name=MACHINE_NAME)
-    except Exception as error:  # noqa: BLE001 - leg failure
-        result["errors"]["machine_list"] = _err(error)
-        result["cleanup"] = True
-        return None, None
-    if existing:
-        result["errors"]["machine_list"] = (
-            f"machine named {MACHINE_NAME!r} already exists "
-            f"({[m.id for m in existing]}); remove it first -- "
-            "a previous proof run leaked it")
-        result["cleanup"] = True
-        return None, None
+    # Unique names per run: a leaked machine/network from a
+    # failed cleanup wedged every later run forever under the
+    # fixed name (same failure shape as the stale registry
+    # daemon). A fresh suffix cannot collide with the leak;
+    # cleanup still removes exactly what this run created.
+    suffix = f"{os.getpid()}-{int(now()) % 100000}"
+    machine_name = f"{MACHINE_NAME}-{suffix}"
+    network_name = f"{NETWORK_NAME}-{suffix}"
+    result["machine_name"] = machine_name
 
     from virtax import GiB
     network_id = None
@@ -1033,11 +1031,11 @@ def _run_machine_legs(client, settings, result, deadline, *,
         # shape created the machine with no network at all (host
         # probe could never route) and a later add_net failure
         # leaked the named machine (measured on boxd 26 Dec 2026).
-        network = client.network.create(name=NETWORK_NAME)
+        network = client.network.create(name=network_name)
         network_id = getattr(network, "id", network)
         result["ids"]["network"] = network_id
         machine = client.machine.create(
-            name=MACHINE_NAME, from_=image, cpus=1,
+            name=machine_name, from_=image, cpus=1,
             memory=GiB(MEMORY_GIB),
             command=[PYTHON],
             args=["-c", "import time; time.sleep(86400)"],

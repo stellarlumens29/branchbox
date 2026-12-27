@@ -835,3 +835,84 @@ class CraneBootstrapTests(unittest.TestCase):
             self.assertIn("crane-bootstrap-failed: sha256",
                           str(caught.exception))
             self.assertFalse((cfg.state / "bin" / "crane").exists())
+
+
+class VirtaxInstallBootstrapTests(unittest.TestCase):
+    def _resp(self, blob):
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        return Resp(blob)
+
+    def test_bootstrap_pinned_021_installs_persistent(self):
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            blob = b"#!/bin/sh\necho virtax-install\n"
+            pin = dict(runner_mod.VIRTAX_INSTALL_SHA256)
+            pin["x86_64"] = hashlib.sha256(blob).hexdigest()
+            urls = []
+            old = runner_mod.VIRTAX_INSTALL_SHA256
+            runner_mod.VIRTAX_INSTALL_SHA256 = pin
+            try:
+                installed = runner_mod.resolve_binary(
+                    "virtax-install", cfg, env={},
+                    which=lambda name: None,
+                    runner=lambda argv, **kw:
+                    subprocess.CompletedProcess(argv, 0, "0.1.21", ""),
+                    opener=lambda url, timeout=0: (
+                        urls.append(url), self._resp(blob))[1],
+                    machine="x86_64",
+                    cwd=pathlib.Path(tmp),
+                    home=pathlib.Path(tmp))
+            finally:
+                runner_mod.VIRTAX_INSTALL_SHA256 = old
+            self.assertEqual(
+                installed, cfg.state / "bin" / "virtax-install")
+            self.assertTrue(os.access(installed, os.X_OK))
+            # Pinned to the cluster release, never latest: an
+            # installer upgrade must not upgrade the cluster.
+            self.assertIn("/releases/0.1.21/", urls[0])
+            self.assertNotIn("latest", urls[0])
+
+    def test_bootstrap_sha_mismatch_fails_closed(self):
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            with self.assertRaises(RuntimeError) as caught:
+                runner_mod.resolve_binary(
+                    "virtax-install", cfg, env={},
+                    which=lambda name: None,
+                    opener=lambda url, timeout=0:
+                    self._resp(b"nope"),
+                    machine="x86_64",
+                    cwd=pathlib.Path(tmp),
+                    home=pathlib.Path(tmp))
+            self.assertIn(
+                "virtax-install-bootstrap-failed: sha256",
+                str(caught.exception))
+            self.assertFalse(
+                (cfg.state / "bin" / "virtax-install").exists())
+
+    def test_found_beside_cluster_toml_migrates(self):
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            cluster_dir = pathlib.Path(tmp) / "cluster"
+            cluster_dir.mkdir()
+            (cluster_dir / "cluster.toml").write_text(
+                "[cluster]\n")
+            tool = cluster_dir / "virtax-install"
+            tool.write_text("#!/bin/sh\necho ok\n")
+            tool.chmod(0o755)
+            installed = runner_mod.resolve_binary(
+                "virtax-install", cfg, env={},
+                which=lambda name: None,
+                cwd=pathlib.Path(tmp) / "elsewhere",
+                home=cluster_dir)
+            self.assertEqual(
+                installed, cfg.state / "bin" / "virtax-install")
+            self.assertTrue(installed.is_file())

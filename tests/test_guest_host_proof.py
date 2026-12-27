@@ -392,7 +392,8 @@ class ClientVerifierTests(unittest.TestCase):
         self.assertEqual(result["ids"]["machine"], MACHINE)
         self.assertEqual(result["machine_address"], "10.64.0.2")
         create = client.called("machine.create")[0][1]
-        self.assertEqual(create["name"], mod.MACHINE_NAME)
+        self.assertTrue(create["name"].startswith(
+            mod.MACHINE_NAME + "-"))
         self.assertTrue(create["wait"])
         self.assertEqual(
             client.called("machine.add_service")[0][3],
@@ -426,14 +427,17 @@ class ClientVerifierTests(unittest.TestCase):
         self.assertIn("hooks", result["errors"]["guest_listed"])
         self.assertEqual(client.called("machine.create"), [])
 
-    def test_host_address_drift_fails_listing(self):
+    def test_host_address_drift_probes_listed_address(self):
+        # Listed address is cluster truth; drift must not skip
+        # the machine legs (wedged every run on env drift).
         client = FakeClient(hosts=[SimpleNamespace(
             name=mod.HOST_NAME, address="10.64.0.77")])
         code, result = run_verifier(client)
-        self.assertEqual(code, 1)
-        self.assertIs(result["host_listed"], False)
-        self.assertIn("drift", result["errors"]["host_listed"])
-        self.assertEqual(client.called("machine.create"), [])
+        self.assertEqual(code, 0, result)
+        self.assertIs(result["host_listed"], True)
+        self.assertIn("probing listed", result["host_address_drift"])
+        script = client.called("machine.exec")[0][2][2]
+        self.assertIn("10.64.0.77", script)
 
     def test_list_error_still_reports_other_leg(self):
         client = FakeClient(guest_list_error=True)
@@ -514,15 +518,17 @@ class ClientVerifierTests(unittest.TestCase):
         self.assertIs(result["cleanup"], True)
         self.assertIn("stop", result["errors"]["cleanup"])
 
-    def test_leaked_machine_blocks_new_run(self):
+    def test_leaked_machine_does_not_wedge_new_run(self):
+        # Unique per-run names: a leaked fixed-name machine
+        # from a failed cleanup wedged every later run forever.
         client = FakeClient(
             existing=[SimpleNamespace(id="mch_leaked")])
         code, result = run_verifier(client)
-        self.assertEqual(code, 1)
-        self.assertIn("already exists",
-                      result["errors"]["machine_list"])
-        self.assertEqual(client.called("machine.create"), [])
-        self.assertEqual(client.called("machine.remove"), [])
+        self.assertEqual(code, 0, result)
+        create = client.called("machine.create")[0][1]
+        self.assertTrue(create["name"].startswith(
+            mod.MACHINE_NAME + "-"))
+        self.assertNotEqual(create["name"], mod.MACHINE_NAME)
 
     def test_create_failure_reports_and_cleans_nothing(self):
         client = FakeClient(create_error=True)

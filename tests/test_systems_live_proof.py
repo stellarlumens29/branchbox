@@ -12,6 +12,7 @@ import io
 import json
 import pathlib
 import unittest
+from types import SimpleNamespace
 
 ROOT = pathlib.Path(__file__).parent.parent
 
@@ -556,6 +557,10 @@ class ToolchainAndShortLineTests(unittest.TestCase):
             ended = {"code": 137}
 
         box.client.machine.get = lambda machine: Phase()
+        box.client.machine.logs = lambda machine, tail=50: [
+            SimpleNamespace(
+                text="FATAL: data directory has wrong "
+                     "ownership permission denied")]
         code, lines = run_pg(
             box, env={"BRANCHBOX_PG_READY_TIMEOUT": "30",
                       "BRANCHBOX_PG_TIMEOUT": "60"})
@@ -563,6 +568,12 @@ class ToolchainAndShortLineTests(unittest.TestCase):
         self.assertIn("reason=source-ready:machine-stopped",
                       lines[0])
         self.assertIn("cleanup=true", lines[0])
+        # Boot log reason codes captured, raw text never.
+        result = json.loads(lines[1].split(" ", 1)[1])
+        self.assertIn("boot=boot:permission-denied",
+                      json.dumps(result["errors"]))
+        self.assertNotIn("wrong ownership",
+                         json.dumps(result["errors"]))
 
     def test_ebpf_compile_missing_header_installs_retries(self):
         calls = {"clang": 0, "install": []}

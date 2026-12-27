@@ -66,6 +66,13 @@ decision: live attach there still needs explicit
    only the `crane` member is taken, version-checked like a
    migrated copy. `BRANCHBOX_CRANE_BOOTSTRAP=0` opts out and
    fails closed naming the exact persistent path instead.
+   `virtax-install` resolves the same way (including beside
+   `cluster.toml`, where it is documented to live) and, when
+   absent everywhere, bootstraps pinned to the proof
+   cluster's own release (0.1.21, sha256-pinned, never
+   "latest" -- an installer upgrade must not upgrade the
+   cluster) into `$STATE/bin/virtax-install`;
+   `BRANCHBOX_VIRTAX_INSTALL_BOOTSTRAP=0` opts out.
 3. **Persistent registry**: health means both
    `GET http://<registry>/v2/` and `/v2/_catalog?n=1` answer
    200 on the exact cluster-facing reference (default
