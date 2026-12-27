@@ -95,8 +95,8 @@ class AsyncFakeTransport:
         import queue
         import threading
         loop = asyncio.get_running_loop()
-        in_q: queue.Queue = queue.Queue()
-        out_q: asyncio.Queue = asyncio.Queue()
+        in_q: queue.Queue = queue.Queue(maxsize=256)
+        out_q: asyncio.Queue = asyncio.Queue(maxsize=256)
         recorded = []
         self._sync.calls.append((service, method, {"requests": recorded}))
 
@@ -109,22 +109,34 @@ class AsyncFakeTransport:
                 yield item
 
         def run():
+            def emit(item):
+                # Bounded: block the handler thread (backpressure)
+                # instead of piling answers into the loop queue.
+                asyncio.run_coroutine_threadsafe(
+                    out_q.put(item), loop).result()
             try:
                 for answer in handler(request_iter()):
-                    loop.call_soon_threadsafe(out_q.put_nowait, answer)
-                loop.call_soon_threadsafe(out_q.put_nowait, None)
+                    emit(answer)
+                emit(None)
             except BaseException as error:
-                loop.call_soon_threadsafe(out_q.put_nowait, error)
+                emit(error)
 
         threading.Thread(target=run, daemon=True,
                          name="virtax-fake-bidi").start()
 
         async def pump_in():
+            async def put(item):
+                while True:
+                    try:
+                        in_q.put_nowait(item)
+                        return
+                    except queue.Full:
+                        await asyncio.sleep(0.01)
             try:
                 async for request in requests:
-                    in_q.put(request)
+                    await put(request)
             finally:
-                in_q.put(None)
+                await put(None)
 
         pump = asyncio.ensure_future(pump_in())
         try:

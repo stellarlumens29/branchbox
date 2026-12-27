@@ -80,8 +80,10 @@ class Ports:
 
     def allow(self, port, from_=None):
         req = {"port": ref(port)}
-        if from_ is not None:
-            req.update(address_blocks_in(from_))
+        # No from_ is everyone on the wire: allow() must
+        # name its blocks explicitly (address_blocks_in
+        # raises on None/empty/non-CIDR, fail-closed).
+        req.update(address_blocks_in(from_))
         return PublicPort.from_wire(self._t.unary("Port", "Allow", req))
 
     def release(self, port):
@@ -133,8 +135,10 @@ class Gateways:
 
     def allow(self, gateway, from_=None):
         req = {"gateway": ref(gateway)}
-        if from_ is not None:
-            req.update(address_blocks_in(from_))
+        # No from_ is everyone on the wire: allow() must
+        # name its blocks explicitly (address_blocks_in
+        # raises on None/empty/non-CIDR, fail-closed).
+        req.update(address_blocks_in(from_))
         return SshGateway.from_wire(self._t.unary("Gateway", "Allow", req))
 
     def authorize(self, gateway, key, *, users=None, name=None, labels=None,
@@ -203,8 +207,10 @@ class Hosts:
 
     def allow(self, host, from_=None):
         req = {"host": ref(host)}
-        if from_ is not None:
-            req.update(address_blocks_in(from_))
+        # No from_ is everyone on the wire: allow() must
+        # name its blocks explicitly (address_blocks_in
+        # raises on None/empty/non-CIDR, fail-closed).
+        req.update(address_blocks_in(from_))
         return Host.from_wire(self._t.unary("Host", "Allow", req))
 
     def proxy_protocol(self, host, on):

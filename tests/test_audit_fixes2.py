@@ -114,10 +114,15 @@ class RunGuards(unittest.TestCase):
 
 class ReviewBounds(unittest.TestCase):
     def test_keep_approved_reuses_review_bounds(self):
+        # A truncated (size-only) fingerprint cannot gate a keep:
+        # review refuses until the bound hashes every file, then
+        # keep_approved reuses that bound.
         c, b, s = make(); fs = b.client.machine.fs
         fs.mkdir(s, "/w"); fs.write(s, "/w/big", b"x" * 100)
         a, br = b.fork(b.checkpoint(s), 2)
-        rev = b.review(a, br, "/w", max_hash_bytes=10)
+        with self.assertRaises(ValueError):
+            b.review(a, br, "/w", max_hash_bytes=10)
+        rev = b.review(a, br, "/w", max_hash_bytes=1000)
         self.assertIs(b.keep_approved(br, rev, approved_by="stellar"), br)
 
 if __name__ == "__main__":

@@ -24,13 +24,18 @@ echo "exit=$?"
 ```
 
 No env ritual. `VIRTAX_API` / `VIRTAX_API_KEY` are
-auto-discovered: explicit env wins, then an env file
-(`BRANCHBOX_PROOF_ENV`, `./.bug-hunt.env`, `./.branchbox.env`,
-`~/.branchbox.env`, `$STATE/env`; parsed, never executed),
-then `cluster.toml` for the address (`[cluster.api]` hostname,
-else control `api_listen`/`listen`/`at`, else `[cluster] at`,
-port 7400) and the operator key virtax-install minted into
-`.virtax-state/api-key` next to it. Only the source prints
+auto-discovered as one pair from one trusted source: both
+explicit env, both in a single env file (`BRANCHBOX_PROOF_ENV`,
+`./.bug-hunt.env`, `./.branchbox.env`, `~/.branchbox.env`,
+`$STATE/env`; parsed, never executed, owner-held and not
+world-writable), or `cluster.toml` for the address
+(`[cluster.api]` hostname, else control
+`api_listen`/`listen`/`at`, else `[cluster] at`, port 7400)
+plus the operator key virtax-install minted into
+`.virtax-state/api-key` beside that same file. Halves are
+never combined across sources -- a planted env file must not
+redirect a real key to its endpoint -- and a lone explicit
+value stays lone. Only the source prints
 (`CLUSTER-RESULT ... api=cluster-toml key=virtax-state`),
 never a value; discovered secrets are not copied into state.
 `cluster.toml` itself is found at `BRANCHBOX_CLUSTER_TOML` /
@@ -56,23 +61,23 @@ decision: live attach there still needs explicit
    `~/.local/share/branchbox-live-proof` (override
    `BRANCHBOX_PROOF_STATE` / `--state`), mode 0700. State under
    `/tmp` or `/var/tmp` is refused.
-2. **Persistent crane**: `$STATE/bin/crane` wins; a crane on
-   PATH, `./crane`, `~/crane` or `/tmp/crane` is copied there
-   atomically and verified with `crane version` (a broken copy
-   is deleted, never kept). If no crane exists anywhere (fresh
-   nested guest), a pinned go-containerregistry release
-   (v0.22.1) is bootstrapped into `$STATE/bin/crane`: tarball
-   sha256 must match the pin in the runner before extraction,
-   only the `crane` member is taken, version-checked like a
-   migrated copy. `BRANCHBOX_CRANE_BOOTSTRAP=0` opts out and
-   fails closed naming the exact persistent path instead.
-   `virtax-install` resolves the same way (including beside
-   `cluster.toml`, where it is documented to live) and, when
-   absent everywhere, bootstraps pinned to the proof
-   cluster's own release (0.1.21, sha256-pinned, never
-   "latest" -- an installer upgrade must not upgrade the
-   cluster) into `$STATE/bin/virtax-install`;
-   `BRANCHBOX_VIRTAX_INSTALL_BOOTSTRAP=0` opts out.
+2. **Hash-verified persistent binaries**: a binary runs only
+   when its sha256 matches a pin -- the virtax-install release
+   pin in the runner, or for crane (whose upstream pin covers
+   the release tarball) the binary hash recorded in
+   `$STATE/bin/crane.sha256` when the tarball-verified
+   bootstrap installed it. Persistent, PATH, `./`, beside
+   `cluster.toml`, `~/`, `/tmp` and explicit-override copies
+   are all hash-checked before any execution; a mismatch is
+   never run, and with no pin to check against adoption is
+   refused -- only the pinned bootstrap (go-containerregistry
+   v0.22.1 tarball, sha256-checked before extraction, only the
+   `crane` member taken; virtax-install pinned to the proof
+   cluster's own release 0.1.21, never "latest", so an
+   installer upgrade cannot upgrade the cluster) may install
+   the binary. `BRANCHBOX_CRANE_BOOTSTRAP=0` /
+   `BRANCHBOX_VIRTAX_INSTALL_BOOTSTRAP=0` opt out and fail
+   closed.
 3. **Persistent registry**: health means both
    `GET http://<registry>/v2/` and `/v2/_catalog?n=1` answer
    200 on the exact cluster-facing reference (default
@@ -80,11 +85,17 @@ decision: live attach there still needs explicit
    `--registry`; loopback refused) — `/v2/` alone is just a
    listener a wedged daemon can answer while pushes hang,
    the catalog walks the `--disk` storage. If unhealthy,
-   starts `crane registry serve --address 0.0.0.0:<port>
-   --disk $STATE/registry-data`, waits for health, writes a
-   pidfile in state, and leaves it running for reuse. Binary
-   and disk data both survive reboot; only the process needs
-   the next runner invocation to restart it. A healthy
+   starts `crane registry serve --address <registry>
+   --disk $STATE/registry-data` -- bound to the exact
+   cluster-facing address only, never `0.0.0.0`: the registry
+   is unauthenticated plain HTTP. It waits for health, writes
+   a pidfile in state, and is stopped when the run ends
+   (`registry_stopped=true` in the final line; a daemon that
+   cannot be stopped fails the run) instead of being left
+   listening. Binary and disk data both survive reboot; only
+   the process needs the next runner invocation to restart
+   it. A legacy wide-bound (`0.0.0.0`) daemon of ours is
+   stopped and restarted bound exactly, never reused. A healthy
    registry the runner did not start (no pidfile, or the
    pidfile process is not this crane `--disk` daemon) is
    refused, not reused: the old hand-started in-memory
@@ -108,7 +119,15 @@ decision: live attach there still needs explicit
    <registry>/branchbox-proof:8` (tag override
    `BRANCHBOX_PROOF_TAG` / `--tag`, never `latest`) — auto-
    builds and pushes tag `:8`, manifest and blobs verified
-   fail-closed before anything else moves. A stopped docker
+   fail-closed before anything else moves. The verified
+   manifest digest is required -- `manifest=ok` without
+   `digest=sha256:...` does not count -- and everything
+   downstream uses the digest-pinned reference
+   `<registry>/branchbox-proof@sha256:...`, never the mutable
+   tag, so a tag swapped in the unauthenticated registry
+   after verification cannot change what the cluster pulls.
+   The cluster credential is stripped from the build/push
+   environment. A stopped docker
    daemon is auto-started (`PROOF_DOCKER_AUTOSTART=0`
    disables); failures carry a classified `reason=` in the
    short line (a bare `stage=build` once hid a broken
@@ -122,8 +141,9 @@ decision: live attach there still needs explicit
    `insecure-registries` daemon config and restarts docker
    (`PROOF_DOCKER_CONFIG_INSECURE=0` disables that fallback).
 5. **cluster.toml**: only after the image verifies. The two
-   Branchbox service blocks are rewritten to the exact image
-   reference (other blocks byte-preserved, original backed up
+   Branchbox service blocks are rewritten to the
+   digest-pinned image reference (a mutable tag is refused;
+   other blocks byte-preserved, original backed up
    to `$STATE/cluster.toml.bak`, result tomllib-validated
    before an atomic replace). Damage inside the managed
    Branchbox blocks (lost quote), inline
@@ -134,11 +154,12 @@ decision: live attach there still needs explicit
    and leaves the file untouched. Path: `BRANCHBOX_CLUSTER_TOML` /
    `--cluster-toml`, else the discovery order above. Then
    `virtax-install up <cluster.toml>`
-   converges the cluster (binary resolved/migrated to
-   persistent state exactly like crane).
+   converges the cluster (binary hash-verified exactly like
+   crane).
 6. **Live legs**, each attempted even if another fails:
-   guest/host (`BRANCHBOX_PROOF_IMAGE` set to the exact
-   reference), Postgres fork, eBPF (last, so its default-deny
+   guest/host (`BRANCHBOX_PROOF_IMAGE` set to the
+   digest-pinned reference; the leg refuses a mutable tag),
+   Postgres fork, eBPF (last, so its default-deny
    window cannot disturb the cluster legs). Full output goes
    to 0600 logs in `$STATE/logs/`; the terminal sees only
    short lines.
@@ -155,7 +176,7 @@ CLUSTER-RESULT up=ok exit=0 api=cluster-toml key=virtax-state
 BRANCHBOX-PROOF-RESULT passed=true failed=none ... cleanup=true
 POSTGRES-FORK-RESULT passed=true failed=none lsn=... cleanup=true
 EBPF-LOAD-RESULT passed=true dry_run=false failed=none sha256=... cleanup=true
-LIVE-PROOF-RESULT passed=true registry=true image=true cluster=true guest_host=true postgres=true ebpf=true results=<path> sha256=<prefix>
+LIVE-PROOF-RESULT passed=true registry=true image=true cluster=true guest_host=true postgres=true ebpf=true registry_stopped=true results=<path> sha256=<prefix>
 ```
 
 A leg that prints no short line gets a synthesized
@@ -177,7 +198,7 @@ reclaimed).
 | `BRANCHBOX_PROOF_TAG` | `8` | proof image tag (bump per rebuild) |
 | `BRANCHBOX_CLUSTER_TOML` | discovered (see above) | cluster file to converge |
 | `BRANCHBOX_PROOF_ENV` | `./.bug-hunt.env` etc. | env file for API address/key discovery |
-| `BRANCHBOX_CRANE_BIN` / `BRANCHBOX_VIRTAX_INSTALL_BIN` | resolved, then migrated | explicit binary paths |
+| `BRANCHBOX_CRANE_BIN` / `BRANCHBOX_VIRTAX_INSTALL_BIN` | pin-verified resolution | explicit binary paths (still hash-checked against the pin) |
 | `BRANCHBOX_EBPF_CONFIRM` | unset = live on veth, dry on real iface | `1` confirms, `0` forces dry-run |
 | `BRANCHBOX_EBPF_INTERFACE` | unset = veth `bbveth0` | set = operator interface, external probes |
 | `BRANCHBOX_EBPF_ALLOW` | veth peer/32:18080 | comma list of `cidr:port[:proto]` |

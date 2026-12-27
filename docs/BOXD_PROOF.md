@@ -106,7 +106,7 @@ the cluster install; never commit it):
 ```bash
 git clone https://github.com/stellarlumens29/branchbox
 cd branchbox
-python3 -m pip install grpcio protobuf
+python3 -m pip install 'grpcio>=1.60,<2' 'protobuf>=4.25,<7'
 export VIRTAX_API=<cluster host> VIRTAX_API_KEY=<key>
 PYTHONPATH=src python3 examples/egress_proof_real.py
 PYTHONPATH=src python3 examples/benchmark_real.py --repeats 3

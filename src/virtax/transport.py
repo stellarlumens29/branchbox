@@ -300,23 +300,52 @@ def resolve_all(host: str, port: int) -> list[str]:
     return out or [host]
 
 
+def _same_address(left, right) -> bool:
+    """Address identity for leader following: IPs compare by value
+    (fd00::1 == fd00:0:0:0::1), names case/trailing-dot-insensitively.
+    Anything unparseable only matches itself exactly."""
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    try:
+        return ipaddress.ip_address(left) == ipaddress.ip_address(right)
+    except ValueError:
+        return left.rstrip(".").lower() == right.rstrip(".").lower()
+
+
 def choose_leader(nodes_answer: dict, known: list[str], resolve_fn,
-                  reachable_fn) -> str | None:
-    """TS findLeader's choice: the leader control's address, followed
-    only when already known or reachable; else None (keep answering node)."""
-    leader = nodes_answer.get("leader")
-    if not leader:
+                  reachable_fn=None) -> str | None:
+    """The leader control's address, followed ONLY when it is already
+    a known address (one the configured endpoint itself resolved to);
+    else None (keep the answering node).
+
+    Reachability is not identity: following a Cluster.Nodes answer to
+    an unknown-but-reachable address would let a compromised/MITM
+    plaintext node redirect the client -- Bearer token included -- to
+    an attacker endpoint. ``reachable_fn`` is accepted for signature
+    compatibility and deliberately never consulted. The known entry
+    itself is returned, never the server-supplied spelling. TLS
+    (https://) endpoints never follow at all (find_leader returns
+    early): the token only ever goes to the configured name under
+    certificate validation."""
+    if not isinstance(nodes_answer, dict):
         return None
-    for control in nodes_answer.get("controls") or []:
-        if control.get("name") != leader:
+    leader = nodes_answer.get("leader")
+    if not leader or not isinstance(leader, str):
+        return None
+    controls = nodes_answer.get("controls")
+    if not isinstance(controls, (list, tuple)):
+        return None
+    for control in controls:
+        if not isinstance(control, dict) or control.get("name") != leader:
             continue
-        addresses = resolve_fn(control.get("at", ""))
-        for address in addresses:
-            if address in known:
-                return address
-        for address in addresses:
-            if reachable_fn(address):
-                return address
+        at = control.get("at")
+        if not isinstance(at, str) or not at or at != at.strip() \
+                or any(c in at for c in "/@ \t"):
+            return None
+        for address in resolve_fn(at) or []:
+            for trusted in known or []:
+                if _same_address(address, trusted):
+                    return trusted
         return None
     return None
 
@@ -361,7 +390,9 @@ class _LeaderState:
 
 class GrpcTransport:
     """Sync dynamic-protobuf transport. Bare endpoints follow the leader
-    via Cluster.Nodes (TS wire.ts); https:// outside stays on its name.
+    via Cluster.Nodes only to an already-known address (never an
+    unknown reachable redirect -- the Bearer token rides along);
+    https:// outside stays on its name under TLS.
     NoLeader answers retry through the election (unary, and streams
     before their first item; bidi never, requests may be consumed)."""
 
@@ -404,14 +435,6 @@ class GrpcTransport:
                   response_deserializer=lambda b: _to_wire(
                       res_cls.FromString(b)))
 
-    def _reachable(self, address: str) -> bool:
-        try:
-            self._grpc.channel_ready_future(
-                self._channel_for(address)).result(timeout=1)
-            return True
-        except Exception:
-            return False
-
     def find_leader(self):
         """Best-effort Cluster.Nodes leader lookup; never raises."""
         if self.endpoint.tls:
@@ -424,11 +447,10 @@ class GrpcTransport:
                     timeout=min(5, self._timeout or 5))
             leader = choose_leader(
                 answer, self._state.known,
-                lambda at: resolve_all(at, self._state.port),
-                self._reachable)
+                lambda at: resolve_all(at, self._state.port))
             if leader:
-                if leader not in self._state.known:
-                    self._state.known.append(leader)
+                # choose_leader only returns a known address, so the
+                # known set never grows from a server answer.
                 self._state.leader = leader
         except Exception:
             pass
@@ -546,16 +568,10 @@ class AsyncGrpcTransport:
                   response_deserializer=lambda b: _to_wire(
                       res_cls.FromString(b)))
 
-    async def _reachable(self, address: str) -> bool:
-        import asyncio
-        try:
-            await asyncio.wait_for(
-                self._channel_for(address).channel_ready(), timeout=1)
-            return True
-        except Exception:
-            return False
-
     async def find_leader(self):
+        # Same rule as sync: TLS never follows; plaintext follows only
+        # to an already-known address (choose_leader), never to an
+        # unknown reachable one -- the Bearer token rides along.
         if self.endpoint.tls:
             return
         try:
@@ -564,23 +580,11 @@ class AsyncGrpcTransport:
                 "Cluster", "Nodes", "unary_unary")(
                     {}, metadata=self._metadata,
                     timeout=min(5, self._timeout or 5))
-            leader_name = answer.get("leader")
-            for control in answer.get("controls") or []:
-                if control.get("name") != leader_name:
-                    continue
-                addresses = resolve_all(control.get("at", ""),
-                                        self._state.port)
-                chosen = next((a for a in addresses
-                               if a in self._state.known), None)
-                if chosen is None:
-                    for address in addresses:
-                        if await self._reachable(address):
-                            chosen = address
-                            break
-                if chosen:
-                    if chosen not in self._state.known:
-                        self._state.known.append(chosen)
-                    self._state.leader = chosen
+            leader = choose_leader(
+                answer, self._state.known,
+                lambda at: resolve_all(at, self._state.port))
+            if leader:
+                self._state.leader = leader
         except Exception:
             pass
 

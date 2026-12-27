@@ -18,6 +18,11 @@ from .errors import fail
 from .ids import ref
 
 _END = object()
+# Bounded queues everywhere: a fast guest/process (or a writer
+# outrunning the transport) must apply backpressure, not grow
+# memory without bound while the consumer is slow or absent.
+MAX_QUEUE_ITEMS = 256
+MAX_COLLECT_ITEMS = 100_000
 
 
 def _bytes(data) -> bytes:
@@ -33,19 +38,47 @@ def _chunk_bytes(item: dict) -> bytes:
 
 
 class _QueueIterable:
-    def __init__(self):
-        self._q: queue.Queue = queue.Queue()
+    def __init__(self, maxsize=MAX_QUEUE_ITEMS):
+        self._q: queue.Queue = queue.Queue(maxsize=maxsize)
         self._error = None
+        self._closed = threading.Event()
+        self._terminal = False
 
     def push(self, item):
-        self._q.put(item)
+        """Blocking backpressure; False when closed (consumer gone),
+        so the pump thread stops instead of piling up answers."""
+        while not self._closed.is_set():
+            try:
+                self._q.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _put_sentinel(self):
+        # Never block the finishing thread on a full queue: the
+        # sentinel lands once the consumer drains, and wait()/
+        # collect() timeouts stay meaningful meanwhile.
+        try:
+            self._q.put_nowait(_END)
+        except queue.Full:
+            threading.Thread(target=self._q.put, args=(_END,),
+                             daemon=True,
+                             name="virtax-queue-sentinel").start()
 
     def end(self):
-        self._q.put(_END)
+        if not self._terminal:
+            self._terminal = True
+            self._put_sentinel()
 
     def fail(self, error):
-        self._error = error
-        self._q.put(_END)
+        if not self._terminal:
+            self._terminal = True
+            self._error = error
+            self._put_sentinel()
+
+    def close(self):
+        self._closed.set()
 
     def __iter__(self):
         while True:
@@ -57,10 +90,11 @@ class _QueueIterable:
             yield item
 
     def collect(self, timeout=None):
-        """All items until _END, bounded by timeout seconds total.
-        Raises fail(unavailable, timed-out) instead of hanging
-        forever when the far side never answers -- a guest service
-        still starting must be retryable, not a 180s stall."""
+        """All items until _END, bounded by timeout seconds total
+        and MAX_COLLECT_ITEMS. Raises fail(unavailable, timed-out)
+        instead of hanging forever when the far side never answers
+        -- a guest service still starting must be retryable, not a
+        180s stall."""
         import time as _time
         deadline = None if timeout is None else _time.monotonic() + timeout
         out = []
@@ -81,13 +115,18 @@ class _QueueIterable:
                     raise self._error
                 return out
             out.append(item)
+            if len(out) > MAX_COLLECT_ITEMS:
+                raise fail("unavailable", "too-large",
+                           "stream produced too many items to collect")
 
 
 class _SyncCall:
-    """One bidi call on a thread: request queue in, answer dicts out."""
+    """One bidi call on a thread: bounded request queue in,
+    bounded answer queue out (backpressure both ways)."""
 
     def __init__(self, transport, service, method, start_requests):
-        self._requests: queue.Queue = queue.Queue()
+        self._requests: queue.Queue = queue.Queue(
+            maxsize=MAX_QUEUE_ITEMS)
         self._closed = False
         for request in start_requests:
             self._requests.put(request)
@@ -110,7 +149,8 @@ class _SyncCall:
                                          self._request_iter()):
                 if self._closed:
                     break
-                self.answers.push(answer)
+                if not self.answers.push(answer):
+                    break
             self.answers.end()
         except BaseException as error:  # surfaced to the reader
             if self._closed:
@@ -119,16 +159,29 @@ class _SyncCall:
                 self.answers.fail(error)
 
     def send(self, request: dict):
-        if self._closed:
-            raise fail("unavailable", "closed", "the call is closed")
-        self._requests.put(request)
+        while not self._closed:
+            try:
+                self._requests.put(request, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+        raise fail("unavailable", "closed", "the call is closed")
+
+    def _put_sentinel(self):
+        try:
+            self._requests.put_nowait(_END)
+        except queue.Full:
+            threading.Thread(target=self._requests.put,
+                             args=(_END,), daemon=True,
+                             name="virtax-request-sentinel").start()
 
     def end(self):
-        self._requests.put(_END)
+        self._put_sentinel()
 
     def close(self):
         self._closed = True
-        self._requests.put(_END)
+        self.answers.close()
+        self._put_sentinel()
 
 
 class Duplex:
@@ -182,9 +235,11 @@ class Process:
         try:
             for item in self._call.answers:
                 if "output" in item:
-                    self._out.push(_chunk_bytes({"bytes": item["output"]}))
+                    self._out.push(
+                        _chunk_bytes({"bytes": item["output"]}))
                 elif "errors" in item:
-                    self._err.push(_chunk_bytes({"bytes": item["errors"]}))
+                    self._err.push(
+                        _chunk_bytes({"bytes": item["errors"]}))
                 elif "exited" in item:
                     exited = item["exited"] or {}
                     self._finish({"signal": exited["signal"]}
@@ -209,6 +264,8 @@ class Process:
         self._call.end()
 
     def close(self):
+        self._out.close()
+        self._err.close()
         self._call.close()
 
     def resize(self, columns, rows):
@@ -284,19 +341,30 @@ class GuestChannel:
 # -- async ----------------------------------------------------------------
 
 class _AsyncQueueIterable:
-    def __init__(self):
-        self._q: asyncio.Queue = asyncio.Queue()
+    def __init__(self, maxsize=MAX_QUEUE_ITEMS):
+        self._q: asyncio.Queue = asyncio.Queue(maxsize=maxsize)
         self._error = None
+        self._terminal = False
 
-    def push(self, item):
-        self._q.put_nowait(item)
+    async def push(self, item):
+        await self._q.put(item)  # backpressure, bounded memory
+
+    def _put_sentinel(self):
+        try:
+            self._q.put_nowait(_END)
+        except asyncio.QueueFull:
+            asyncio.ensure_future(self._q.put(_END))
 
     def end(self):
-        self._q.put_nowait(_END)
+        if not self._terminal:
+            self._terminal = True
+            self._put_sentinel()
 
     def fail(self, error):
-        self._error = error
-        self._q.put_nowait(_END)
+        if not self._terminal:
+            self._terminal = True
+            self._error = error
+            self._put_sentinel()
 
     def __aiter__(self):
         return self
@@ -312,7 +380,8 @@ class _AsyncQueueIterable:
 
 class _AsyncCall:
     def __init__(self, transport, service, method, start_requests):
-        self._requests: asyncio.Queue = asyncio.Queue()
+        self._requests: asyncio.Queue = asyncio.Queue(
+            maxsize=MAX_QUEUE_ITEMS)
         self._closed = False
         for request in start_requests:
             self._requests.put_nowait(request)
@@ -333,7 +402,7 @@ class _AsyncCall:
                     service, method, self._request_iter()):
                 if self._closed:
                     break
-                self.answers.push(answer)
+                await self.answers.push(answer)
             self.answers.end()
         except BaseException as error:
             if self._closed:
@@ -344,14 +413,20 @@ class _AsyncCall:
     async def send(self, request: dict):
         if self._closed:
             raise fail("unavailable", "closed", "the call is closed")
-        self._requests.put_nowait(request)
+        await self._requests.put(request)
+
+    def _put_sentinel(self):
+        try:
+            self._requests.put_nowait(_END)
+        except asyncio.QueueFull:
+            asyncio.ensure_future(self._requests.put(_END))
 
     async def end(self):
-        self._requests.put_nowait(_END)
+        self._put_sentinel()
 
     async def close(self):
         self._closed = True
-        self._requests.put_nowait(_END)
+        self._put_sentinel()
 
 
 class AsyncDuplex:
@@ -393,9 +468,11 @@ class AsyncProcess:
         try:
             async for item in self._call.answers:
                 if "output" in item:
-                    self._out.push(_chunk_bytes({"bytes": item["output"]}))
+                    await self._out.push(
+                        _chunk_bytes({"bytes": item["output"]}))
                 elif "errors" in item:
-                    self._err.push(_chunk_bytes({"bytes": item["errors"]}))
+                    await self._err.push(
+                        _chunk_bytes({"bytes": item["errors"]}))
                 elif "exited" in item:
                     exited = item["exited"] or {}
                     self._finish({"signal": exited["signal"]}
@@ -478,8 +555,15 @@ class AsyncGuestChannel:
         await call.send({"chunk": {"bytes": _bytes(request)}})
         await call.end()
         parts = []
+        total = 0
         async for answer in call.answers:
-            parts.append(_chunk_bytes(answer))
+            chunk = _chunk_bytes(answer)
+            total += len(chunk)
+            if total > 64 * 1024 * 1024:
+                await call.close()
+                raise fail("unavailable", "too-large",
+                           "guest service answer over 64MiB")
+            parts.append(chunk)
         return b"".join(parts)
 
     async def stream(self, method) -> AsyncGuestStream:

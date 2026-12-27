@@ -72,6 +72,23 @@ LEGS = ("preflight", "source_verified", "compiled", "attached",
         "filter_visible", "allowed_probe", "denied_probe",
         "detached", "cleanup")
 DRY_LEGS = ("preflight", "source_verified")
+# Targeted attach/detach identity. A bare
+# `tc filter del dev <iface> egress` deletes EVERY egress filter on
+# the interface -- on a shared host that tears down other tenants'
+# classifiers. Our filter lives at a fixed unlikely pref+handle,
+# attach refuses if that slot is already occupied, and detach
+# deletes only that pref+handle.
+FILTER_PREF = "49151"
+FILTER_HANDLE = "0xbb01"
+
+
+def _filter_present(show_output):
+    """Our filter in `tc filter show` output (pref or handle or the
+    program name), not just any bpf filter."""
+    out = show_output or ""
+    return ("branchbox" in out
+            or re.search(r"pref\s+" + FILTER_PREF + r"\b", out)
+            or FILTER_HANDLE in out)
 
 
 def _sanitize(text, limit=300):
@@ -489,7 +506,17 @@ def run_proof(*, interface, allow, probe_allow=None,
         if code != 0 and "exists" not in err.lower():
             raise RuntimeError(f"clsact add failed: {err}")
         code, out, err = _run(
+            ["tc", "filter", "show", "dev", interface, "egress"],
+            runner)
+        if code == 0 and _filter_present(out):
+            raise RuntimeError(
+                f"filter slot pref {FILTER_PREF} handle "
+                f"{FILTER_HANDLE} already occupied on {interface}; "
+                "refusing to replace or delete a filter we did "
+                "not attach in this run")
+        code, out, err = _run(
             ["tc", "filter", "add", "dev", interface, "egress",
+             "pref", FILTER_PREF, "handle", FILTER_HANDLE,
              "bpf", "da", "obj", obj_path, "sec", "tc"], runner)
         if code != 0:
             raise RuntimeError(f"filter add failed: {err}")
@@ -499,8 +526,7 @@ def run_proof(*, interface, allow, probe_allow=None,
         code, out, err = _run(
             ["tc", "filter", "show", "dev", interface, "egress"],
             runner)
-        result["filter_visible"] = code == 0 and (
-            "branchbox" in out or "bpf" in out.lower())
+        result["filter_visible"] = code == 0 and _filter_present(out)
         stage = "probe"
         result["allowed_probe"] = _probe(*allow_probe, prober)
         result["denied_probe"] = not _probe(*deny_probe, prober)
@@ -549,21 +575,25 @@ def run_proof(*, interface, allow, probe_allow=None,
 
 
 def _detach(interface, attached, runner, result):
-    """Always attempt filter removal; detached/cleanup pass only
-    when the filter is verifiably gone afterwards."""
+    """Always attempt removal of OUR filter only (pref+handle --
+    a bare egress delete would remove every tenant's filter);
+    detached/cleanup pass only when ours is verifiably gone.
+    Other filters remaining on the interface are not ours to
+    delete and do not fail cleanup."""
     if not attached:
         return True, True
     errors = []
     try:
         code, out, err = _run(
-            ["tc", "filter", "del", "dev", interface, "egress"],
+            ["tc", "filter", "del", "dev", interface, "egress",
+             "pref", FILTER_PREF, "handle", FILTER_HANDLE],
             runner)
         if code != 0:
             errors.append(f"filter del: {_sanitize(err)}")
         code, out, err = _run(
             ["tc", "filter", "show", "dev", interface, "egress"],
             runner)
-        gone = code == 0 and "branchbox" not in out
+        gone = code == 0 and not _filter_present(out)
     except Exception as error:  # noqa: BLE001 - cleanup leg
         # A missing tc / runner timeout in finally must fail
         # the cleanup leg, never swallow the short result line.

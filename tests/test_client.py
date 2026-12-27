@@ -129,10 +129,16 @@ class CoreFlowTest(unittest.TestCase):
              "ports": [53]}])
         service, method, req = self.fake.calls[-1]
         self.assertEqual((service, method), ("Machine", "Egress"))
-        rule = req["egress"]["rules"]["rules"][0]
+        rules = req["egress"]["rules"]["rules"]
+        rule = rules[0]
         self.assertEqual(rule["action"], "ACTION_ALLOW")
         self.assertEqual(rule["protocol"], "PROTOCOL_UDP")
         self.assertEqual(rule["ports"], [{"port": 53}])
+        # Default-allow wire: the allow list is closed with deny
+        # catch-alls for both families.
+        self.assertEqual(
+            [(r["action"], r["to"]) for r in rules[1:]],
+            [("ACTION_DENY", "0.0.0.0/0"), ("ACTION_DENY", "::/0")])
 
     def test_until_timeout(self):
         c = self.client

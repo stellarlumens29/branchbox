@@ -1,6 +1,15 @@
-"""Python options -> wire dicts, mirroring TS internal/convert + machines."""
+"""Python options -> wire dicts, mirroring TS internal/convert + machines.
+
+Security defaults diverge from a naive TS mirror where the wire default
+is fail-open: a net device with no egress stated is egress=False (the
+cluster default lets everything out), an allow rule list is closed with
+deny catch-alls (virtax egress is default-allow: traffic no rule
+matches leaves), and ingress allow-lists must name explicit CIDR
+blocks (an absent/empty ``from`` is everyone on the wire).
+"""
 from __future__ import annotations
 
+import ipaddress
 from typing import Any
 
 from .ids import ref
@@ -49,26 +58,82 @@ def _egress_word(value, prefix, allowed):
     return v
 
 
+_MAX_EGRESS_RULES = 1024
+_MAX_ADDRESS_BLOCKS = 1024
+_DENY_CATCHALLS = (ipaddress.ip_network("0.0.0.0/0"),
+                   ipaddress.ip_network("::/0"))
+
+
+def _cidr(value, what="egress rule"):
+    """One CIDR block, validated and canonicalised.
+
+    Host bits are normalised away (10.0.0.1/8 -> 10.0.0.0/8) and a bare
+    address becomes a host route, so the wire carries exactly the range
+    that was validated -- never a string the server might parse wider
+    (hostname, netmask spelling, scoped IPv6 whose scope ipaddress
+    would silently drop)."""
+    if not isinstance(value, str) or not value \
+            or value != value.strip() or "%" in value:
+        raise ValueError(f"{what} is not a CIDR range: {value!r}")
+    try:
+        return ipaddress.ip_network(value, strict=False)
+    except ValueError as exc:
+        raise ValueError(f"{what} is not a CIDR range: {value!r}") from exc
+
+
+def _ports_cover_all(intervals) -> bool:
+    covered_to = 0
+    for lo, hi in sorted(intervals):
+        if lo > covered_to + 1:
+            return False
+        covered_to = max(covered_to, hi)
+    return covered_to >= 65535
+
+
 def egress_in(egress) -> dict:
     """True/False = everything/nothing; a list of Rule dicts = allow/deny.
 
     Rules must name action, to, and a non-empty ports list explicitly;
-    defaults here would silently widen a firewall rule.
+    defaults here would silently widen a firewall rule. ``to`` is
+    validated as a CIDR and canonicalised. Because virtax egress is
+    default-allow (traffic no rule matches leaves), a list carrying
+    allow rules is closed with deny catch-alls for both families
+    (all ports, both protocols) appended after the last allow unless
+    such catch-alls already follow it -- an allow list must never ride
+    on the fail-open wire default. Deny-only lists stay as written
+    (explicit open-minus-a-range); everything-out is egress=True.
     """
     if isinstance(egress, bool):
         return {"everything": egress}
     if isinstance(egress, (str, bytes)) or not hasattr(egress, "__iter__"):
         raise ValueError(f"bad egress: {egress!r}")
     rules = []
+    parsed = []  # (action, network, protocol|None, [(lo, hi), ...])
     for rule in egress:
+        if len(rules) >= _MAX_EGRESS_RULES:
+            raise ValueError(
+                f"too many egress rules (max {_MAX_EGRESS_RULES})")
         if not isinstance(rule, dict) or set(rule) - {"action", "to", "ports", "protocol"}:
             raise ValueError(f"bad egress rule: {rule!r}")
         if "action" not in rule or "to" not in rule:
             raise ValueError(f"egress rule needs action and to: {rule!r}")
         raw_ports = rule.get("ports")
+        if isinstance(raw_ports, int) and not isinstance(raw_ports, bool):
+            raw_ports = [raw_ports]
+        if isinstance(raw_ports, (str, bytes, dict)) \
+                or not hasattr(raw_ports, "__iter__"):
+            raise ValueError(f"egress rule needs explicit ports: {rule!r}")
+        bounded_ports = []
+        for port in raw_ports:
+            if len(bounded_ports) >= _MAX_EGRESS_RULES:
+                raise ValueError(
+                    f"too many egress port ranges (max {_MAX_EGRESS_RULES})")
+            bounded_ports.append(port)
+        raw_ports = bounded_ports
         if not raw_ports:
             raise ValueError(f"egress rule needs explicit ports: {rule!r}")
         ports = []
+        intervals = []
         for p in raw_ports:
             if isinstance(p, dict):
                 if set(p) - {"from", "to"} or not p:
@@ -84,19 +149,36 @@ def egress_in(egress) -> dict:
                     or not isinstance(lo, int) or not isinstance(hi, int) \
                     or not 1 <= lo <= hi <= 65535:
                 raise ValueError(f"bad egress port range: {p!r}")
+            intervals.append((lo, hi))
             ports.append({"ports": {"from": lo, "to": hi}} if lo != hi
                          else {"port": lo})
-        wire = {"action": enum_value(
-                    _egress_word(rule["action"], "action", ("allow", "deny")),
-                    "action"),
-                "to": rule["to"], "ports": ports}
+        action = _egress_word(rule["action"], "action", ("allow", "deny"))
+        network = _cidr(rule["to"])
+        protocol = None
+        wire = {"action": enum_value(action, "action"),
+                "to": str(network), "ports": ports}
         if rule.get("protocol") is not None:
-            wire["protocol"] = enum_value(
-                _egress_word(rule["protocol"], "protocol", ("tcp", "udp")),
-                "protocol")
+            protocol = _egress_word(
+                rule["protocol"], "protocol", ("tcp", "udp"))
+            wire["protocol"] = enum_value(protocol, "protocol")
         rules.append(wire)
+        parsed.append((action, network, protocol, intervals))
     if not rules:
         raise ValueError("empty egress rule list; use False for nothing out")
+    if any(action == "allow" for action, *_ in parsed):
+        last_allow = max(i for i, (action, *_) in enumerate(parsed)
+                         if action == "allow")
+        for catchall in _DENY_CATCHALLS:
+            closed = any(
+                action == "deny" and network == catchall
+                and protocol is None and _ports_cover_all(intervals)
+                for action, network, protocol, intervals
+                in parsed[last_allow + 1:])
+            if not closed:
+                rules.append({
+                    "action": enum_value("deny", "action"),
+                    "to": str(catchall),
+                    "ports": [{"ports": {"from": 1, "to": 65535}}]})
     return {"rules": {"rules": rules}}
 
 
@@ -109,8 +191,11 @@ def device_in(device: dict) -> dict:
     net: dict[str, Any] = {"name": device["name"], "network": ref(device["network"])}
     if device.get("ip") is not None:
         net["address"] = device["ip"]
-    if device.get("egress") is not None:
-        net["egress"] = egress_in(device["egress"])
+    # No egress stated = nothing out. Omitting the field is the wire's
+    # everything-out default, so an unstated egress must be restated
+    # as False here, never left to fail open (fork/add-net included).
+    egress = device.get("egress")
+    net["egress"] = egress_in(False if egress is None else egress)
     if device.get("names") is not None:
         net["names"] = list(device["names"])
     return {"net": net}
@@ -121,7 +206,10 @@ def block_device(disk, name: str = "data", mount_at: str | None = None) -> dict:
 
 
 def net_device(network, name: str = "main", ip: str | None = None,
-               egress=None, names=None) -> dict:
+               egress=False, names=None) -> dict:
+    """Net device dict; egress defaults to False (nothing out) and an
+    explicit egress=None is also closed by device_in -- everything out
+    must be stated as egress=True."""
     return {"kind": "net", "name": name, "network": ref(network),
             "ip": ip, "egress": egress, "names": names}
 
@@ -197,8 +285,34 @@ def port_or_range_in(port) -> dict:
 
 
 def address_blocks_in(blocks) -> dict:
-    """AddressBlocks wrapper for the `from` allow-list fields."""
-    return {"from": {"blocks": list(blocks)}}
+    """AddressBlocks wrapper for the `from` allow-list fields.
+
+    Fail-closed: absent, empty, a bare string (which list() would
+    shred into characters), or a non-CIDR entry all raise instead of
+    reaching the wire, where no ``from`` restriction means everyone.
+    Blocks are validated and canonicalised like egress CIDRs;
+    everyone must be stated explicitly as
+    ``["0.0.0.0/0", "::/0"]``."""
+    if isinstance(blocks, (str, bytes)) or blocks is None \
+            or not hasattr(blocks, "__iter__"):
+        raise ValueError(
+            "ingress allow-list needs explicit from_=[cidr, ...]; "
+            "for everyone pass ['0.0.0.0/0', '::/0']")
+    out = []
+    seen = 0
+    for block in blocks:
+        seen += 1
+        if seen > _MAX_ADDRESS_BLOCKS:
+            raise ValueError(
+                f"too many address blocks (max {_MAX_ADDRESS_BLOCKS})")
+        canonical = str(_cidr(block, "address block"))
+        if canonical not in out:
+            out.append(canonical)
+    if not out:
+        raise ValueError(
+            "ingress allow-list needs explicit from_=[cidr, ...]; "
+            "for everyone pass ['0.0.0.0/0', '::/0']")
+    return {"from": {"blocks": out}}
 
 
 def target_in(to) -> dict:

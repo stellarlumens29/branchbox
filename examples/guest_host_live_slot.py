@@ -389,6 +389,17 @@ def proof_settings(env=None) -> dict:
             "BRANCHBOX_PROOF_IMAGE must use the exact "
             "cluster-facing registry reference, not loopback: "
             f"{image!r}")
+    # Digest-pinned only: the proof registry is unauthenticated,
+    # so a mutable tag could be swapped between verification
+    # and the cluster pull. The runner passes the verified
+    # manifest digest; a bare tag is refused, never pulled.
+    if image and not re.fullmatch(
+            r"[A-Za-z0-9._-]+(?::[0-9]{1,5})?/[A-Za-z0-9._/-]+"
+            r"@sha256:[0-9a-f]{64}", image):
+        raise ValueError(
+            "BRANCHBOX_PROOF_IMAGE must be digest-pinned "
+            "(<registry>/<repo>@sha256:<digest>), not a "
+            f"mutable tag: {image!r}")
     return {
         "host_ip": host_ip,
         "host_port": host_port,

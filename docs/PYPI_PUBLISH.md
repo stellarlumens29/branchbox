@@ -30,25 +30,12 @@ account action by the owner. PyPI is free; no card is required.
    workspace gate-upload folder; the repo token has no workflow
    scope, so this file goes in via the GitHub web UI):
 
-```yaml
-name: publish-pypi
-on:
-  workflow_dispatch:
-permissions:
-  id-token: write
-jobs:
-  publish:
-    runs-on: ubuntu-latest
-    environment: pypi
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install build
-      - run: python -m build
-      - uses: pypa/gh-action-pypi-publish@release/v1
-```
+The live workflow is `.github/workflows/publish-pypi.yml`: a
+test job (full suite, no id-token) gates a publish job
+(environment `pypi`, `id-token: write`) that builds with a
+bounded `build` and publishes via the SHA-pinned PyPA action
+with `use-canonical-image: true`. All actions are pinned by
+full commit SHA; Dependabot proposes pin updates weekly.
 
 4. Dispatch the workflow once; PyPI creates the project and the
    pending publisher becomes a normal trusted publisher.

@@ -7,3 +7,5 @@ dist/
 .env
 build/
 branchbox-state*.json
+.bug-hunt.env
+.branchbox.env

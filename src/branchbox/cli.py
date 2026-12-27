@@ -24,6 +24,8 @@ import argparse
 import base64
 import itertools
 import json
+import math
+import re
 import os
 import shlex
 import sys
@@ -57,46 +59,79 @@ def _dump_fake(control) -> dict:
     }
 
 
+_MAX_STATE_BYTES = 64 * 1024 * 1024
+_MAX_STATE_BRANCHES = 1024
+_ID_RE = re.compile(r"[^\s\x00-\x1f\x7f]{1,256}\Z")
+_MARKER_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _bad_state(path, what):
+    raise SystemExit(f"state file {path} {what}")
+
+
 def _load_fake(control, saved: dict) -> None:
+    """Restore fake control tables with bounds: a state file is
+    input, not truth -- unbounded tables/base64 are a memory DoS
+    and non-dict rows crash later commands mid-mutation."""
     if not isinstance(saved, dict):
         raise SystemExit("state file fake_control is malformed")
-    for table in ("networks", "disks", "points", "machines",
-                  "files", "dirs", "point_files", "point_dirs"):
-        if saved.get(table) is not None \
-                and not isinstance(saved.get(table), dict):
+    tables = ("networks", "disks", "points", "machines",
+              "files", "dirs", "point_files", "point_dirs")
+    if set(saved) - set(tables):
+        raise SystemExit("state file fake_control has unknown tables")
+    for table in tables:
+        value = saved.get(table)
+        if value is not None and (not isinstance(value, dict)
+                                  or len(value) > 10000):
             raise SystemExit(f"state file fake_control.{table} is malformed")
-    for table in ("files", "point_files"):
-        for _mid, files in (saved.get(table) or {}).items():
-            if not isinstance(files, dict) or not all(
-                    isinstance(v, str) for v in files.values()):
+        for key in value or {}:
+            if not isinstance(key, str) or not _ID_RE.match(key):
+                raise SystemExit(
+                    f"state file fake_control.{table} has a bad id")
+    for table in ("networks", "disks", "points", "machines"):
+        for row in (saved.get(table) or {}).values():
+            if not isinstance(row, dict):
                 raise SystemExit(
                     f"state file fake_control.{table} is malformed")
+    total_bytes = 0
+    decoded = {}
+    for table in ("files", "point_files"):
+        decoded[table] = {}
+        for mid, files in (saved.get(table) or {}).items():
+            if not isinstance(files, dict) or len(files) > 10000:
+                raise SystemExit(
+                    f"state file fake_control.{table} is malformed")
+            out = {}
+            for fpath, data in files.items():
+                if not isinstance(fpath, str) or len(fpath) > 4096 \
+                        or not isinstance(data, str):
+                    raise SystemExit(
+                        f"state file fake_control.{table} is malformed")
+                total_bytes += len(data) * 3 // 4
+                if total_bytes > _MAX_STATE_BYTES:
+                    raise SystemExit(
+                        "state file fake_control files too large")
+                try:
+                    out[fpath] = base64.b64decode(data, validate=True)
+                except Exception:
+                    raise SystemExit(
+                        f"state file fake_control.{table} is malformed")
+            decoded[table][mid] = out
     for table in ("dirs", "point_dirs"):
         for _mid, dirs in (saved.get(table) or {}).items():
-            if not isinstance(dirs, list) or not all(
-                    isinstance(v, str) for v in dirs):
+            if not isinstance(dirs, list) or len(dirs) > 10000 \
+                    or not all(isinstance(v, str) and len(v) <= 4096
+                               for v in dirs):
                 raise SystemExit(
                     f"state file fake_control.{table} is malformed")
     control.networks = saved.get("networks") or {}
     control.disks = saved.get("disks") or {}
     control.points = saved.get("points") or {}
     control.machines = saved.get("machines") or {}
-    try:
-        control.files = {mid: {path: base64.b64decode(data, validate=True)
-                               for path, data in files.items()}
-                         for mid, files in (saved.get("files") or {}).items()}
-    except Exception:
-        raise SystemExit("state file fake_control.files is malformed")
+    control.files = decoded["files"]
     control.dirs = {mid: set(dirs)
                     for mid, dirs in (saved.get("dirs") or {}).items()}
-    try:
-        control.point_files = {
-            pid: {path: base64.b64decode(data, validate=True)
-                  for path, data in files.items()}
-            for pid, files in (saved.get("point_files") or {}).items()}
-    except Exception:
-        raise SystemExit(
-            "state file fake_control.point_files is malformed")
+    control.point_files = decoded["point_files"]
     control.point_dirs = {pid: set(dirs) for pid, dirs
                           in (saved.get("point_dirs") or {}).items()}
     highest = 0
@@ -104,7 +139,7 @@ def _load_fake(control, saved: dict) -> None:
                   control.machines):
         for key in table:
             suffix = key.rsplit("_", 1)[-1]
-            if suffix.isdigit():
+            if suffix.isdigit() and len(suffix) <= 18:
                 highest = max(highest, int(suffix))
     control._ids = itertools.count(highest + 1)
 
@@ -193,45 +228,149 @@ def _open_box(fake: bool, state: dict | None = None):
 
 
 def _load_state(path: str, fake: bool) -> dict:
+    """Strict state validation. The state file drives keep/discard/
+    rollback against a real cluster, so it is treated as untrusted
+    input: exact version/bool types (bool("false") is True), finite
+    non-negative numbers (JSON NaN/Infinity refused), egress label
+    consistent with the wire egress_value (a file claiming egress
+    "off" while carrying open rules must not widen a rollback),
+    marker hash shape, bounded sizes/counts throughout."""
     try:
-        state = json.loads(Path(path).read_text())
+        with open(path, "rb") as fh:
+            raw = fh.read(_MAX_STATE_BYTES + 1)
     except FileNotFoundError:
         raise SystemExit(f"no state file {path}; run `branchbox branch` first")
-    if not isinstance(state, dict) or not isinstance(state.get("branches") or {}, dict):
-        raise SystemExit(f"state file {path} is not a branchbox state file")
-    for _name, _saved in (state.get("branches") or {}).items():
-        if not isinstance(_saved, dict) \
-                or not isinstance(_saved.get("machine_id"), str) \
-                or not isinstance(_saved.get("point_id"), str):
-            raise SystemExit(f"state file {path} has a malformed branch {_name!r}")
-        for _num in ("created_at", "expires_at", "execs", "input_bytes",
-                     "output_bytes", "wall_seconds", "last_activity"):
-            _v = _saved.get(_num)
-            if _v is not None and (isinstance(_v, bool)
-                                   or not isinstance(_v, (int, float))):
-                raise SystemExit(
-                    f"state file {path} branch {_name!r} has a "
-                    f"non-numeric {_num}")
-        for _str in ("egress", "marker_sha256", "parent", "state",
-                     "network_name", "network_id"):
-            _v = _saved.get(_str)
-            if _v is not None and not isinstance(_v, str):
-                raise SystemExit(
-                    f"state file {path} branch {_name!r} has a "
-                    f"non-string {_str}")
-        if _saved.get("timeline") is not None \
-                and not isinstance(_saved.get("timeline"), list):
-            raise SystemExit(
-                f"state file {path} branch {_name!r} has a bad timeline")
-        _ev = _saved.get("egress_value")
-        if _ev is not None and not isinstance(_ev, (bool, list)):
-            raise SystemExit(
-                f"state file {path} branch {_name!r} has a bad egress_value")
-    if bool(state.get("fake")) != fake:
+    if len(raw) > _MAX_STATE_BYTES:
+        _bad_state(path, "is too large")
+
+    def _reject_constant(value):
+        raise ValueError(f"non-finite number {value}")
+
+    try:
+        state = json.loads(raw, parse_constant=_reject_constant)
+    except (ValueError, UnicodeDecodeError):
+        _bad_state(path, "is not valid JSON")
+    if not isinstance(state, dict):
+        _bad_state(path, "is not a branchbox state file")
+    if set(state) - {"version", "fake", "network_id", "sandbox_id",
+                     "point_id", "branches", "fake_control"}:
+        _bad_state(path, "has unknown fields")
+    if state.get("version") != 1 or isinstance(state.get("version"), bool):
+        _bad_state(path, "has an unsupported version")
+    if not isinstance(state.get("fake"), bool):
+        _bad_state(path, "has a non-boolean fake flag")
+    if state["fake"] != fake:
         raise SystemExit(
             f"state file {path} was made with "
-            f"{'--fake' if state.get('fake') else 'a real cluster'}; "
+            f"{'--fake' if state['fake'] else 'a real cluster'}; "
             "pass matching flags")
+    for field_name in ("network_id", "sandbox_id", "point_id"):
+        value = state.get(field_name)
+        if value is not None and (not isinstance(value, str)
+                                  or not _ID_RE.match(value)):
+            _bad_state(path, f"has a bad {field_name}")
+    if fake and not isinstance(state.get("fake_control"), dict):
+        _bad_state(path, "is missing fake_control")
+    if not fake and state.get("fake_control") is not None:
+        _bad_state(path, "carries fake_control in real mode")
+    branches = state.get("branches")
+    if not isinstance(branches, dict) \
+            or len(branches) > _MAX_STATE_BRANCHES:
+        _bad_state(path, "has a malformed branches table")
+    branch_fields = {"machine_id", "point_id", "egress", "created_at",
+                     "expires_at", "execs", "input_bytes",
+                     "output_bytes", "wall_seconds", "verified",
+                     "marker_sha256", "parent", "state",
+                     "last_activity", "timeline", "egress_value",
+                     "network_name", "network_id", "own_network"}
+    for name, saved in branches.items():
+        where = f"branch {name!r}"
+        if not isinstance(name, str) or not 1 <= len(name) <= 200 \
+                or any(ord(c) < 32 or ord(c) == 127 for c in name):
+            _bad_state(path, f"has a bad branch name {name!r}")
+        if not isinstance(saved, dict) or set(saved) - branch_fields:
+            _bad_state(path, f"has a malformed {where}")
+        for field_name in ("machine_id", "point_id"):
+            value = saved.get(field_name)
+            if not isinstance(value, str) or not _ID_RE.match(value):
+                _bad_state(path, f"{where} has a bad {field_name}")
+        if saved.get("egress", "off") not in (
+                "off", "allowlist", "open", "custom"):
+            _bad_state(path, f"{where} has a bad egress label")
+        if saved.get("state", "running") not in (
+                "running", "hibernated"):
+            _bad_state(path, f"{where} has a bad state")
+        for field_name in ("verified", "own_network"):
+            if field_name in saved \
+                    and not isinstance(saved[field_name], bool):
+                _bad_state(path, f"{where} has a non-boolean {field_name}")
+        marker = saved.get("marker_sha256")
+        if marker is not None and (not isinstance(marker, str)
+                                   or not _MARKER_RE.match(marker)):
+            _bad_state(path, f"{where} has a bad marker_sha256")
+        for field_name in ("parent", "network_name", "network_id"):
+            value = saved.get(field_name)
+            if value is not None and (not isinstance(value, str)
+                                      or len(value) > 256
+                                      or any(ord(c) < 32 for c in value)):
+                _bad_state(path, f"{where} has a bad {field_name}")
+        for field_name in ("execs", "input_bytes", "output_bytes"):
+            value = saved.get(field_name, 0)
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or value < 0:
+                _bad_state(path, f"{where} has a bad {field_name}")
+        for field_name in ("created_at", "expires_at",
+                           "wall_seconds", "last_activity"):
+            value = saved.get(field_name)
+            if value is None and field_name == "expires_at":
+                continue
+            if value is None:
+                value = 0
+            if isinstance(value, bool) \
+                    or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or value < 0:
+                _bad_state(path, f"{where} has a bad {field_name}")
+        timeline = saved.get("timeline") or []
+        if not isinstance(timeline, list) or len(timeline) > 10000:
+            _bad_state(path, f"{where} has a bad timeline")
+        for step in timeline:
+            if not isinstance(step, dict) or set(step) - {
+                    "label", "point", "code", "committed",
+                    "rolled_back", "error"}:
+                _bad_state(path, f"{where} has a bad timeline step")
+            if "label" in step and (not isinstance(step["label"], str)
+                                    or len(step["label"]) > 200):
+                _bad_state(path, f"{where} has a bad timeline label")
+            if "point" in step and (not isinstance(step["point"], str)
+                                    or not _ID_RE.match(step["point"])):
+                _bad_state(path, f"{where} has a bad timeline point")
+            if "code" in step and step["code"] is not None and (
+                    isinstance(step["code"], bool)
+                    or not isinstance(step["code"], int)):
+                _bad_state(path, f"{where} has a bad timeline code")
+            for field_name in ("committed", "rolled_back", "error"):
+                if field_name in step and not isinstance(
+                        step[field_name], bool):
+                    _bad_state(
+                        path, f"{where} has a bad timeline {field_name}")
+        # Egress label <-> wire value consistency, canonicalised by
+        # the same validator fork/rollback use.
+        from branchbox.core import normalize_egress
+        label = saved.get("egress", "off")
+        value = saved.get("egress_value")
+        try:
+            if label == "off" and value is not False:
+                raise ValueError("off label without False value")
+            if label == "open" and value is not True:
+                raise ValueError("open label without True value")
+            if label in ("allowlist", "custom"):
+                if not isinstance(value, list):
+                    raise ValueError("rule label without rule list")
+                _label, canonical = normalize_egress(value)
+                if canonical != value:
+                    raise ValueError("egress rules not canonical")
+        except ValueError:
+            _bad_state(path, f"{where} egress label/value mismatch")
     return state
 
 

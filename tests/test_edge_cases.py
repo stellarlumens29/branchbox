@@ -205,7 +205,9 @@ class CliStateGuardTest(unittest.TestCase):
     def test_fake_real_state_mismatch_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "s.json"
-            state.write_text(json.dumps({"fake": False, "branches": {}}))
+            state.write_text(json.dumps(
+                {"version": 1, "fake": False, "branches": {},
+                 "fake_control": None}))
             code, text = self.run_cli(
                 ["meter", "--fake", "--state", str(state)])
         self.assertIn("matching flags", text)

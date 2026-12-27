@@ -360,8 +360,10 @@ class LeaderTest(unittest.TestCase):
         resolve = lambda at: [at]
         self.assertEqual(choose_leader(answer, ["10.0.0.2"], resolve,
                                        lambda a: False), "10.0.0.2")
-        self.assertEqual(choose_leader(answer, ["10.0.0.1"], resolve,
-                                       lambda a: True), "10.0.0.2")
+        # Unknown-but-reachable is never followed: reachability is not
+        # identity and the Bearer token would ride the redirect.
+        self.assertIsNone(choose_leader(answer, ["10.0.0.1"], resolve,
+                                        lambda a: True))
         self.assertIsNone(choose_leader(answer, ["10.0.0.1"], resolve,
                                         lambda a: False))
         self.assertIsNone(choose_leader({"controls": []}, [], resolve,

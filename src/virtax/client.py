@@ -37,6 +37,50 @@ def _path_bytes(path) -> bytes:
                f"path must be str or bytes, not {type(path).__name__}")
 
 
+MAX_DISK_BYTES = 16 * 1024 ** 4  # 16 TiB sanity ceiling
+
+
+def _check_disk_size(size):
+    if isinstance(size, bool) or not isinstance(size, int) \
+            or not 1 <= size <= MAX_DISK_BYTES:
+        raise fail("invalid", "bad-disk-size",
+                   "disk size must be an int byte count in "
+                   "1..16TiB")
+    return size
+
+
+def _boot_disk_id(machine):
+    """The machine's boot block disk id, by device name. The old
+    remove(disks="boot") deleted left[0] -- whichever disk the
+    server listed first -- which is a data disk whenever device
+    order differs. Unknown boot disk means delete nothing."""
+    for device in getattr(machine, "devices", None) or []:
+        if isinstance(device, dict):
+            block = device.get("block") or {}
+            if isinstance(block, dict) and block.get("name") == "boot" \
+                    and isinstance(block.get("disk"), str) \
+                    and block["disk"]:
+                return block["disk"]
+    return None
+
+
+def _remove_targets(disks, left, boot_id):
+    if disks not in (None, "boot", "all"):
+        raise fail("invalid", "bad-disks",
+                   'disks must be None, "boot" or "all"')
+    if not isinstance(left, list) or not all(
+            isinstance(d, str) and d for d in left):
+        raise fail("unavailable", "bad-response",
+                   "machine remove returned a malformed disk list; "
+                   "no disks deleted")
+    unique = list(dict.fromkeys(left))
+    if disks == "all":
+        return unique, unique
+    if disks == "boot" and boot_id in unique:
+        return [boot_id], unique
+    return [], unique
+
+
 class Networks:
     def __init__(self, t: Transport):
         self._t = t
@@ -115,7 +159,8 @@ class Disks:
 
     def create(self, *, size, name=None, labels=None, tags=None, wait=False):
         return self._waited(self._t.unary("Disk", "Create", {
-            "size": size, **describing(name, labels, tags)}), wait)
+            "size": _check_disk_size(size),
+            **describing(name, labels, tags)}), wait)
 
     def copy(self, disk, *, name=None, labels=None, tags=None, wait=False):
         return self._waited(self._t.unary("Disk", "Copy", {
@@ -141,7 +186,8 @@ class Disks:
 
     def grow(self, disk, *, size):
         return Disk.from_wire(self._t.unary(
-            "Disk", "Grow", {"disk": ref(disk), "size": size}))
+            "Disk", "Grow",
+            {"disk": ref(disk), "size": _check_disk_size(size)}))
 
     def get(self, disk):
         return Disk.from_wire(self._t.unary(
@@ -250,6 +296,9 @@ class Images:
         """Wait for the point, copy its boot disk (unless given), and answer
         what machine.create(from_=...) takes to carry on from the point."""
         ready = self._points.ready(point, timeout=timeout)
+        if disk is None and not (ready.disks or {}).get("boot"):
+            raise fail("invalid", "no-boot-disk",
+                       f"point {ready.id} has no boot disk to copy")
         boot = ref(disk) if disk is not None else self._disks.ready(
             self._disks.copy(ready.disks["boot"]), timeout=timeout).id
         return Image(kind=ready.kind, disk=boot, point=ready.id)
@@ -444,18 +493,32 @@ class Machines:
             "machine": ref(machine), **describing(name, labels, tags)}))
 
     def remove(self, machine, *, disks=None):
-        """Remove the machine; optionally its boot/all block disks after."""
+        """Remove the machine; optionally its boot/all block disks
+        after. disks="boot" deletes the disk of the block device
+        NAMED boot (identified before removal), never merely the
+        first disk the server lists; if the boot disk cannot be
+        identified, no disk is deleted."""
+        if disks not in (None, "boot", "all"):
+            raise fail("invalid", "bad-disks",
+                       'disks must be None, "boot" or "all"')
+        boot_id = None
+        if disks == "boot":
+            try:
+                boot_id = _boot_disk_id(self.get(machine))
+            except VirtaxError as exc:
+                if exc.cls != "missing":
+                    raise
         ans = self._t.unary("Machine", "Remove", {"machine": ref(machine)})
-        left = list(ans.get("left") or [])
+        targets, left = _remove_targets(
+            disks, ans.get("left") or [], boot_id)
         removed_disks = []
-        if disks in ("boot", "all") and left:
-            targets = left[:1] if disks == "boot" else left
-            for d in targets:
-                self._t.unary("Disk", "Remove", {"disk": d})
-                removed_disks.append(d)
-            left = [d for d in left if d not in removed_disks]
+        for d in targets:
+            self._t.unary("Disk", "Remove", {"disk": d})
+            removed_disks.append(d)
+        left = [d for d in left if d not in removed_disks]
         return {"removed": ans.get("removed", ref(machine)),
-                "disks": removed_disks, "left": left}
+                "disks": removed_disks, "left": left,
+                "boot_disk": boot_id}
 
     def _wanted(self, rpc, machine, extra=None, wait_phase=None,
                 asked=None, wait=False, arrival=False, timeout=None):

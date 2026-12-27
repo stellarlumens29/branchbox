@@ -75,8 +75,10 @@ class AsyncPorts:
 
     async def allow(self, port, from_=None):
         req = {"port": ref(port)}
-        if from_ is not None:
-            req.update(address_blocks_in(from_))
+        # No from_ is everyone on the wire: allow() must
+        # name its blocks explicitly (address_blocks_in
+        # raises on None/empty/non-CIDR, fail-closed).
+        req.update(address_blocks_in(from_))
         return PublicPort.from_wire(await self._t.unary("Port", "Allow", req))
 
     async def release(self, port):
@@ -128,8 +130,10 @@ class AsyncGateways:
 
     async def allow(self, gateway, from_=None):
         req = {"gateway": ref(gateway)}
-        if from_ is not None:
-            req.update(address_blocks_in(from_))
+        # No from_ is everyone on the wire: allow() must
+        # name its blocks explicitly (address_blocks_in
+        # raises on None/empty/non-CIDR, fail-closed).
+        req.update(address_blocks_in(from_))
         return SshGateway.from_wire(await self._t.unary("Gateway", "Allow", req))
 
     async def authorize(self, gateway, key, *, users=None, name=None, labels=None,
@@ -198,8 +202,10 @@ class AsyncHosts:
 
     async def allow(self, host, from_=None):
         req = {"host": ref(host)}
-        if from_ is not None:
-            req.update(address_blocks_in(from_))
+        # No from_ is everyone on the wire: allow() must
+        # name its blocks explicitly (address_blocks_in
+        # raises on None/empty/non-CIDR, fail-closed).
+        req.update(address_blocks_in(from_))
         return Host.from_wire(await self._t.unary("Host", "Allow", req))
 
     async def proxy_protocol(self, host, on):

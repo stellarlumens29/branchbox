@@ -356,6 +356,24 @@ def _review_digest(left_name, right_name, root, left_snap, right_snap) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _assert_reviewable(left_snap, right_snap) -> None:
+    """A review digest is only a gate if every entry's content was
+    actually hashed. A truncated (size-only) or special file can be
+    swapped same-size after review and the digest would not move, so
+    review/keep_approved refuse instead of approving the unknown."""
+    unknown = sorted(
+        path for snap in (left_snap, right_snap)
+        for path, fp in snap.items()
+        if fp.truncated or (fp.type != "directory" and fp.sha256 is None))
+    if unknown:
+        shown = ", ".join(unknown[:5])
+        raise ValueError(
+            f"review cannot bind unhashed entries ({shown}"
+            f"{', ...' if len(unknown) > 5 else ''}); raise "
+            "max_hash_bytes/max_total_bytes so every file is hashed, "
+            "or remove special files from the reviewed root")
+
+
 def _check_approval(winner, review, approved_by) -> None:
     if not isinstance(approved_by, str) or not approved_by.strip():
         raise ValueError("keep_approved needs a named human approver "
@@ -369,6 +387,23 @@ def _check_approval(winner, review, approved_by) -> None:
 def _entry_mode(entry) -> int:
     mode=getattr(entry,'mode',0)
     return mode if isinstance(mode,int) and not isinstance(mode,bool) else 0
+
+def _entry_signature(entry):
+    """Identity of a listed entry for TOCTOU re-stat: a same-size
+    swap (file->symlink, mode flip, retarget) between list and hash
+    must not produce a fingerprint of two different objects."""
+    modified = getattr(entry, "modified", None)
+    return (getattr(entry, "type", None), getattr(entry, "size", None),
+            _entry_mode(entry), getattr(entry, "symlink", None),
+            None if modified is None else str(modified))
+
+
+def _check_entry_unchanged(path, listed, now) -> None:
+    if _entry_signature(listed) != _entry_signature(now):
+        raise ValueError(
+            f"snapshot entry changed while reading: {path} "
+            "(TOCTOU swap refused; snapshot again)")
+
 
 def _entry_path(root: str, entry) -> str:
     path = entry.path or entry.name
@@ -601,12 +636,30 @@ class _Base:
             raise KeyError(f"no branch {name!r}; have {sorted(self.branches)}") \
                 from None
 
+    # Identity fields bound into the attestation digest. Before this
+    # binding, verify_attestation() only re-chained the timeline, so
+    # branch/machine/point/egress/verified could be rewritten on an
+    # exported bundle and it still verified -- the evidence could be
+    # re-labelled as a different, verified, egress-off branch.
+    _ATTEST_IDENTITY = ("branch", "machine", "point", "parent",
+                        "egress", "verified", "marker_sha256",
+                        "network", "state", "execs")
+
+    @classmethod
+    def _attestation_digest(cls, identity: dict, chain: str) -> str:
+        payload = json.dumps(
+            {"version": 2, "identity": identity, "chain": chain},
+            sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(payload.encode()).hexdigest()
+
     def attestation(self, branch: Branch) -> dict:
         """Hash-chained evidence bundle for one branch: identity,
         egress preset, verification, metering and the transactional
-        timeline, each step chained to the previous digest so a
-        tampered/reordered timeline does not verify. Local evidence,
-        not a signature -- pair with review() digest for keep gates."""
+        timeline, each step chained to the previous digest and the
+        final digest bound to the identity fields, so a tampered/
+        reordered timeline or a re-labelled identity does not verify.
+        Local evidence, not a signature -- pair with review() digest
+        for keep gates."""
         self._check_registered(branch)
         chain = "0"*64; steps=[]
         for step in (branch.timeline if isinstance(branch.timeline,list) else []):
@@ -616,19 +669,41 @@ class _Base:
                                  allow_nan=False)
             chain = hashlib.sha256(payload.encode()).hexdigest()
             steps.append({**step, "chain": chain})
-        return {"branch": branch.name, "machine": branch.machine.id,
-                "point": branch.point.id, "parent": branch.parent,
-                "egress": branch.egress, "verified": branch.verified,
-                "marker_sha256": branch.marker_sha256,
-                "network": branch.network_name, "state": branch.state,
-                "execs": branch.execs, "timeline": steps,
-                "timeline_digest": chain}
-    @staticmethod
-    def verify_attestation(bundle: dict) -> bool:
+        identity = {"branch": branch.name, "machine": branch.machine.id,
+                    "point": branch.point.id, "parent": branch.parent,
+                    "egress": branch.egress, "verified": branch.verified,
+                    "marker_sha256": branch.marker_sha256,
+                    "network": branch.network_name, "state": branch.state,
+                    "execs": branch.execs}
+        return {"version": 2, **identity, "timeline": steps,
+                "timeline_digest":
+                    self._attestation_digest(identity, chain)}
+    @classmethod
+    def verify_attestation(cls, bundle: dict) -> bool:
         # A verifier must answer False on malformed bundles, never raise:
         # bytes/circular/NaN steps are tamper-shaped input, not crashes.
+        # Version 1 bundles (identity unbound) fail closed: re-export.
         try:
             if not isinstance(bundle, dict): return False
+            if bundle.get("version") != 2: return False
+            identity = {}
+            for field_name in cls._ATTEST_IDENTITY:
+                if field_name not in bundle: return False
+                identity[field_name] = bundle[field_name]
+            # Strict types: "false"/1 must not pass as verified/execs
+            # through JSON truthiness games.
+            if not isinstance(identity["verified"], bool): return False
+            if isinstance(identity["execs"], bool) or \
+                    not isinstance(identity["execs"], int) or \
+                    identity["execs"] < 0: return False
+            for field_name in ("branch", "machine", "point", "egress",
+                               "state"):
+                if not isinstance(identity[field_name], str) or \
+                        not identity[field_name]: return False
+            for field_name in ("parent", "marker_sha256", "network"):
+                if identity[field_name] is not None and \
+                        not isinstance(identity[field_name], str):
+                    return False
             timeline=bundle.get("timeline", [])
             if not isinstance(timeline, list): return False
             chain="0"*64
@@ -639,7 +714,8 @@ class _Base:
                                    separators=(",",":"),allow_nan=False)
                 chain=hashlib.sha256(payload.encode()).hexdigest()
                 if chain != step.get("chain"): return False
-            return chain == bundle.get("timeline_digest")
+            return cls._attestation_digest(identity, chain) == \
+                bundle.get("timeline_digest")
         except (TypeError,ValueError,RecursionError):
             return False
     def meter(self) -> dict:
@@ -976,8 +1052,8 @@ class Branchbox(_Base):
     def hold_for_review(self, left: Branch, right: Branch,
                         root: str = "/workspace", **snapshot_kw) -> Review:
         """Review a candidate, then hibernate it while a human decides:
-        it costs nothing while it waits, and keep_approved() wakes it
-        and re-verifies the digest before keeping."""
+        it costs nothing while it waits, and keep_approved()
+        re-verifies the digest while it stays frozen."""
         review = self.review(left, right, root=root, **snapshot_kw)
         self.hibernate(right)
         return review
@@ -1066,30 +1142,38 @@ class Branchbox(_Base):
                  max_files: int = 1000, max_dirs: int = 1000,
                  max_depth: int = 32, max_total_bytes: int = 256*1024*1024,
                  max_file_bytes: int = 1024 * 1024,
-                 max_hash_bytes: int = 64*1024*1024) -> dict[str, FileFingerprint]:
+                 max_hash_bytes: int = 64*1024*1024,
+                 wake: bool = True) -> dict[str, FileFingerprint]:
         """Bounded recursive fingerprint. Regular files are stream-hashed
         (never size-only below max_hash_bytes); symlinks recorded, never
         followed; directory cycles/depth/count/total bytes are bounded;
-        listing size is checked against bytes actually streamed."""
-        self._check_registered(branch); self.wake(branch)
+        listing size is checked against bytes actually streamed and
+        the tree is re-listed and compared after reading
+        (TOCTOU guard: a swap during the snapshot refuses).
+        wake=False fingerprints a hibernated branch without resuming
+        its agent -- the review gate depends on that."""
+        self._check_registered(branch)
+        if wake: self.wake(branch)
         for _v in (max_files,max_dirs,max_depth,max_total_bytes,max_file_bytes,max_hash_bytes):
             if isinstance(_v,bool) or not isinstance(_v,int) or _v<0: raise ValueError("snapshot bounds must be ints >= 0")
         if not isinstance(root,str) or "\x00" in root: raise ValueError(f"bad snapshot root: {root!r}")
         root=posixpath.normpath(root)
         if not root.startswith('/'): raise ValueError(f"snapshot root must be absolute: {root!r}")
-        out={}; seen_dirs=set(); queued_dirs={root}; total=0; files=0; stack=[(root,0)]
+        out={}; seen_dirs=set(); queued_dirs={root}; total=0; files=0; stack=[(root,0)]; listed={}; visited=[]
         while stack:
             current,depth=stack.pop()
             if depth>max_depth: raise ValueError(f"snapshot over max_depth={max_depth} under {root}")
             if current in seen_dirs: raise ValueError(f"snapshot directory cycle at {current}")
             seen_dirs.add(current)
             if len(seen_dirs)>max_dirs: raise ValueError(f"snapshot over max_dirs={max_dirs} under {root}")
+            visited.append(current)
             entries=self.client.machine.fs.list(branch.machine, current)
             if len(entries)>max_files+max_dirs: raise ValueError(f"snapshot listing over bounds under {current}")
             for entry in entries:
                 path=_entry_path(current,entry)
                 if not (path==root or root=='/' or path.startswith(root+'/')): raise ValueError(f"snapshot entry escapes root: {path}")
                 if path in out: raise ValueError(f"duplicate snapshot path: {path}")
+                listed[path]=entry
                 if entry.is_symlink:
                     if files>=max_files: raise ValueError(f"snapshot over max_files={max_files} under {root}")
                     files+=1
@@ -1121,6 +1205,20 @@ class Branchbox(_Base):
                     h.update(chunk)
                 if actual!=entry.size: raise ValueError(f"file size mismatch for {path}: listing {entry.size}, streamed {actual}")
                 out[path]=FileFingerprint(path,entry.type,actual,h.hexdigest(),False,_entry_mode(entry))
+        # TOCTOU guard: re-list every visited directory and compare
+        # entry signatures. A file swapped (type/size/mode/target)
+        # or added/removed while hashing must not yield a
+        # fingerprint mixing two states of the tree.
+        relisted={}
+        for current in visited:
+            for entry in self.client.machine.fs.list(branch.machine, current):
+                path=_entry_path(current,entry)
+                if path in relisted: raise ValueError(f"duplicate snapshot path: {path}")
+                relisted[path]=entry
+        if set(relisted) != set(listed):
+            raise ValueError("snapshot tree changed while reading (TOCTOU swap refused; snapshot again)")
+        for path, entry in listed.items():
+            _check_entry_unchanged(path, entry, relisted[path])
         return out
 
     def diff(self, left: Branch, right: Branch, root: str = "/workspace",
@@ -1132,9 +1230,18 @@ class Branchbox(_Base):
     def review(self, left: Branch, right: Branch,
                root: str = "/workspace", **snapshot_kw) -> Review:
         """Diff ``right`` against reference ``left`` and bind the exact
-        fingerprints into a Review a human can approve."""
-        left_snap = self.snapshot(left, root, **snapshot_kw)
-        right_snap = self.snapshot(right, root, **snapshot_kw)
+        fingerprints into a Review a human can approve. Refuses when
+        any entry is unhashed (truncated/special): a size-only digest
+        cannot gate a keep. A hibernated branch is fingerprinted
+        without waking its agent."""
+        snapshot_kw.pop("wake", None)
+        left_snap = self.snapshot(left, root,
+                                  wake=left.state != "hibernated",
+                                  **snapshot_kw)
+        right_snap = self.snapshot(right, root,
+                                   wake=right.state != "hibernated",
+                                   **snapshot_kw)
+        _assert_reviewable(left_snap, right_snap)
         diff = compute_diff(left.name, left_snap, right.name, right_snap,
                             root)
         return Review(left=left.name, right=right.name, root=root,
@@ -1149,13 +1256,20 @@ class Branchbox(_Base):
         branch reviewed, unchanged since review, approved by a named
         human. This is the prompt-injection containment gate -- an agent
         that modifies its branch after review cannot inherit the
-        approval."""
+        approval. TOCTOU guard: the winner is hibernated BEFORE the
+        digest is recomputed and stays hibernated through the keep, so
+        its agent cannot mutate the filesystem between the check and
+        the discard of the losers (previously snapshot() woke a held
+        branch for re-verify, reopening exactly that window). Wake it
+        explicitly when the kept branch should run again. On digest
+        mismatch the winner stays hibernated, fail-closed."""
         _check_approval(winner, review, approved_by)
         left = self.branches.get(review.left)
         if left is None:
             raise RuntimeError(
                 f"reference branch {review.left!r} is gone; cannot "
                 "re-verify the review, refusing to keep")
+        self.hibernate(winner)
         fresh = self.review(left, winner, root=review.root,
                             **(snapshot_kw or dict(review.snapshot_kw)))
         if fresh.digest != review.digest:
@@ -1530,26 +1644,30 @@ class AsyncBranchbox(_Base):
                        max_files: int = 1000, max_dirs: int = 1000,
                        max_depth: int = 32, max_total_bytes: int = 256*1024*1024,
                        max_file_bytes: int = 1024 * 1024,
-                       max_hash_bytes: int = 64*1024*1024) -> dict[str, FileFingerprint]:
-        self._check_registered(branch); await self.wake(branch)
+                       max_hash_bytes: int = 64*1024*1024,
+                       wake: bool = True) -> dict[str, FileFingerprint]:
+        self._check_registered(branch)
+        if wake: await self.wake(branch)
         for _v in (max_files,max_dirs,max_depth,max_total_bytes,max_file_bytes,max_hash_bytes):
             if isinstance(_v,bool) or not isinstance(_v,int) or _v<0: raise ValueError("snapshot bounds must be ints >= 0")
         if not isinstance(root,str) or "\x00" in root: raise ValueError(f"bad snapshot root: {root!r}")
         root=posixpath.normpath(root)
         if not root.startswith('/'): raise ValueError(f"snapshot root must be absolute: {root!r}")
-        out={}; seen_dirs=set(); queued_dirs={root}; total=0; files=0; stack=[(root,0)]
+        out={}; seen_dirs=set(); queued_dirs={root}; total=0; files=0; stack=[(root,0)]; listed={}; visited=[]
         while stack:
             current,depth=stack.pop()
             if depth>max_depth: raise ValueError(f"snapshot over max_depth={max_depth} under {root}")
             if current in seen_dirs: raise ValueError(f"snapshot directory cycle at {current}")
             seen_dirs.add(current)
             if len(seen_dirs)>max_dirs: raise ValueError(f"snapshot over max_dirs={max_dirs} under {root}")
+            visited.append(current)
             entries=await self.client.machine.fs.list(branch.machine,current)
             if len(entries)>max_files+max_dirs: raise ValueError(f"snapshot listing over bounds under {current}")
             for entry in entries:
                 path=_entry_path(current,entry)
                 if not (path==root or root=='/' or path.startswith(root+'/')): raise ValueError(f"snapshot entry escapes root: {path}")
                 if path in out: raise ValueError(f"duplicate snapshot path: {path}")
+                listed[path]=entry
                 if entry.is_symlink:
                     if files>=max_files: raise ValueError(f"snapshot over max_files={max_files} under {root}")
                     files+=1
@@ -1581,6 +1699,16 @@ class AsyncBranchbox(_Base):
                     h.update(chunk)
                 if actual!=entry.size: raise ValueError(f"file size mismatch for {path}: listing {entry.size}, streamed {actual}")
                 out[path]=FileFingerprint(path,entry.type,actual,h.hexdigest(),False,_entry_mode(entry))
+        relisted={}
+        for current in visited:
+            for entry in await self.client.machine.fs.list(branch.machine,current):
+                path=_entry_path(current,entry)
+                if path in relisted: raise ValueError(f"duplicate snapshot path: {path}")
+                relisted[path]=entry
+        if set(relisted) != set(listed):
+            raise ValueError("snapshot tree changed while reading (TOCTOU swap refused; snapshot again)")
+        for path, entry in listed.items():
+            _check_entry_unchanged(path, entry, relisted[path])
         return out
 
     async def diff(self, left: Branch, right: Branch,
@@ -1592,9 +1720,13 @@ class AsyncBranchbox(_Base):
 
     async def review(self, left: Branch, right: Branch,
                      root: str = "/workspace", **snapshot_kw) -> Review:
+        snapshot_kw.pop("wake", None)
         left_snap, right_snap = await asyncio.gather(
-            self.snapshot(left, root, **snapshot_kw),
-            self.snapshot(right, root, **snapshot_kw))
+            self.snapshot(left, root,
+                          wake=left.state != "hibernated", **snapshot_kw),
+            self.snapshot(right, root,
+                          wake=right.state != "hibernated", **snapshot_kw))
+        _assert_reviewable(left_snap, right_snap)
         diff = compute_diff(left.name, left_snap, right.name, right_snap,
                             root)
         return Review(left=left.name, right=right.name, root=root,
@@ -1605,12 +1737,15 @@ class AsyncBranchbox(_Base):
 
     async def keep_approved(self, winner: Branch, review: Review, *,
                             approved_by: str, **snapshot_kw) -> Branch:
+        # TOCTOU guard, async mirror: freeze before re-verify, stay
+        # hibernated through the keep (see sync keep_approved).
         _check_approval(winner, review, approved_by)
         left = self.branches.get(review.left)
         if left is None:
             raise RuntimeError(
                 f"reference branch {review.left!r} is gone; cannot "
                 "re-verify the review, refusing to keep")
+        await self.hibernate(winner)
         fresh = await self.review(left, winner, root=review.root,
                                   **(snapshot_kw or dict(review.snapshot_kw)))
         if fresh.digest != review.digest:

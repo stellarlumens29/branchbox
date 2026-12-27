@@ -586,7 +586,10 @@ def run_hunt(box=None, *, timeout=5.0, rpc_timeout=DEFAULT_RPC_TIMEOUT, deadline
         extra["point_immutable"] = (
             marker2 == marker_token and counter2 is not None
             and checkpoint_n is not None and counter2 > checkpoint_n)
-        # Raw fork WITHOUT stating egress: the #2174 inheritance class.
+        # Raw fork WITHOUT stating egress: upstream #2174 would let
+        # everything out, the raw SDK now restates egress=False by
+        # default, so this probe verifies the SDK closure (a True
+        # here still classifies as the known #2174 duplicate).
         stage = "raw-fork"
         raw_net = box.client.network.create(name=f"bug-hunt-raw-net-{run_id}")
         raw = box.client.machine.create(

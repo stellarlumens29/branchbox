@@ -47,7 +47,11 @@ class NamespaceTest(unittest.TestCase):
                                               machine=self.machine)), 1)
         self.assertEqual(self.c.port.update(port, name="dns2").name, "dns2")
         self.assertIsNone(self.c.port.point(port, None).to)
-        self.assertIsNone(self.c.port.allow(port, None).from_)
+        with self.assertRaises(ValueError):
+            self.c.port.allow(port, None)  # no from_ = everyone: refused
+        self.assertEqual(
+            self.c.port.allow(port, ["0.0.0.0/0", "::/0"]).from_,
+            ["0.0.0.0/0", "::/0"])  # everyone only when stated
         self.c.port.release(port)
         self.assertEqual(self.c.port.list(), [])
         with self.assertRaises(VirtaxError) as ctx:

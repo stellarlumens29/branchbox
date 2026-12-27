@@ -21,7 +21,9 @@ Security notes (audited):
 - all branch-controlled strings are HTML-escaped server-side and
   inserted with textContent client-side; CSP locks the page to
   inline style/script + same-origin connect, no framing, no referrer.
-- SSE clients are bounded (semaphore), heartbeated, resumable via
+- connections are capped (MAX_CONNECTIONS threads max, excess get
+  an immediate 503); SSE clients are bounded separately, heartbeated,
+  resumable via
   Last-Event-ID / ?since=, and ?once=1 drains and closes (tests).
 - query params are validated/clamped; no filesystem is ever served,
   so there is no path-traversal surface; errors never leak traces.
@@ -36,10 +38,54 @@ import re
 import secrets
 import threading
 import time
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 MAX_STREAM_CLIENTS = 32
+# Every accepted connection gets a thread; without a cap a slowloris
+# (or a port scan holding sockets open) grows threads without bound.
+# SSE clients are separately capped below this ceiling.
+MAX_CONNECTIONS = 64
+
+
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a hard connection ceiling: excess
+    connections get an immediate 503 and are closed, never queued
+    into unbounded threads."""
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, *args, max_connections=MAX_CONNECTIONS, **kw):
+        if isinstance(max_connections, bool) or \
+                not isinstance(max_connections, int) or \
+                max_connections < 1:
+            raise ValueError("max_connections must be an int >= 1")
+        self._connection_slots = threading.BoundedSemaphore(
+            max_connections)
+        super().__init__(*args, **kw)
+
+    def process_request(self, request, client_address):
+        if not self._connection_slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
 EGRESS_COLORS = {"off": "#2e7d32", "allowlist": "#1565c0", "open": "#c62828"}
 STATE_COLORS = {"running": "#2e7d32", "hibernated": "#6a1b9a"}
 
@@ -343,7 +389,8 @@ def _snapshot(box):
             "events": [], "event_seq": 0, "note": summary.get("note", "")}
 
 
-def make_server(box, host="127.0.0.1", port=0, token=None):
+def make_server(box, host="127.0.0.1", port=0, token=None,
+                max_connections=MAX_CONNECTIONS):
     if not isinstance(host, str) or not host:
         raise ValueError("host must be a non-empty string")
     if isinstance(port, bool) or not isinstance(port, int) \
@@ -351,6 +398,15 @@ def make_server(box, host="127.0.0.1", port=0, token=None):
         raise ValueError("port must be an int in 0..65535")
     if not _is_loopback(host) and not token:
         raise ValueError("non-loopback dashboard bind requires token=")
+    if not _is_loopback(host):
+        # The token is a bearer credential and this server speaks
+        # plain HTTP: off-loopback it crosses the wire in clear text.
+        # Warn loudly; put a TLS terminator / SSH tunnel in front.
+        warnings.warn(
+            f"branchbox dashboard bound to non-loopback {host} over "
+            "plain HTTP: the bearer token and branch data cross the "
+            "network unencrypted -- front it with TLS or an SSH "
+            "tunnel, or bind loopback", UserWarning, stacklevel=2)
     if token is not None and (not isinstance(token, str) or len(token) < 16
                               or any(c.isspace() or ord(c) < 32
                                      for c in token)):
@@ -567,9 +623,8 @@ def make_server(box, host="127.0.0.1", port=0, token=None):
 
         do_POST = do_PUT = do_DELETE = do_PATCH = _readonly
 
-    server = ThreadingHTTPServer((host, port), H)
-    server.daemon_threads = True
-    return server
+    return _BoundedThreadingHTTPServer(
+        (host, port), H, max_connections=max_connections)
 
 
 def serve(box, host="127.0.0.1", port=8765, token=None):

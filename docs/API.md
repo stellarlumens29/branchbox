@@ -40,15 +40,15 @@ over plaintext to a public endpoint warns loudly (use `https://name`).
 | `fork(point, count, *, prefix="branch", egress="off", allow=None, ttl=None, egresses=None, pin_point=False, acknowledge_data_disks=False)` | `count` (1–256) branches from one point. `egresses` gives a per-branch preset list. Partial failure discards branches already made — a failed fork leaks nothing. Duplicate names get `-2`, `-3` suffixes. Points with data disks are refused unless acknowledged (data disks do not fork). |
 | `fork_branch(branch, count, **fork_kw)` | Nested fork: checkpoint a branch, fork attempts from it; lineage in `Branch.parent`. Egress defaults to off, never silently inherited. |
 | `hibernate(branch)` / `wake(branch)` / `hibernate_idle(idle_seconds)` | Scale branches to zero and back. `run`/`snapshot` wake transparently. |
-| `hold_for_review(left, right, root=...)` | Review a candidate, then hibernate it while a human decides; `keep_approved` wakes and re-verifies. |
+| `hold_for_review(left, right, root=...)` | Review a candidate, then hibernate it while a human decides; `keep_approved` re-verifies while it stays frozen (explicit `wake` resumes it). |
 | `run(branch, command, **exec_kw)` | Exec a list-of-strings command in one branch; records metering; output capped while streaming (`max_output_bytes`). Raises `BranchExpired` past TTL. |
 | `run_all(branches, commands, *, parallel=False, max_workers=None)` | One command per branch, results in branch order. Lengths must match (`strict`). `parallel=True` fans out on threads. |
 | `set_egress(branch, egress, *, allow=None)` | Change a live branch's egress preset. |
-| `snapshot(branch, root="/workspace", *, max_files=1000, max_dirs=1000, max_depth=32, max_total_bytes=256MiB, max_hash_bytes=64MiB)` | Bounded recursive `FileFingerprint` map: files stream-hashed, directories/modes/symlinks fingerprinted (symlinks never followed), special files recorded never read, paths normalised so entries cannot escape the root. Oversize files are size-only (`truncated=True`) and diff as `unknown`, never `identical`. (`max_file_bytes` is accepted for compatibility and ignored.) |
+| `snapshot(branch, root="/workspace", *, max_files=1000, max_dirs=1000, max_depth=32, max_total_bytes=256MiB, max_hash_bytes=64MiB)` | Bounded recursive `FileFingerprint` map: files stream-hashed, directories/modes/symlinks fingerprinted (symlinks never followed), special files recorded never read, paths normalised so entries cannot escape the root. Oversize files are size-only (`truncated=True`) and diff as `unknown`, never `identical`. The tree is re-listed and compared after hashing, so a swap during the snapshot refuses (TOCTOU guard). `wake=False` fingerprints a hibernated branch without resuming it. (`max_file_bytes` is accepted for compatibility and ignored.) |
 | `diff(left, right, root=..., **snapshot_kw)` | `FsDiff` with `added` / `removed` / `changed` / `unknown` / `unchanged`, `identical`, `summary()`, `to_dict()`. |
 | `keep_winner(winner)` | Discard all other branches, clear winner TTL. All discards attempted even if one fails; failures raise together and those branches stay registered for retry. |
-| `review(left, right, root='/workspace')` | Diff `right` against reference `left` and bind both filesystems' exact fingerprints (path/type/size/sha256) into a `Review` digest a human can approve. |
-| `keep_approved(winner, review, approved_by=...)` | Human gate over `keep_winner`: winner must be the reviewed branch, unchanged since review (digest recomputed — same-path content swaps invalidate approval), approver must be named. |
+| `review(left, right, root='/workspace')` | Diff `right` against reference `left` and bind both filesystems' exact fingerprints (path/type/size/sha256) into a `Review` digest a human can approve. Refuses if any entry is unhashed (truncated/special): a size-only digest cannot gate a keep — raise `max_hash_bytes` instead. |
+| `keep_approved(winner, review, approved_by=...)` | Human gate over `keep_winner`: winner must be the reviewed branch, unchanged since review (digest recomputed — same-path content swaps invalidate approval), approver must be named. The winner is hibernated before re-verification and stays hibernated through the keep, so its agent cannot mutate between check and discard (TOCTOU guard). |
 | `discard(branch, *, force=False)` | Stop + remove machine, boot disk, and the branch's own per-branch network. Idempotent: re-discard returns `False`. Unverified branches need `force=True`. |
 | `discard_sandbox(machine)` | Remove a sandbox machine and its per-sandbox network (when this box created one). |
 | `rollback(point, *, name="rollback", egress, allow, ttl, replace=None)` | Fresh branch from the point. With `replace`, the old branch is discarded only after the new one runs — a failed rollback leaves the old branch untouched — and the fresh branch keeps the replaced branch's name (when `name` matches), TTL, lineage and metering. |
@@ -56,6 +56,7 @@ over plaintext to a public endpoint warns loudly (use `https://name`).
 | `get(name)` | Branch by name; `KeyError` lists known branches. |
 | `meter()` / `meter_summary()` | Per-branch local metering: execs, input/output bytes, wall seconds, egress, TTL left, last exit code. **Local bookkeeping, not cluster billing.** |
 | `events(since=0, limit=200)` | Bounded event journal (branch registered/discarded/hibernated/woken, egress changed, exec finished). Scalar detail only; commands and exec IO are never journalled. |
+| `attestation(branch)` / `verify_attestation(bundle)` | Hash-chained timeline bundle; the v2 digest also binds identity fields (branch/machine/point/parent/egress/verified/marker/network/state/execs), so re-labelling a bundle fails verification. Pre-v2 bundles fail closed — re-export. |
 | `dashboard_snapshot()` | One JSON-safe dict for the dashboard: metering + timeline + attestation chain status per branch, aggregates by egress/state, journal tail. Malformed timeline rows are coerced, never crash it. |
 
 ## Dashboard server: `branchbox.server`
@@ -68,8 +69,12 @@ attestation chain status, live SSE event stream. Routes: `/`,
 `/api/attestation/<name>`, `/api/events?since=&limit=`,
 `/api/events/stream` (SSE, `Last-Event-ID` resume, `?once=1` drain),
 `/metrics` (Prometheus), `/healthz`. Non-loopback bind requires a
-bearer token (>=16 chars, header only); Host/Origin checks refuse
-DNS-rebinding reads; mutations return 405.
+bearer token (>=16 chars, header only) and warns loudly: the server
+speaks plain HTTP, so the token crosses the wire in clear text —
+front it with TLS or an SSH tunnel. Connections are capped
+(`max_connections=64`, excess get 503; SSE clients capped
+separately). Host/Origin checks refuse DNS-rebinding reads;
+mutations return 405.
 
 ## Async: `AsyncBranchbox`
 
@@ -98,6 +103,18 @@ protocols/actions/keys, empty rule lists, and allow unions that cover
 every address — split across ranges, ports, or protocols, or via
 IPv4-embedded IPv6 (mapped/NAT64) — raise `ValueError` before anything
 is created. Open egress must be asked for out loud.
+
+The raw `virtax` SDK is fail-closed the same way: a net device with no
+egress stated is sent as `egress=False` (never the wire's
+everything-out omission), raw allow rule lists are validated as CIDRs,
+canonicalised, and closed with appended deny catch-alls for both
+families, and ingress `port/gateway/host.allow(..., from_=[...])`
+requires explicit CIDR blocks — absent/empty means everyone on the
+wire and is refused; everyone is stated as `["0.0.0.0/0", "::/0"]`.
+Leader following likewise never redirects to an unknown address:
+plaintext endpoints follow `Cluster.Nodes` only to an address the
+configured endpoint already resolved to, and `https://` endpoints
+never follow (the Bearer token only goes to the configured TLS name).
 
 ## Errors
 

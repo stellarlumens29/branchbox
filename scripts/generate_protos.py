@@ -2,7 +2,7 @@
 """Build the descriptor set the dynamic transport loads.
 
 Usage:
-  pip install grpcio-tools
+  pip install 'grpcio-tools>=1.60,<2'
   python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 
 The virtax checkout must contain these proto roots (sparse checkout is fine):

@@ -19,7 +19,7 @@ labelled as a gap, not dressed up.
 
 - **Hibernate while a person decides** (the vxpg scale-to-zero lesson,
   applied to agents): `hold_for_review()` reviews a candidate then
-  hibernates it; `keep_approved()` wakes it and re-verifies the digest.
+  hibernates it; `keep_approved()` re-verifies the digest while it stays frozen.
   `hibernate_idle()` scales idle branches to zero; `run`/`snapshot`
   wake transparently.
 - **Pin for warm forks**: `pin_point()` / `fork(..., pin_point=True)`.

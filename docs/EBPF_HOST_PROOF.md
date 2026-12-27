@@ -25,7 +25,7 @@ true on a live run:
 | `filter_visible` | `tc filter show` lists the bpf filter |
 | `allowed_probe` | TCP connect to the allowed destination succeeds after attach |
 | `denied_probe` | TCP connect to the denied destination does not succeed after attach — and both probes connected **before** attach (positive control), so a dead network cannot fake the deny |
-| `detached` | filter removed and verifiably gone |
+| `detached` | only our filter (fixed pref/handle) removed and verifiably gone; other tenants' egress filters are never deleted, and an occupied pref/handle slot refuses attach |
 | `cleanup` | detach clean; a leftover filter fails the run |
 
 The result JSON is bound to the exact classifier source by

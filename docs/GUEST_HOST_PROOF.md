@@ -50,10 +50,14 @@ sh examples/push_proof_image.sh <registry>/branchbox-proof:8
    not touch `cluster.toml` or restart until it prints
    `manifest=ok ... blobs=N`; `manifest=missing` names the
    failing stage (build-push / manifest / manifest-auth /
-   manifest-parse / blob / config-platform / tags). One exact
-   cluster-facing reference everywhere: the string pushed and
-   verified must be byte-identical in `cluster.toml` (both
-   services) and `BRANCHBOX_PROOF_IMAGE`. Loopback references
+   manifest-parse / blob / config-platform / tags). The tag
+   pushed and verified resolves to a digest: `cluster.toml`
+   (both services) and `BRANCHBOX_PROOF_IMAGE` carry the
+   digest-pinned reference
+   `<registry>/branchbox-proof@sha256:<digest from the result
+   line>`, never the mutable tag (the registry is
+   unauthenticated; a swapped tag must change nothing, and
+   the client leg refuses a bare tag). Loopback references
    (`localhost:5000/...`, `127.0.0.1:5000/...`) are rejected by
    the push script and by the client leg: verified through an
    operator tunnel they prove nothing about the cluster pull,
@@ -61,9 +65,12 @@ sh examples/push_proof_image.sh <registry>/branchbox-proof:8
    nested boxd setup, run the push script inside the nested
    guest with the guest-facing reference (e.g.
    `10.0.2.15:5000/branchbox-proof:8`) and make sure the
-   registry there binds `0.0.0.0:5000`, not `127.0.0.1` -- a
+   registry there binds that exact guest-facing address
+   (`10.0.2.15:5000`), never `0.0.0.0` (unauthenticated plain
+   HTTP on every interface) and not `127.0.0.1` -- a
    loopback-bound registry serves the tunnel and refuses the
-   cluster. If the image was pushed some other way, run
+   cluster. Stop the registry when the run ends; do not leave
+   it listening. If the image was pushed some other way, run
    `sh examples/push_proof_image.sh --verify-only
    <registry>/branchbox-proof:8` from inside the guest and
    require `manifest=ok` on that exact reference first. The service
@@ -79,14 +86,14 @@ sh examples/push_proof_image.sh <registry>/branchbox-proof:8
 ```toml
 [[cluster.guest_services]]
 name = "branchbox-echo"
-image = "<registry>/branchbox-proof:8"
+image = "<registry>/branchbox-proof@sha256:<digest>"
 command = ["/branchbox-service", "guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 
 [[cluster.host_services]]
 name = "branchbox-whois"
 at = "10.64.0.10"
-image = "<registry>/branchbox-proof:8"
+image = "<registry>/branchbox-proof@sha256:<digest>"
 command = ["/branchbox-service", "host"]
 ```
 
@@ -104,9 +111,10 @@ echo "exit=$?"
 
    Optional knobs (environment): `BRANCHBOX_HOST_AT` (host service
    IPv4 or IPv4:port, default `10.64.0.10`),
-   `BRANCHBOX_PROOF_IMAGE` (proof machine image; use the image
-   from step 1 — the default stock slim image lacks the repo and
-   deps),
+   `BRANCHBOX_PROOF_IMAGE` (proof machine image; the
+   digest-pinned reference from step 1 — a mutable tag is
+   refused, and the default stock slim image lacks the repo
+   and deps),
    `BRANCHBOX_PROOF_TIMEOUT` (overall seconds, default 420),
    `BRANCHBOX_PROOF_RPC_TIMEOUT` (per-RPC seconds, default 30),
    `BRANCHBOX_PROOF_READY_TIMEOUT` (guest/host readiness window

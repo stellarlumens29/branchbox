@@ -34,9 +34,12 @@
 #   sh examples/push_proof_image.sh <registry>/branchbox-proof:8
 #   sh examples/push_proof_image.sh --verify-only <registry>/branchbox-proof:8
 #
-# ONE exact cluster-facing reference everywhere: the string pushed
-# and verified here must be byte-identical to the image in
-# cluster.toml (both services) and BRANCHBOX_PROOF_IMAGE. A live
+# ONE exact cluster-facing registry everywhere: the tag pushed
+# and verified here resolves to the digest pinned into
+# cluster.toml (both services) and BRANCHBOX_PROOF_IMAGE
+# (<registry>/branchbox-proof@sha256:<digest> from the result
+# line) -- the mutable tag itself is never what the cluster
+# pulls, so swapping it after verification changes nothing. A live
 # run verified manifest=ok through an operator tunnel address
 # (localhost:5000) while the cluster pulled the guest-facing
 # address (10.0.2.15:5000) and got "no such image": the registry
@@ -46,7 +49,9 @@
 # are therefore rejected outright -- to a worker, localhost is
 # the worker itself. On the nested boxd setup run this script
 # INSIDE the nested guest with the guest-facing reference (the
-# registry must bind 0.0.0.0:5000 there, not 127.0.0.1), or push
+# registry must bind that exact guest-facing address there --
+# unauthenticated plain HTTP never binds 0.0.0.0 -- not
+# 127.0.0.1), or push
 # however you like and then --verify-only the cluster-facing
 # reference from inside the guest before touching cluster.toml.
 # HTTP registry trap: the local crane registry serves plain
@@ -68,8 +73,11 @@
 # PROOF_REGISTRY_USERNAME / PROOF_REGISTRY_PASSWORD (only if the
 # registry requires auth for reads; never echoed),
 # PROOF_IMAGE_PLATFORM (default linux/amd64),
-# PROOF_CRANE (crane binary path; default: PATH, then the live
-# runner's persistent state bin),
+# PROOF_CRANE (crane binary path; used only when its sha256
+# matches the crane.sha256 pin recorded beside it by the live
+# runner's verified bootstrap -- an unverified crane from PATH
+# or /tmp is never executed; default: the runner's persistent
+# state bin),
 # PROOF_DOCKER_DAEMON_JSON (default /etc/docker/daemon.json).
 # Terminal sees one short PROOF-IMAGE-RESULT line; build/push
 # output goes to a log file next to it in the message.
@@ -193,14 +201,34 @@ if [ -z "$SCHEME" ]; then
 fi
 case "$SCHEME" in http|https) ;; *) fail scheme - ;; esac
 
+# A crane runs only when its sha256 matches the pin recorded
+# beside it (crane.sha256, written by the live runner when its
+# tarball-verified bootstrap installed the binary). No pin, no
+# execution: PATH//tmp copies are exactly how a planted binary
+# would become the registry/push tool.
+crane_verified() {
+  [ -x "$1" ] || return 1
+  pin_file="$(dirname "$1")/crane.sha256"
+  [ -f "$pin_file" ] || return 1
+  pin="$(tr -d ' \t\r\n' <"$pin_file")"
+  case "$pin" in
+    ????????????????????????????????????????????????????????????????)
+      ;;
+    *) return 1 ;;
+  esac
+  case "$pin" in *[!0-9a-f]*) return 1 ;; esac
+  actual="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1" 2>/dev/null)" || return 1
+  [ "$actual" = "$pin" ]
+}
+
 find_crane() {
   if [ -n "${PROOF_CRANE:-}" ]; then
-    [ -x "$PROOF_CRANE" ] && { printf '%s' "$PROOF_CRANE"; return 0; }
+    crane_verified "$PROOF_CRANE" && { printf '%s' "$PROOF_CRANE"; return 0; }
+    echo "PROOF_CRANE not pin-verified; refusing to execute it" >>"$LOG"
     return 1
   fi
-  command -v crane 2>/dev/null && return 0
   STATE_CRANE="$HOME/.local/share/branchbox-live-proof/bin/crane"
-  [ -x "$STATE_CRANE" ] && { printf '%s' "$STATE_CRANE"; return 0; }
+  crane_verified "$STATE_CRANE" && { printf '%s' "$STATE_CRANE"; return 0; }
   return 1
 }
 

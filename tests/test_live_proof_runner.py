@@ -70,10 +70,15 @@ class PersistentBinaryTests(unittest.TestCase):
         return path
 
     def test_tmp_crane_migrated_to_persistent_state(self):
+        # Adoption only with a pin: the recorded bootstrap hash
+        # must match the candidate byte-for-byte.
         with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
             cfg = cfg_in(tmp)
             source = self._fake_crane(
                 pathlib.Path(tmp) / "download" / "crane")
+            runner_mod._record_binary_pin(
+                "crane", cfg,
+                hashlib.sha256(source.read_bytes()).hexdigest())
             calls = []
 
             def fake_runner(argv, **kw):
@@ -87,7 +92,7 @@ class PersistentBinaryTests(unittest.TestCase):
             self.assertEqual(installed, cfg.state / "bin" / "crane")
             self.assertTrue(os.access(installed, os.X_OK))
             self.assertEqual(calls[0][1], "version")
-            # Second resolve reuses persistent copy, no re-verify.
+            # Second resolve reuses the hash-verified copy.
             again = runner_mod.resolve_binary(
                 "crane", cfg, env={}, which=lambda name: None,
                 runner=fake_runner)
@@ -98,6 +103,9 @@ class PersistentBinaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
             cfg = cfg_in(tmp)
             source = self._fake_crane(pathlib.Path(tmp) / "crane")
+            runner_mod._record_binary_pin(
+                "crane", cfg,
+                hashlib.sha256(source.read_bytes()).hexdigest())
             with self.assertRaises(RuntimeError):
                 runner_mod.resolve_binary(
                     "crane", cfg,
@@ -118,6 +126,57 @@ class PersistentBinaryTests(unittest.TestCase):
             self.assertIn(str(cfg.state / "bin" / "crane"),
                           str(caught.exception))
             self.assertIn("not /tmp", str(caught.exception))
+
+    def test_unverified_adopted_crane_never_executed(self):
+        # No pin recorded: a crane on PATH/in /tmp is not
+        # adopted or run -- bootstrap-only, and with bootstrap
+        # disabled it fails closed without probing the binary.
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            source = self._fake_crane(pathlib.Path(tmp) / "crane")
+            calls = []
+            with self.assertRaises(RuntimeError):
+                runner_mod.resolve_binary(
+                    "crane", cfg,
+                    env={"BRANCHBOX_CRANE_BIN": str(source),
+                         "BRANCHBOX_CRANE_BOOTSTRAP": "0"},
+                    which=lambda name: None,
+                    runner=lambda argv, **kw: calls.append(argv))
+            self.assertEqual(calls, [])
+            self.assertFalse((cfg.state / "bin" / "crane").exists())
+
+    def test_tampered_persistent_crane_deleted_not_run(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            dest = self._fake_crane(cfg.state / "bin" / "crane")
+            runner_mod._record_binary_pin("crane", cfg, "0" * 64)
+            calls = []
+            with self.assertRaises(RuntimeError):
+                runner_mod.resolve_binary(
+                    "crane", cfg,
+                    env={"BRANCHBOX_CRANE_BOOTSTRAP": "0"},
+                    which=lambda name: None,
+                    runner=lambda argv, **kw: calls.append(argv))
+            self.assertEqual(calls, [])
+            self.assertFalse(dest.exists())
+
+    def test_unverified_virtax_install_never_executed(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            source = self._fake_crane(
+                pathlib.Path(tmp) / "virtax-install")
+            calls = []
+            with self.assertRaises(RuntimeError):
+                runner_mod.resolve_binary(
+                    "virtax-install", cfg,
+                    env={"BRANCHBOX_VIRTAX_INSTALL_BIN": str(source),
+                         "BRANCHBOX_VIRTAX_INSTALL_BOOTSTRAP": "0"},
+                    which=lambda name: None,
+                    runner=lambda argv, **kw: calls.append(argv),
+                    cwd=pathlib.Path(tmp), home=pathlib.Path(tmp))
+            self.assertEqual(calls, [])
+            self.assertFalse(
+                (cfg.state / "bin" / "virtax-install").exists())
 
 
 class RegistryTests(unittest.TestCase):
@@ -153,7 +212,8 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(state, "started")
             argv = started["argv"]
             self.assertEqual(argv[1:3], ["registry", "serve"])
-            self.assertIn("0.0.0.0:5000", argv)
+            self.assertIn("10.0.2.15:5000", argv)
+            self.assertNotIn("0.0.0.0:5000", argv)
             disk = argv[argv.index("--disk") + 1]
             self.assertEqual(
                 disk, str(cfg.state / "registry-data"))
@@ -370,6 +430,67 @@ class RegistryTests(unittest.TestCase):
                 (cfg.state / "registry.pid").read_text(), "5001")
 
 
+    def test_stop_registry_only_stops_ours(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            (cfg.state / "registry.pid").write_text("1111")
+            alive = {1111: True}
+            killed = []
+            self.assertFalse(runner_mod.stop_registry(
+                cfg, killer=lambda p, s: killed.append(p),
+                pid_alive=lambda p: alive.get(p, False),
+                pid_checker=lambda pid, cfg: False,
+                sleep=lambda s: None))
+            self.assertEqual(killed, [])  # unidentified: untouched
+            self.assertTrue(runner_mod.stop_registry(
+                cfg,
+                killer=lambda p, s: (killed.append((p, s)),
+                                     alive.__setitem__(p, False)),
+                pid_alive=lambda p: alive.get(p, False),
+                pid_checker=lambda pid, cfg: True,
+                sleep=lambda s: None))
+            self.assertEqual(killed, [(1111, signal.SIGTERM)])
+            self.assertFalse((cfg.state / "registry.pid").exists())
+
+    def test_wide_bound_ours_daemon_restarted_exact(self):
+        # Legacy 0.0.0.0-bound daemon: ours by disk, healthy,
+        # but never reused -- stopped, restarted on the exact
+        # cluster-facing address.
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            (cfg.state / "registry.pid").write_text("1111")
+            alive = {1111: True}
+            started = {}
+
+            class FakeProc:
+                pid = 4242
+
+                def poll(self):
+                    return None
+
+            def fake_popen(argv, **kw):
+                started["argv"] = argv
+                return FakeProc()
+
+            original = runner_mod._pid_is_our_disk_daemon
+            runner_mod._pid_is_our_disk_daemon = \
+                lambda pid, cfg: pid == 1111
+            try:
+                state = runner_mod.ensure_registry(
+                    cfg, self._crane(cfg),
+                    opener=lambda url, timeout: _Healthy(),
+                    popen=fake_popen, sleep=lambda s: None,
+                    pid_checker=lambda pid, cfg: False,
+                    killer=lambda pid, sig: alive.__setitem__(
+                        pid, False),
+                    pid_alive=lambda pid: alive.get(pid, False))
+            finally:
+                runner_mod._pid_is_our_disk_daemon = original
+            self.assertEqual(state, "restarted")
+            self.assertIn("10.0.2.15:5000", started["argv"])
+            self.assertNotIn("0.0.0.0:5000", started["argv"])
+
+
 class _Healthy:
     status = 200
 
@@ -465,8 +586,8 @@ class ClusterTomlTests(unittest.TestCase):
             cfg.state.mkdir(parents=True, exist_ok=True)
             backup = cfg.state / "cluster.toml.bak"
             backup.write_text(CLUSTER)
-            runner_mod.apply_cluster_toml(cfg)
-            self.assertIn("branchbox-proof:8", toml.read_text())
+            runner_mod.apply_cluster_toml(cfg, "10.0.2.15:5000/branchbox-proof@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            self.assertIn("10.0.2.15:5000/branchbox-proof@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", toml.read_text())
             # Damaged file must not overwrite the good backup.
             self.assertEqual(backup.read_text(), CLUSTER)
 
@@ -476,14 +597,26 @@ class ClusterTomlTests(unittest.TestCase):
             toml = pathlib.Path(tmp) / "cluster.toml"
             toml.write_text(CLUSTER)
             cfg.cluster_toml = toml
-            runner_mod.apply_cluster_toml(cfg)
-            self.assertIn("branchbox-proof:8", toml.read_text())
+            runner_mod.apply_cluster_toml(cfg, "10.0.2.15:5000/branchbox-proof@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            self.assertIn("10.0.2.15:5000/branchbox-proof@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", toml.read_text())
             backup = cfg.state / "cluster.toml.bak"
             self.assertEqual(backup.read_text(), CLUSTER)
             self.assertEqual(
                 oct(backup.stat().st_mode)[-3:], "600")
             self.assertFalse(
                 list(pathlib.Path(tmp).glob("cluster.toml.tmp-*")))
+
+    def test_apply_refuses_mutable_tag(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            toml = pathlib.Path(tmp) / "cluster.toml"
+            toml.write_text(CLUSTER)
+            cfg.cluster_toml = toml
+            with self.assertRaisesRegex(RuntimeError,
+                                        "image-not-pinned"):
+                runner_mod.apply_cluster_toml(
+                    cfg, "10.0.2.15:5000/branchbox-proof:8")
+            self.assertEqual(toml.read_text(), CLUSTER)
 
 
 class RunAllTests(unittest.TestCase):
@@ -496,7 +629,21 @@ class RunAllTests(unittest.TestCase):
             binary = cfg.state / "bin" / name
             binary.write_text("#!/bin/sh\n")
             binary.chmod(0o755)
+        # Hash-verified binaries only: crane via its recorded
+        # bootstrap pin, virtax-install via the release pin
+        # (pointed at the fake for this test, restored after).
+        runner_mod._record_binary_pin(
+            "crane", cfg, hashlib.sha256(
+                (cfg.state / "bin" / "crane")
+                .read_bytes()).hexdigest())
+        fake_pin = hashlib.sha256(
+            (cfg.state / "bin" / "virtax-install")
+            .read_bytes()).hexdigest()
+        self._old_install_pin = runner_mod.VIRTAX_INSTALL_SHA256
+        runner_mod.VIRTAX_INSTALL_SHA256 = {
+            "x86_64": fake_pin, "aarch64": fake_pin}
         (cfg.state / "registry.pid").write_text(str(os.getpid()))
+        self._registry_killed = []
         seen = []
 
         def fake_runner(argv, **kw):
@@ -504,7 +651,8 @@ class RunAllTests(unittest.TestCase):
             joined = " ".join(str(part) for part in argv)
             if "push_proof_image" in joined:
                 out = ("noise\nPROOF-IMAGE-RESULT "
-                       "image=x manifest=ok blobs=11\n")
+                       "image=x manifest=ok digest=sha256:"
+                       + "a" * 64 + " blobs=11\n")
                 return subprocess.CompletedProcess(argv, 0, out, "")
             if "virtax-install" in joined:
                 return subprocess.CompletedProcess(
@@ -533,16 +681,31 @@ class RunAllTests(unittest.TestCase):
 
         lines = []
         original = runner_mod._pid_is_registry
+        original_disk = runner_mod._pid_is_our_disk_daemon
         runner_mod._pid_is_registry = lambda pid, cfg: True
+        runner_mod._pid_is_our_disk_daemon = \
+            lambda pid, cfg: True
+        alive = {os.getpid(): True}
+
+        def fake_killer(pid, sig):
+            self._registry_killed.append((pid, sig))
+            alive[pid] = False
+
         try:
             code = runner_mod.run_all(
-            cfg, env={"VIRTAX_API_KEY": "secret-value"},
+            cfg, env={"VIRTAX_API": "10.0.2.15:7400",
+                      "VIRTAX_API_KEY": "secret-value"},
             runner=fake_runner,
             opener=lambda url, timeout: _Healthy(),
                 which=lambda name: None, out=lines.append,
-                cwd=pathlib.Path(tmp), home=pathlib.Path(tmp))
+                cwd=pathlib.Path(tmp), home=pathlib.Path(tmp),
+                registry_killer=fake_killer,
+                registry_pid_alive=lambda pid: alive.get(pid, False))
         finally:
             runner_mod._pid_is_registry = original
+            runner_mod._pid_is_our_disk_daemon = original_disk
+            runner_mod.VIRTAX_INSTALL_SHA256 = \
+                self._old_install_pin
         return cfg, code, lines, seen
 
     def test_one_command_all_legs_short_lines_only(self):
@@ -572,9 +735,15 @@ class RunAllTests(unittest.TestCase):
             guest_env = [env for argv, env in seen
                          if any("guest_host" in str(p)
                                 for p in argv)][0]
+            # Digest-pinned everywhere, never the mutable tag.
             self.assertEqual(
-                guest_env["BRANCHBOX_PROOF_IMAGE"],
-                "10.0.2.15:5000/branchbox-proof:8")
+                guest_env["BRANCHBOX_PROOF_IMAGE"], "10.0.2.15:5000/branchbox-proof@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            self.assertIn("10.0.2.15:5000/branchbox-proof@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                          (pathlib.Path(tmp) / "cluster.toml")
+                          .read_text())
+            # Unauthenticated registry stopped at end of run.
+            self.assertIn("registry_stopped=true", lines[-1])
+            self.assertEqual(len(self._registry_killed), 1)
             self.assertNotIn("PROOF_REGISTRY_PASSWORD", guest_env)
             # HTTP registry: push script gets the persistent
             # crane for `crane push --insecure`.
@@ -584,6 +753,8 @@ class RunAllTests(unittest.TestCase):
             self.assertEqual(
                 push_env["PROOF_CRANE"],
                 str(cfg.state / "bin" / "crane"))
+            # Cluster credential never handed to build/push.
+            self.assertNotIn("VIRTAX_API_KEY", push_env)
 
     def test_ebpf_dry_run_never_counts_as_live_pass(self):
         with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
@@ -610,6 +781,19 @@ class RunAllTests(unittest.TestCase):
                 subprocess.CompletedProcess(argv, 0, "noise\n", ""))
             self.assertFalse(ok)
             self.assertIn("reason=guest-host:no-short-line", line)
+
+    def test_proof_image_without_digest_not_verified(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            line, code, ok = runner_mod.run_leg(
+                "proof-image", ["true"], "PROOF-IMAGE-RESULT",
+                cfg, {}, runner=lambda argv, **kw:
+                subprocess.CompletedProcess(
+                    argv, 0,
+                    "PROOF-IMAGE-RESULT image=x manifest=ok "
+                    "blobs=2\n", ""))
+            self.assertFalse(ok)
+            self.assertIsNone(runner_mod.proof_image_digest(line))
 
 
 if __name__ == "__main__":
@@ -712,6 +896,61 @@ class DiscoveryAndReasonTests(unittest.TestCase):
             self.assertEqual(env["VIRTAX_API"], "explicit:7400")
             self.assertEqual(sources, {"api": "env", "key": "env"})
 
+    def test_discovery_never_pairs_across_sources(self):
+        # Planted env file with only an endpoint must not be
+        # paired with the real key beside cluster.toml, a lone
+        # explicit half is never completed from discovery, and
+        # halves in two different env files never combine.
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            root = pathlib.Path(tmp)
+            (root / ".bug-hunt.env").write_text(
+                "VIRTAX_API=203.0.113.66:7400\n")
+            (root / "cluster.toml").write_text(
+                '[cluster]\nat = "10.0.2.15"\n')
+            state = root / ".virtax-state"
+            state.mkdir()
+            (state / "api-key").write_text("real-key\n")
+            env, sources = runner_mod.discover_virtax_env(
+                cfg, {}, cwd=root, home=root)
+            # Whole pair from cluster.toml + its sibling key;
+            # the planted endpoint is ignored entirely.
+            self.assertEqual(env["VIRTAX_API"], "10.0.2.15:7400")
+            self.assertEqual(env["VIRTAX_API_KEY"], "real-key")
+            self.assertEqual(sources["api"], "cluster-toml")
+            env, sources = runner_mod.discover_virtax_env(
+                cfg, {"VIRTAX_API_KEY": "explicit-key"},
+                cwd=root, home=root)
+            self.assertNotIn("VIRTAX_API", env)
+            self.assertEqual(sources["api"], "missing")
+            (root / ".bug-hunt.env").write_text(
+                "VIRTAX_API=192.0.2.10:7400\n")
+            (root / ".branchbox.env").write_text(
+                "VIRTAX_API_KEY=file-key\n")
+            (root / "cluster.toml").unlink()
+            env, sources = runner_mod.discover_virtax_env(
+                cfg, {}, cwd=root, home=root)
+            self.assertNotIn("VIRTAX_API", env)
+            self.assertNotIn("VIRTAX_API_KEY", env)
+            self.assertEqual(sources, {"api": "missing",
+                                       "key": "missing"})
+
+    def test_discovery_ignores_writable_env_file(self):
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            root = pathlib.Path(tmp)
+            env_file = root / ".bug-hunt.env"
+            env_file.write_text(
+                "VIRTAX_API=203.0.113.66:7400\n"
+                "VIRTAX_API_KEY=planted\n")
+            env_file.chmod(0o666)
+            env, sources = runner_mod.discover_virtax_env(
+                cfg, {}, cwd=root, home=root)
+            self.assertNotIn("VIRTAX_API", env)
+            self.assertEqual(sources["api"], "missing")
+
     def test_ebpf_confirm_defaults_veth_live_iface_dry(self):
         veth = runner_mod.config_from_env(
             env={"HOME": "/home/x"}, argv=[])
@@ -813,6 +1052,11 @@ class CraneBootstrapTests(unittest.TestCase):
             self.assertTrue(os.access(installed, os.X_OK))
             self.assertIn(runner_mod.CRANE_VERSION, urls[0])
             self.assertFalse((cfg.state / "evil").exists())
+            # Bootstrap records the binary pin later resolves
+            # verify against.
+            self.assertEqual(
+                runner_mod._binary_pin("crane", cfg),
+                hashlib.sha256(installed.read_bytes()).hexdigest())
 
     def test_bootstrap_sha_mismatch_fails_closed(self):
         with tempfile.TemporaryDirectory(
@@ -908,11 +1152,20 @@ class VirtaxInstallBootstrapTests(unittest.TestCase):
             tool = cluster_dir / "virtax-install"
             tool.write_text("#!/bin/sh\necho ok\n")
             tool.chmod(0o755)
-            installed = runner_mod.resolve_binary(
-                "virtax-install", cfg, env={},
-                which=lambda name: None,
-                cwd=pathlib.Path(tmp) / "elsewhere",
-                home=cluster_dir)
+            pin = hashlib.sha256(tool.read_bytes()).hexdigest()
+            old = runner_mod.VIRTAX_INSTALL_SHA256
+            runner_mod.VIRTAX_INSTALL_SHA256 = {
+                "x86_64": pin, "aarch64": pin}
+            try:
+                installed = runner_mod.resolve_binary(
+                    "virtax-install", cfg, env={},
+                    which=lambda name: None,
+                    runner=lambda argv, **kw:
+                    subprocess.CompletedProcess(argv, 0, "ok", ""),
+                    cwd=pathlib.Path(tmp) / "elsewhere",
+                    home=cluster_dir)
+            finally:
+                runner_mod.VIRTAX_INSTALL_SHA256 = old
             self.assertEqual(
                 installed, cfg.state / "bin" / "virtax-install")
             self.assertTrue(installed.is_file())

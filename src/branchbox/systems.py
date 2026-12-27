@@ -230,12 +230,16 @@ def ebpf_loader_plan(interface: str) -> list[str]:
     here because loading needs CAP_BPF/root on the virtax host."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", interface or ""):
         raise ValueError("interface must be a plain Linux ifname")
+    # Targeted pref+handle (keep in sync with
+    # examples/ebpf_host_load_proof.py): detach deletes only our
+    # filter, never every egress filter on a shared interface.
     return [f"clang -O2 -target bpf -c branchbox_egress.c -o branchbox_egress.o",
             f"tc qdisc add dev {interface} clsact",
-            f"tc filter add dev {interface} egress bpf da obj branchbox_egress.o sec tc",
+            f"tc filter show dev {interface} egress  # refuse if pref 49151/handle 0xbb01 occupied",
+            f"tc filter add dev {interface} egress pref 49151 handle 0xbb01 bpf da obj branchbox_egress.o sec tc",
             f"tc filter show dev {interface} egress",
             "probe allowed host succeeds and non-allowed host fails (positive control)",
-            f"tc filter del dev {interface} egress"]
+            f"tc filter del dev {interface} egress pref 49151 handle 0xbb01"]
 
 
 # --- Live proof packages: fail-closed leg evaluation -----------------

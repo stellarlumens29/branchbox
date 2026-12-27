@@ -8,6 +8,7 @@ before it ever runs for real. The verifier is fail-closed: exit 0
 only when every leg is exactly True, cleanup included.
 """
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -113,11 +114,11 @@ class PureHelperTests(unittest.TestCase):
         settings = mod.proof_settings({
             "BRANCHBOX_HOST_AT": "10.64.0.99:9000",
             "BRANCHBOX_PROOF_TIMEOUT": "120",
-            "BRANCHBOX_PROOF_IMAGE": "example/img:1"})
+            "BRANCHBOX_PROOF_IMAGE": "10.0.2.15:5000/branchbox-proof@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})
         self.assertEqual((settings["host_ip"], settings["host_port"]),
                          ("10.64.0.99", 9000))
         self.assertEqual(settings["overall_timeout"], 120.0)
-        self.assertEqual(settings["image"], "example/img:1")
+        self.assertEqual(settings["image"], "10.0.2.15:5000/branchbox-proof@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         for env in ({"BRANCHBOX_PROOF_TIMEOUT": "soon"},
                     {"BRANCHBOX_PROOF_TIMEOUT": "0"},
                     {"BRANCHBOX_PROOF_RPC_TIMEOUT": "-5"},
@@ -129,7 +130,11 @@ class PureHelperTests(unittest.TestCase):
                     {"BRANCHBOX_PROOF_IMAGE":
                      "localhost:5000/branchbox-proof:7"},
                     {"BRANCHBOX_PROOF_IMAGE":
-                     "127.0.0.1:5000/branchbox-proof:7"}):
+                     "127.0.0.1:5000/branchbox-proof:7"},
+                    # Mutable tag: unauthenticated registry could
+                    # swap it after verification; digest pin only.
+                    {"BRANCHBOX_PROOF_IMAGE":
+                     "10.0.2.15:5000/branchbox-proof:8"}):
             with self.assertRaises(ValueError, msg=str(env)):
                 mod.proof_settings(env)
 
@@ -892,6 +897,9 @@ class PushProofImageTests(unittest.TestCase):
                 'echo "crane $*" >>"$FAKE_LOG"\n'
                 "exit 0\n")
             crane_bin.chmod(0o755)
+            (bindir / "crane.sha256").write_text(
+                hashlib.sha256(
+                    crane_bin.read_bytes()).hexdigest() + "\n")
         for tool in ("systemctl", "service"):
             fake = bindir / tool
             fake.write_text(
@@ -1016,7 +1024,6 @@ class PushProofImageTests(unittest.TestCase):
         # buildx/crane can preserve Docker schema2 media
         # types end to end; rejecting the rootfs layer type
         # failed verification on a pullable image.
-        import hashlib
         import tempfile
         body = ('{"schemaVersion":2,"mediaType":'
                 '"application/vnd.docker.distribution.'
@@ -1182,7 +1189,12 @@ class PushProofImageTests(unittest.TestCase):
                       dockerfile)
         self.assertIn("push_proof_image.sh <registry>/branchbox-proof:8",
                       docs)
-        self.assertIn('image = "<registry>/branchbox-proof:8"', docs)
+        # cluster.toml carries the digest-pinned reference,
+        # never the mutable tag that was pushed/verified.
+        self.assertIn(
+            'image = "<registry>/branchbox-proof@sha256:<digest>"',
+            docs)
+        self.assertNotIn('image = "<registry>/branchbox-proof:8"', docs)
         self.assertNotIn('image = "<registry>/branchbox-proof:7"', docs)
         self.assertIn("--verify-only", docs)
 

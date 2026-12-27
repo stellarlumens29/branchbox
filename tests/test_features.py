@@ -23,7 +23,11 @@ class HibernateReviewTest(unittest.TestCase):
         rev = b.hold_for_review(a, br, root="/w")
         self.assertEqual(br.state, "hibernated")
         self.assertIs(b.keep_approved(br, rev, approved_by="stellar"), br)
-        self.assertEqual(br.state, "running")   # woken for re-verify
+        # Frozen through re-verify + keep (TOCTOU guard); explicit
+        # wake resumes it.
+        self.assertEqual(br.state, "hibernated")
+        b.wake(br)
+        self.assertEqual(br.state, "running")
         self.assertEqual(list(b.branches), [br.name])
     def test_run_wakes_and_idle_hibernates(self):
         c, b, s = make(); br = b.fork(b.checkpoint(s), 1)[0]

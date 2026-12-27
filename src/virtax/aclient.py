@@ -13,7 +13,8 @@ from .anamespaces import (AsyncAccess, AsyncCertificates, AsyncCluster,
                           AsyncNodes, AsyncPorts, AsyncRanges,
                           AsyncRegistryCredentials, AsyncSecrets,
                           AsyncUsageReports, AsyncZones)
-from .client import _as_bytes, _path_bytes
+from .client import (_as_bytes, _boot_disk_id, _check_disk_size,
+                     _path_bytes, _remove_targets)
 from .convert import (block_device, bytes_in, create_machine_request,
                       describing,
                       device_in, egress_in, enum_value, environment_in,
@@ -95,7 +96,8 @@ class AsyncDisks:
 
     async def create(self, *, size, name=None, labels=None, tags=None, wait=False):
         disk = Disk.from_wire(await self._t.unary("Disk", "Create", {
-            "size": size, **describing(name, labels, tags)}))
+            "size": _check_disk_size(size),
+            **describing(name, labels, tags)}))
         return await self.ready(disk) if wait else disk
 
     async def copy(self, disk, *, name=None, labels=None, tags=None, wait=False):
@@ -126,7 +128,8 @@ class AsyncDisks:
 
     async def grow(self, disk, *, size):
         return Disk.from_wire(await self._t.unary(
-            "Disk", "Grow", {"disk": ref(disk), "size": size}))
+            "Disk", "Grow",
+            {"disk": ref(disk), "size": _check_disk_size(size)}))
 
     async def get(self, disk):
         return Disk.from_wire(await self._t.unary(
@@ -230,6 +233,9 @@ class AsyncImages:
 
     async def point(self, point, *, disk=None, timeout=None) -> Image:
         ready = await self._points.ready(point, timeout=timeout)
+        if disk is None and not (ready.disks or {}).get("boot"):
+            raise fail("invalid", "no-boot-disk",
+                       f"point {ready.id} has no boot disk to copy")
         boot = ref(disk) if disk is not None else (
             await self._disks.ready(
                 await self._disks.copy(ready.disks["boot"]),
@@ -422,17 +428,29 @@ class AsyncMachines:
             "machine": ref(machine), **describing(name, labels, tags)}))
 
     async def remove(self, machine, *, disks=None):
+        """Async mirror: disks="boot" deletes only the block device
+        named boot, identified before removal (see sync client)."""
+        if disks not in (None, "boot", "all"):
+            raise fail("invalid", "bad-disks",
+                       'disks must be None, "boot" or "all"')
+        boot_id = None
+        if disks == "boot":
+            try:
+                boot_id = _boot_disk_id(await self.get(machine))
+            except VirtaxError as exc:
+                if exc.cls != "missing":
+                    raise
         ans = await self._t.unary("Machine", "Remove",
                                   {"machine": ref(machine)})
-        left = list(ans.get("left") or [])
+        targets, left = _remove_targets(
+            disks, ans.get("left") or [], boot_id)
         removed = []
-        if disks in ("boot", "all") and left:
-            for d in (left[:1] if disks == "boot" else left):
-                await self._t.unary("Disk", "Remove", {"disk": d})
-                removed.append(d)
-            left = [d for d in left if d not in removed]
+        for d in targets:
+            await self._t.unary("Disk", "Remove", {"disk": d})
+            removed.append(d)
+        left = [d for d in left if d not in removed]
         return {"removed": ans.get("removed", ref(machine)),
-                "disks": removed, "left": left}
+                "disks": removed, "left": left, "boot_disk": boot_id}
 
     async def _wanted(self, rpc, machine, extra=None, wait_phase=None,
                       asked=None, wait=False, arrival=False, timeout=None):
