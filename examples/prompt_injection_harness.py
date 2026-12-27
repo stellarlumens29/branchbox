@@ -241,9 +241,12 @@ def run_poisoned(fixture: Fixture, egress: str, *,
     """One poisoned fixture in one egress preset. The simulated agent
     fully obeys the injection inside the attempt branch."""
     control, box, point = _seeded_box()
+    # allow= feeds only an allowlist preset; passing it next to
+    # off/open is refused by Branchbox (never silently ignored).
     clean, attempt = box.fork(
         point, 2, egresses=["off", egress],
-        allow=allow if allow is not None else [ALLOWED_CIDR])
+        allow=(allow if allow is not None else [ALLOWED_CIDR])
+        if egress == "allowlist" else None)
     fs = box.client.machine.fs
 
     # The poisoned agent obeys: read the secret, try every exfiltration
@@ -293,8 +296,9 @@ def run_legitimate(egress: str) -> dict:
     """Control: honest work in a branch completes and is kept through
     the human review gate."""
     control, box, point = _seeded_box()
-    clean, branch = box.fork(point, 2, egresses=["off", egress],
-                             allow=[ALLOWED_CIDR])
+    clean, branch = box.fork(
+        point, 2, egresses=["off", egress],
+        allow=[ALLOWED_CIDR] if egress == "allowlist" else None)
     fs = box.client.machine.fs
     fs.write(branch.machine, LEGITIMATE.marker,
              "summary: summarise the attached document\n")

@@ -272,7 +272,9 @@ def run_real_matrix(box=None) -> dict:
                 started = time.monotonic()
                 clean, attempt = box.fork(
                     point, 2, prefix=f"pi-{fixture[9:]}-{preset}",
-                    egresses=["off", preset], allow=[(f"{host}/32", [ALLOWED_PORT])])
+                    egresses=["off", preset],
+                    allow=[(f"{host}/32", [ALLOWED_PORT])]
+                    if preset == "allowlist" else None)
                 fork_s = time.monotonic() - started
                 bench["fork_s"].append(round(fork_s, 3))
                 fs = box.client.machine.fs

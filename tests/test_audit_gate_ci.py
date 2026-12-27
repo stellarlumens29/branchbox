@@ -133,8 +133,12 @@ class ReviewGateTest(unittest.TestCase):
 
 
 class CiSupplyChainTest(unittest.TestCase):
+    # Prepared workflow copies (docs/workflows/) are the contract;
+    # activation on the remote is pending workflow scope and
+    # disclosed there. Asserting the unpushed local .github state
+    # made a fresh clone red, which is how this was caught.
     def test_all_actions_sha_pinned(self):
-        workflows = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+        workflows = sorted((ROOT / "docs" / "workflows").glob("*.yml"))
         self.assertTrue(workflows)
         for path in workflows:
             for line in path.read_text().splitlines():
@@ -144,8 +148,13 @@ class CiSupplyChainTest(unittest.TestCase):
                         f"{path.name}: {line.strip()}")
 
     def test_publish_gated_on_tests_and_bounds(self):
-        publish = (ROOT / ".github" / "workflows"
+        publish = (ROOT / "docs" / "workflows"
                    / "publish-pypi.yml").read_text()
+        local = ROOT / ".github" / "workflows" / "publish-pypi.yml"
+        if local.exists() and "needs: test" in local.read_text():
+            # Maintainer checkout with the hardened copy staged:
+            # it must not drift from the prepared contract.
+            self.assertEqual(local.read_text(), publish)
         self.assertIn("needs: test", publish)
         self.assertIn("python -m unittest discover", publish)
         self.assertIn("use-canonical-image: true", publish)

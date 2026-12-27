@@ -1,0 +1,10 @@
+# Single-maintainer repo: every path reviews through the owner.
+# Security-sensitive surfaces are named explicitly so a future
+# second reviewer can be added per-area without reworking this.
+* @stellarlumens29
+/src/branchbox/core.py @stellarlumens29
+/src/branchbox/server.py @stellarlumens29
+/src/virtax/transport.py @stellarlumens29
+/src/virtax/convert.py @stellarlumens29
+/examples/ @stellarlumens29
+/.github/ @stellarlumens29

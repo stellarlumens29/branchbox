@@ -1,0 +1,68 @@
+name: ci
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: unit tests (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install bounded runtime deps
+        run: python -m pip install "grpcio>=1.60,<2" "protobuf>=4.25,<7"
+      - name: Byte-compile everything shipped
+        run: python -m compileall -q src examples tests
+      - name: Run full test suite (no cluster, no network, no credentials)
+        run: PYTHONPATH=src python -m unittest discover -s tests
+
+  build:
+    name: sdist + wheel contents
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Build distributions
+        run: |
+          python -m pip install "build>=1.2,<2"
+          python -m build
+      - name: Wheel must carry descriptor, py.typed, license; no state/secrets
+        run: |
+          python - <<'EOF'
+          import glob, zipfile
+          wheel = glob.glob("dist/*.whl")
+          assert len(wheel) == 1, wheel
+          names = zipfile.ZipFile(wheel[0]).namelist()
+          for need in ("virtax/descriptor.bin", "virtax/py.typed",
+                       "branchbox/py.typed"):
+              assert need in names, need
+          assert any(n.endswith("LICENSE") for n in names), names
+          banned = (".virtax-state", ".env", "branchbox-state")
+          assert not [n for n in names if any(b in n for b in banned)], names
+          print("wheel ok:", len(names), "files")
+          EOF

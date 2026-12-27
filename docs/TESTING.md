@@ -1,6 +1,6 @@
 # Testing
 
-528 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
+552 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
 (`virtax.testing.InMemoryControl`) — no cluster, no network, no
 credentials. The suite runs in a few seconds.
 
@@ -30,7 +30,8 @@ anywhere Python ≥3.10 runs. (pytest discovers it too if you have it.)
 | `tests/test_transactional.py` | Transactional commit/rewind, egress preserved on rewind, attestation hash-chain tamper/reorder detection, async parity. |
 | `tests/test_dashboard_deep.py`, `tests/test_dashboard_containment.py` | Dashboard KPI/SVG/timeline/attestation/SSE/Prometheus, token/header-only auth, anti-DNS-rebinding, XSS escaping, mutation 405, slow-client drop. |
 | `tests/test_live_proof_runner.py` | One-command live proof runner (`examples/live_proof_runner.py`): tmp state/loopback/latest refused, crane migrated to persistent state and version-verified, registry started with persistent `--disk` and reused, cluster.toml block surgery tomllib-validated with backup, all legs short-line-only, API env auto-discovery (env file / cluster.toml / .virtax-state key, sources only), classified registry failure reasons, eBPF veth confirm-by-default with dry-run never counting as live. |
-| `tests/test_category_audit_upgrades.py` | Category-audit regressions: push/PR CI matrix + wheel-contents job exist, live workflows default to the proven 0.1.21, dependabot bounded/grouped, SECURITY/CONTRIBUTING present, package versions agree, README/TESTING/DOSSIER test counts match the suite, dashboard every non-GET verb is a clean 405 with CSP and security headers on success. |
+| `tests/test_category_audit_upgrades.py` | Category-audit regressions: prepared push/PR CI matrix + wheel-contents job validated in `docs/workflows/` with pending-activation disclosure (asserting unpushed local workflow state once made a fresh clone red), live-workflow defaults name only proven releases, dependabot bounded/grouped, SECURITY/CONTRIBUTING present, package versions agree, README/TESTING/DOSSIER test counts match the suite, dashboard every non-GET verb is a clean 405 with CSP and security headers on success. |
+| `tests/test_maximize_round2.py` | Maximize round 2: allow= misuse refused, split-deny/tcp+udp closure, async rewind + sync/async method-set parity, eBPF strict inputs + fragment guard, Postgres evidence exactly-True, dashboard malformed snapshots/negative counters/IPv6 loopback, CLI duplicate JSON keys, `scripts/verify_dist.py` wheel/sdist contract, stale-claim and supply-chain file checks. |
 | `tests/test_guest_host_proof.py` | Guest/host live-slot proof (`examples/guest_host_live_slot.py`): pure verdict/parsing/whois/probe helpers plus the full client verifier against a fake client — every leg failing, cleanup failure failing the run, leaked-machine refusal. Live recipe in docs/GUEST_HOST_PROOF.md. |
 
 ## Prompt-injection containment harness
@@ -68,7 +69,7 @@ end — sandbox, checkpoint, fork 3 branches with different egress
 presets, run, diff, meter, keep winner, rollback.
 
 Passing run:
-https://github.com/stellarlumens29/branchbox/actions/runs/50873541023
+https://github.com/stellarlumens29/branchbox/actions/runs/53273541023
 
 ## Adding a test
 

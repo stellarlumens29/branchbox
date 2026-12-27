@@ -124,7 +124,16 @@ def _check_egress():
         except ValueError:
             continue
         return False, f"allowlist accepted {bad[0]!r} (must refuse)"
-    return True, "off=False; allowlist ends deny 0.0.0.0/0 + ::/0; bad/catch-all CIDR refused"
+    # allow= next to open/off must refuse, never silently ignore:
+    # "open + allowlist" reading as a restriction is the costume.
+    for preset in ("open", "off"):
+        try:
+            normalize_egress(preset, allow=["203.0.113.0/24"])
+        except ValueError:
+            continue
+        return False, f"egress={preset!r} silently ignored allow="
+    return True, ("off=False; allowlist ends deny 0.0.0.0/0 + ::/0; "
+                  "bad/catch-all CIDR and allow= next to open/off refused")
 
 
 def _check_attestation():
@@ -151,13 +160,17 @@ def _check_ebpf():
     verdict = verify_ebpf_source(src)
     if not verdict["passed"] or "default deny" not in src:
         return False, f"source verifier failed: {verdict['checks']}"
-    for bad in ([("2001:db8::/32", 443)], [("0.0.0.0/0", 443)]):
+    for bad in ([("2001:db8::/32", 443)], [("0.0.0.0/0", 443)],
+                [("203.0.113.0/24", 443.0)], [(12345, 443)]):
         try:
             compile_ebpf_egress(bad)
         except ValueError:
             continue
-        return False, f"compiler accepted {bad[0][0]!r} (must refuse)"
-    return True, "default-deny source verifies; IPv6 and catch-all allow refused"
+        return False, f"compiler accepted {bad[0]!r} (must refuse)"
+    if "frag_off" not in src:
+        return False, "classifier lacks the fragment-offset guard"
+    return True, ("default-deny + fragment guard verifies; IPv6, "
+                  "catch-all, float port and int CIDR refused")
 
 
 def _check_dashboard():
@@ -174,6 +187,41 @@ def _check_dashboard():
     return False, "non-loopback bind without token was not refused"
 
 
+def _check_systems_evidence():
+    """Postgres evidence legs are exactly-True: the string "false"
+    for WAL replay must never publish a connection."""
+    from .systems import PostgresBranchPlan
+    plan = PostgresBranchPlan("prod", "feature_x", "pnt_doctor")
+    forged = plan.evidence(
+        pg_isready_out="host:5432 - accepting connections",
+        wal_replayed="false", lsn="0/16B3748", select_one=True)
+    if forged["passed"] or forged["connection_published"]:
+        return False, "evidence passed with wal_replayed='false' (string)"
+    honest = plan.evidence(
+        pg_isready_out="host:5432 - accepting connections",
+        wal_replayed=True, lsn="0/16B3748", select_one=True)
+    if not honest["passed"]:
+        return False, f"honest evidence legs did not pass: {honest['legs']}"
+    return True, "evidence legs exactly-True; wal_replayed='false' refused"
+
+
+def _check_dashboard_malformed():
+    """A crafted snapshot degrades to defaults; /metrics and the
+    page render instead of 500ing on one bad row."""
+    from . import server
+    for snap in ({"by_egress": {}}, {"branches": {"x": "bad"}},
+                 {"branches": {"x": {"execs": -3,
+                                     "timeline": "bad",
+                                     "attestation": "bad"}}}, None):
+        metrics = server.prometheus(snap)
+        page = server.dashboard_html(snap)
+        if "branchbox_branches" not in metrics or "<html" not in page:
+            return False, f"malformed snapshot {snap!r} did not render"
+        if " -3" in metrics:
+            return False, "negative counter emitted to /metrics"
+    return True, "malformed snapshots render; negative counters clamped"
+
+
 CHECKS = (
     ("python_version", _check_python),
     ("package_version", _check_package_version),
@@ -182,6 +230,8 @@ CHECKS = (
     ("attestation_tamper", _check_attestation),
     ("ebpf_compiler", _check_ebpf),
     ("dashboard_defaults", _check_dashboard),
+    ("systems_evidence", _check_systems_evidence),
+    ("dashboard_malformed_snapshot", _check_dashboard_malformed),
 )
 
 

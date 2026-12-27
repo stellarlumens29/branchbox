@@ -92,9 +92,10 @@ interfaces (overloads deduped, property-style methods included) gives
 - **RPCs: 155/155** have InMemoryControl fake handlers (was 145/155:
   License 3, Machine Console/Moving, Inside Join/Tunnel/Call/
   Environment/Services now covered).
-- Tests: **129 passing** (`PYTHONPATH=src python3 -m unittest discover
-  -s tests`), including 35 gap tests in tests/test_gaps.py. No
-  protobuf/grpcio needed for the suite.
+- Tests: 129 at that recount; the suite has since grown to
+  **552 tests** (`PYTHONPATH=src python3 -m unittest discover
+  -s tests`, 4 skip without grpcio). No cluster/network/credentials
+  needed for the suite.
 
 What landed in gap closure (22 Dec):
 - license install/get/remove (`LicenseSeen`/`License` models; license
@@ -136,7 +137,10 @@ Implemented since, with proof level stated:
   guest/host service slot on a real cluster.
 - Descriptor set bundled in wheel/sdist (Apache-2.0 protos, NOTICE
   attribution, upstream commit recorded); clean-venv wheel install +
-  client construction verified 23 Dec 2026. Not yet on PyPI.
+  client construction verified 23 Dec 2026; published to PyPI as
+  `branchbox` 0.2.0 on 26 Dec 2026 (Trusted Publishing + provenance).
+  `scripts/verify_dist.py` re-verifies local wheel/sdist contents
+  and RECORD hashes before any future publish.
 - Real-cluster verification: sandbox/checkpoint/fork/diff/meter/
   keep/rollback plus the prompt-injection subset (4 fixtures ×
   off/allowlist, 8/8 contained, 32/32 channels blocked) on a free
@@ -149,6 +153,13 @@ Implemented since, with proof level stated:
   examples/prompt_injection_real.py docstring.
 
 Still not proven:
+- Guest/host runtimes inside live service slots and the live
+  Postgres fork: proof packages ready and fake-tested, live runs
+  pending — not claimed (docs/GUEST_HOST_PROOF.md,
+  docs/POSTGRES_FORK_PROOF.md). eBPF nested-guest veth lane passed
+  live twice 27 Dec 2026 on the pre-fragment-guard source;
+  production-host loading and the current source sha are not
+  claimed loaded.
 - Events watch refollow and until() remain hybrid: until() polls;
   arrival waits fall back to polling when the events stream ends.
 - InMemoryControl simplifications: phases flip instantly, move settles
@@ -158,10 +169,13 @@ Still not proven:
 
 ## Remaining work, prioritised
 
-1. Positive egress control + guest/host runtimes inside live service
-   slots, on a cluster with outside NAT (the free CI cluster has
-   none); a live-LLM injection run for susceptibility numbers.
-2. Publish to PyPI (name `branchbox` was free 22 Dec 2026) once the
-   maintainer approves the outward publish.
+1. Guest/host runtimes inside live service slots + live Postgres
+   fork, on a real cluster (positive egress control itself was
+   established later on boxd, virtax 0.1.19 re-verified 0.1.21 —
+   docs/BOXD_PROOF.md); a live-LLM injection run for susceptibility
+   numbers. Bug-hunt v3 cases await a real-cluster rerun.
+2. Activate the prepared CI/publish workflows in `docs/workflows/`
+   with a workflow-scope credential (pending; not active CI yet),
+   and cut the next PyPI release from the hardened tree.
 3. License/watch/spawn smoke against a real cluster; until() push
    instead of poll.

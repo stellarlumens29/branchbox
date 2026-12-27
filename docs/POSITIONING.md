@@ -40,8 +40,13 @@ labelled as a gap, not dressed up.
 - **CLI parity**: `review --hold`, `keep-approved --digest`,
   `hibernate`/`wake`/`discard`/`rollback`, atomic owner-only state files,
   marker re-verification before any keep/discard from state.
-- **CI**: unit workflow on push/PR (Python 3.10–3.13) next to the manual
-  real-cluster workflows.
+- **CI (prepared, pending activation)**: unit workflow on push/PR
+  (Python 3.10–3.13) plus a test-gated publish workflow are prepared
+  and test-validated in `docs/workflows/`, but **not active on the
+  remote yet** — the available push token has no workflow scope.
+  Until an owner activates them, the gate is the local suite +
+  `branchbox doctor` + `scripts/verify_dist.py`. Claiming active CI
+  before that would be exactly the kind of label this page refuses.
 
 - **Transactional steps + attestation** (26 Dec, parity+): 
   `run_transactional()` checkpoint->run->commit|rewind sync+async,
@@ -54,23 +59,32 @@ labelled as a gap, not dressed up.
 
 ## Gaps we did not close (named, not hidden)
 
-- **Same-network traffic is not egress-filtered** (measured). Branches
-  share one network; an egress-off branch can still reach siblings and
-  the gateway resolver. Per-branch networks are the fix and are not
-  implemented yet — containment claims rest on egress presets plus the
-  diff/review gate, and the prompt-injection write-up says so.
+- **Same-network traffic is not egress-filtered** (measured), so
+  branches now get **their own network by default** (`isolate=True`;
+  sharing is explicit opt-in) and lateral branch reach is closed by
+  construction, not by egress rules. What remains: a branch can
+  still reach its own network's gateway resolver (upstream #2092
+  under allowlist rule sets; egress-off gets NXDOMAIN), and
+  containment still rests on egress presets plus the diff/review
+  gate for anything the allowlist itself lets through.
 - **Data disks do not fork.** A point with non-boot disks is refused
   unless the caller passes `acknowledge_data_disks=True`; copying and
   reattaching data disks with their mount points is future work.
-- **No PyPI release.** Install from the repo or a locally built wheel.
-  The official `virtax` Python SDK is the canonical SDK now; this repo's
-  SDK remains as the tested substrate Branchbox runs on, including the
-  in-memory fake the whole suite runs against.
+- **PyPI release exists but is not the claim.** `pip install
+  branchbox` 0.2.0 is live (Trusted Publishing + provenance). The
+  official `virtax` Python SDK is the canonical SDK now; this repo's
+  SDK remains as the tested substrate Branchbox runs on, including
+  the in-memory fake the whole suite runs against. Post-0.2.0
+  hardening (this revision) is in the repo, not yet in a release.
 - **Real-cluster proof is recorded, not continuous.** Egress proof and
   benchmarks were re-verified on virtax 0.1.21 on boxd (see
-  `docs/BOXD_PROOF.md`); the new hibernate/pin/nested paths are
-  fake-tested and still need a real-cluster pass before anyone claims
-  them measured.
+  `docs/BOXD_PROOF.md`); eBPF nested-guest veth lane passed live
+  twice 27 Dec 2026 (pre-fragment-guard source; current source needs
+  a fresh run). Guest/host live service slots and the live Postgres
+  fork are **pending — not claimed** until their short result lines
+  exit 0 on a real cluster with cleanup as a leg. Hibernate/pin/
+  nested paths are fake-tested and still need a real-cluster pass
+  before anyone claims them measured.
 - **Metering is local bookkeeping**, labelled as such everywhere; it is
   not cluster billing.
 

@@ -14,17 +14,47 @@
   sha256=da02e0e319abaeed cleanup=true`); production-host loading,
   guest/host slots and Postgres fork remain unclaimed/pending.
 
-- Push/PR CI (`.github/workflows/ci.yml`): unit suite on Python
-  3.10–3.13 plus sdist/wheel contents check; all actions SHA-pinned,
-  read-only permissions, no persisted credentials. (The 0.2.0 notes
-  below claimed this workflow before it existed — corrected here.)
+- Push/PR CI **prepared, pending activation**
+  (`docs/workflows/ci.yml` + hardened `publish-pypi.yml`): unit
+  suite on Python 3.10–3.13 plus sdist/wheel contents check; all
+  actions SHA-pinned, read-only permissions, no persisted
+  credentials, publish gated on the test job. These files are NOT
+  active on the remote yet — the available push token has no
+  workflow scope, live workflows still default to virtax 0.1.16
+  there, and tests now validate the prepared copies plus the
+  disclosure instead of asserting unpushed local state (which made
+  a fresh clone red). (The 0.2.0 notes below claimed this workflow
+  before it existed — corrected here, twice.)
 - SECURITY.md + CONTRIBUTING.md; dependabot PR limits/groups;
   dashboard: every non-GET/HEAD verb (incl. OPTIONS/TRACE/CONNECT)
   is a clean 405 with CSP, Permissions-Policy and
-  Cross-Origin-Resource-Policy on all responses; live workflows
-  default to the proven virtax 0.1.21; package metadata URLs and
-  classifiers completed; stale test counts and PyPI status in docs
-  corrected and test-pinned (508 tests).
+  Cross-Origin-Resource-Policy on all responses; package metadata
+  URLs and classifiers completed; stale test counts and PyPI status
+  in docs corrected and test-pinned (552 tests).
+- Maximize round 2 audit fixes: `allow=` next to open/off/raw
+  egress refused (was silently ignored — "open + allowlist" read as
+  a restriction); split-port and tcp+udp deny catch-alls recognised
+  as closing egress (wire layer already accepted them);
+  `AsyncBranchbox.rewind` added (async surface lacked a sync
+  method; method sets now test-pinned identical); eBPF compiler
+  refuses float/bool ports, int CIDRs and string items, and emits a
+  fragment-offset guard (non-first fragments carry attacker payload
+  where dport would be read — added after the 27 Dec live pass, so
+  the current source needs a fresh live run); Postgres evidence
+  legs exactly-True (`wal_replayed="false"` no longer passes),
+  plan validation never raises on crafted types, connection-string
+  port/host strict incl. IPv6 literals; dashboard renders malformed
+  snapshots instead of 500ing, negative counters clamped, label
+  control chars stripped, IPv6 loopback bind works; CLI state
+  duplicate JSON keys refused and saves fsync file+directory;
+  `scripts/verify_dist.py` wheel/sdist contract (contents, RECORD
+  hashes, banned operator state), MANIFEST/gitignore completed
+  (cluster.toml and host-diag state can no longer be committed by
+  accident), CODEOWNERS + issue-template security link, dependabot
+  7-day cooldown; stale POSITIONING/ARCHITECTURE claims (no PyPI
+  release, per-branch networks unimplemented, 129 tests) corrected.
+  Guest/host live slots and live Postgres fork remain pending and
+  unclaimed.
 
 ## 0.2.0 — audit hardening + competitor-gap features (published 26 Dec 2026)
 

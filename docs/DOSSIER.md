@@ -1,7 +1,7 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (528 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   (552 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
    Layout + design rules: docs/TESTING.md.
 2. Prompt-injection harness (fake, no cluster):
    `PYTHONPATH=src python3 examples/prompt_injection_harness.py`
@@ -35,7 +35,7 @@
    (docs/POSTGRES_FORK_PROOF.md), eBPF host loading
    `examples/ebpf_host_load_proof.py --dry-run` anywhere /
    `--confirm-attach` on a host (docs/EBPF_HOST_PROOF.md);
-   eBPF live nested-guest veth lane **PASSED twice, 27 Dec 2026 11:16 and 11:32 WIB**: `EBPF-LOAD-RESULT passed=true dry_run=false failed=none sha256=da02e0e319abaeed cleanup=true` (real attach, positive-control probes, targeted detach in the nested guest; production-host loading still not claimed);
+   eBPF live nested-guest veth lane **PASSED twice, 27 Dec 2026 11:16 and 11:32 WIB**: `EBPF-LOAD-RESULT passed=true dry_run=false failed=none sha256=da02e0e319abaeed cleanup=true` (real attach, positive-control probes, targeted detach in the nested guest; production-host loading still not claimed, fragment guard added after that run so current source needs a fresh live run);
    live PG fork / guest-host slot still pending, labelled, never
    claimed from the local proof. Offline invariant check:
    `branchbox doctor --json` (no network/credentials/cluster).

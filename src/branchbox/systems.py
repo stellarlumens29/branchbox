@@ -4,8 +4,11 @@ Postgres branching plans, and an eBPF egress-policy compiler.
 Honesty boundary: the controllers and state machines here are real,
 unit-tested logic that drives Branchbox/virtax primitives (points,
 forks, per-branch networks). The eBPF compiler emits verified-shape C
-source for a TC egress classifier; loading it on a host needs
-CAP_BPF/root and is NOT claimed as proven in this repo. Postgres
+source for a TC egress classifier; the nested-guest veth lane loaded
+the pre-fragment-guard source live twice on 27 Dec 2026 (see
+docs/EBPF_HOST_PROOF.md), production-host loading is NOT claimed, and
+the current source (fragment guard added after that run) needs a
+fresh live run before its exact sha is claimed loaded. Postgres
 branching is a plan + safety validator over point forks, not a
 reimplementation of PostgreSQL storage.
 """
@@ -116,21 +119,42 @@ class PostgresBranchPlan:
     source: str; branch: str; point_id: str
     scale_to_zero_idle_s: int = 300
     def validate(self) -> list[str]:
+        # Never raise on crafted types: validate() is the fail-closed
+        # gate evidence() relies on, so a non-str/int field is an
+        # error entry, not a TypeError escaping the gate.
         errs = []
         if not self.point_id: errs.append("checkpoint point required before fork")
         if self.source == self.branch: errs.append("branch must differ from source")
-        if self.scale_to_zero_idle_s < 30: errs.append("idle window too short: WAL checkpoint risk")
+        if isinstance(self.scale_to_zero_idle_s, bool) or \
+                not isinstance(self.scale_to_zero_idle_s, int) or \
+                self.scale_to_zero_idle_s < 30:
+            errs.append("idle window too short: WAL checkpoint risk")
         for label, value in (("source", self.source), ("branch", self.branch)):
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", value or ""):
+            if not isinstance(value, str) or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]{0,62}", value):
                 errs.append(f"{label} must be a plain Postgres identifier")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", self.point_id or ""):
+        if not isinstance(self.point_id, str) or not re.fullmatch(
+                r"[A-Za-z0-9_-]{1,128}", self.point_id):
             errs.append("point_id has unsafe characters")
         return errs
     def connection_string(self, host: str, port: int = 5432) -> str:
         if self.validate(): raise ValueError("; ".join(self.validate()))
-        if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host or "") or ".." in host:
+        if isinstance(port, bool) or not isinstance(port, int) \
+                or not 1 <= port <= 65535:
+            raise ValueError("port must be an int in 1..65535")
+        # Plain hostname labels, or an IPv6 literal (bracketed in the
+        # URI). Anything else -- userinfo, path, query, underscores,
+        # leading/trailing label hyphens -- is refused, so the host
+        # can never smuggle a different authority into the string.
+        if isinstance(host, str) and ":" in host:
+            try:
+                host = f"[{ipaddress.ip_address(host)}]"
+            except ValueError:
+                raise ValueError("host must be a plain hostname or IPv6 literal")
+        elif not isinstance(host, str) or len(host) > 253 or \
+                not all(re.fullmatch(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)", label)
+                        for label in host.rstrip(".").split(".")):
             raise ValueError("host must be a plain hostname")
-        if not 1 <= port <= 65535: raise ValueError("port")
         return f"postgresql://postgres@{host}:{port}/{quote(self.branch, safe='')}?sslmode=require"
     def evidence(self, *, pg_isready_out: str, wal_replayed: bool, lsn: str, select_one: bool) -> dict:
         """Judge-ready fail-closed evidence bundle; no connection
@@ -145,13 +169,18 @@ class PostgresBranchPlan:
     def readiness(self, pg_isready_out: str, wal_replayed: bool) -> dict:
         """Fail-closed branch readiness: only an accepting server with
         WAL replay complete may publish a connection string."""
-        accepting = "accepting connections" in (pg_isready_out or "")
-        return {"ready": bool(accepting and wal_replayed and not self.validate()),
-                "accepting": accepting, "wal_replayed": bool(wal_replayed),
+        accepting = isinstance(pg_isready_out, str) and \
+            "accepting connections" in pg_isready_out
+        # Exactly True, like every other evidence leg: the string
+        # "false" is truthy and must never read as WAL replayed.
+        wal = wal_replayed is True
+        return {"ready": bool(accepting and wal and not self.validate()),
+                "accepting": accepting, "wal_replayed": wal,
                 "errors": self.validate()}
     @staticmethod
     def valid_lsn(lsn: str) -> bool:
-        return bool(re.fullmatch(r"[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}", lsn or ""))
+        return isinstance(lsn, str) and bool(
+            re.fullmatch(r"[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}", lsn))
     def steps(self) -> list[str]:
         return ["checkpoint source machine (point with memory)",
                 "fork branch from point on isolated network",
@@ -165,15 +194,31 @@ def compile_ebpf_egress(allow: list) -> str:
     """Compile allowlist (cidr, port) to TC classifier C source.
     Default-deny: unmatched traffic is dropped in-kernel, closing the
     documented default-allow footgun below the virtax rule layer."""
+    if isinstance(allow, (str, bytes)) or not hasattr(allow, "__iter__"):
+        raise ValueError("allow must be a list of (cidr, port[, proto])")
     rules = []
     for item in allow:
+        if isinstance(item, (str, bytes)) or not hasattr(item, "__len__") \
+                or not 2 <= len(item) <= 3:
+            raise ValueError(f"bad allow rule {item!r}: want (cidr, port[, proto])")
         cidr, port = item[0], item[1]
         proto = item[2] if len(item) > 2 else "tcp"
         if proto not in ("tcp", "udp"): raise ValueError("proto must be tcp or udp")
-        net = ipaddress.ip_network(cidr, strict=False)
+        # CIDR must be a string: ip_network(int) would silently turn
+        # 12345 into 0.0.48.57/32, a range nobody named.
+        if not isinstance(cidr, str) or "%" in cidr:
+            raise ValueError(f"allow cidr must be a CIDR string: {cidr!r}")
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"allow cidr is not a CIDR range: {cidr!r}") from exc
         if net.version != 4: raise ValueError("IPv6 allow rules refused: compiler is IPv4-only, never silently dropped")
         if net.prefixlen == 0: raise ValueError("catch-all allow refused")
-        if not 1 <= port <= 65535: raise ValueError("port")
+        # int only: True/443.0 would emit htons(True)/htons(443.0),
+        # C that does not compile (or compiles to port 1).
+        if isinstance(port, bool) or not isinstance(port, int) \
+                or not 1 <= port <= 65535:
+            raise ValueError("port must be an int in 1..65535")
         rule=(str(net.network_address), net.prefixlen, port, proto)
         if rule not in rules: rules.append(rule)
     body = "\n".join(
@@ -205,6 +250,11 @@ def compile_ebpf_egress(allow: list) -> str:
             "    __u16 dport = 0;\n"
             "    __u8 proto = iph->protocol;\n"
             "    if (iph->ihl < 5) return TC_ACT_SHOT;\n"
+            # Non-first fragments carry no TCP/UDP header: the bytes
+            # where dport would be read are payload an attacker
+            # controls, so a crafted fragment could match an allow
+            # rule. Drop every fragment with a nonzero offset.
+            "    if (iph->frag_off & htons(0x1fff)) return TC_ACT_SHOT;\n"
             "    if (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {\n"
             "        struct tcphdr *tcp = (void *)iph + iph->ihl * 4; /* udp hdr shares port layout */\n"
             "        if ((void *)(tcp + 1) > end) return TC_ACT_SHOT;\n"
@@ -237,6 +287,7 @@ def verify_ebpf_source(src: str) -> dict:
       "self_contained":"bpf/bpf_helpers.h" not in src and "bpf/bpf_endian.h" not in src and "#define SEC(name)" in src,
       "bounds_checks":src.count("return TC_ACT_SHOT;")>=4,
       "ihl_validated":"iph->ihl < 5" in src,
+      "fragment_guard":"frag_off & htons(0x1fff)" in src,
       "default_deny":"return TC_ACT_SHOT; /* default deny */" in src,
       "license":'SEC("license")' in src,
       "no_catchall_allow":"0x00000000u" not in src,
@@ -277,6 +328,8 @@ EBPF_LOAD_LEGS = ("preflight", "source_verified", "compiled",
 
 
 def evaluate_legs(result: dict, legs) -> dict:
+    if not isinstance(result, dict):
+        return {"passed": False, "failed_legs": list(legs)}
     failed = [leg for leg in legs if result.get(leg) is not True]
     return {"passed": not failed, "failed_legs": failed}
 

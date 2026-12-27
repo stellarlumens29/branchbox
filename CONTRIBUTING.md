@@ -8,8 +8,11 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 
 Plain `unittest`, no cluster, no network, no credentials — everything
 runs against the in-memory fake control plane (`virtax.testing`).
-CI runs the same suite on Python 3.10–3.13 plus an sdist/wheel
-contents check (`.github/workflows/ci.yml`).
+A push/PR CI workflow (Python 3.10–3.13 + sdist/wheel contents
+check) is prepared and test-validated in `docs/workflows/`, but is
+**not active on the remote yet** (pending a workflow-scope
+credential; see `docs/workflows/README.md`) — run the suite locally
+and `python3 scripts/verify_dist.py` after building distributions.
 
 ## House rules that tests enforce
 

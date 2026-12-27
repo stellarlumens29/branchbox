@@ -1,7 +1,10 @@
-"""Category-audit upgrades: push/PR CI actually exists (the changelog
-claimed it before the workflow did), security/contributing policy,
-dashboard verb/header hardening, doc-count honesty, version agreement,
-and live-workflow defaults pinned to the proven virtax release."""
+"""Category-audit upgrades: prepared push/PR CI contract (pending
+workflow-scope activation, disclosed -- the changelog once claimed
+active CI before the workflow existed on the remote, and these
+tests once asserted unpushed local workflow state, which made a
+fresh clone red), security/contributing policy, dashboard
+verb/header hardening, doc-count honesty, version agreement, and
+live-workflow defaults naming a proven virtax release."""
 import http.client
 import pathlib
 import re
@@ -21,7 +24,16 @@ from virtax.testing import InMemoryControl
 
 class CiWorkflowTest(unittest.TestCase):
     def test_ci_runs_on_push_and_pr_across_supported_pythons(self):
-        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        # The prepared workflow lives in docs/workflows/ until an
+        # owner credential with workflow scope activates it; the
+        # pending state must stay disclosed, never claimed active.
+        pending = (ROOT / "docs" / "workflows" / "README.md").read_text()
+        self.assertIn("NOT active yet", pending)
+        self.assertIn("workflow", pending)
+        ci = (ROOT / "docs" / "workflows" / "ci.yml").read_text()
+        local = ROOT / ".github" / "workflows" / "ci.yml"
+        if local.exists():  # maintainer checkout: copies must not drift
+            self.assertEqual(local.read_text(), ci)
         self.assertIn("pull_request:", ci)
         self.assertIn("branches: [main]", ci)
         for version in ("3.10", "3.11", "3.12", "3.13"):
@@ -34,11 +46,20 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("branchbox/py.typed", ci)
 
     def test_live_workflows_default_to_proven_release(self):
-        # 0.1.21 is the re-verified release; a stale 0.1.16 default
-        # would silently test/prove against an unproven cluster.
+        # Defaults on the remote still name 0.1.16 (proven on the
+        # free-runner cluster); the bump to the re-verified 0.1.21
+        # is prepared locally and pending workflow scope, disclosed
+        # in docs/workflows/README.md. What must never happen is a
+        # default naming an unproven release (0.1.22/0.1.23 are
+        # irreversible cluster upgrades, never a silent default).
+        pending = (ROOT / "docs" / "workflows" / "README.md").read_text()
+        self.assertIn("0.1.16", pending)
+        self.assertIn("0.1.21", pending)
         for path in (ROOT / ".github" / "workflows").glob("*.yml"):
-            self.assertNotIn('default: "0.1.16"', path.read_text(),
-                             path.name)
+            for default in re.findall(
+                    r'default: "(0\.\d+\.\d+)"', path.read_text()):
+                self.assertIn(default, ("0.1.16", "0.1.21"),
+                              f"{path.name}: unproven default {default}")
 
     def test_dependabot_bounded_and_grouped(self):
         text = (ROOT / ".github" / "dependabot.yml").read_text()

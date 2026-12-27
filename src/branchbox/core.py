@@ -113,10 +113,26 @@ def _reject_unclosed_allow(rules):
     if not any(r['action']=='allow' for r in rules): return
     last_allow=max(i for i,r in enumerate(rules) if r['action']=='allow')
     for family,to in ((4,'0.0.0.0/0'),(6,'::/0')):
-        closed=any(
-            r['action']=='deny' and r['to']==to and 'protocol' not in r
-            and _port_intervals(r['ports'])==[(1,65535)]
-            for r in rules[last_allow+1:])
+        # Closed when the deny catch-alls after the last allow cover
+        # every port for both protocols, however they are sliced:
+        # one protocol-less rule, split port intervals whose union
+        # is 1-65535, or a tcp+udp pair each covering all ports.
+        # (The wire layer virtax.convert.egress_in already accepts
+        # split ports; Branchbox refusing them was an inconsistency
+        # that rejected a genuinely closed rule set.)
+        def _covers(intervals):
+            covered_to=0
+            for lo,hi in sorted(intervals):
+                if lo>covered_to+1: return False
+                covered_to=max(covered_to,hi)
+            return covered_to>=65535
+        tail=[r for r in rules[last_allow+1:]
+              if r['action']=='deny' and r['to']==to]
+        closed=_covers([iv for r in tail if 'protocol' not in r
+                        for iv in _port_intervals(r['ports'])]) or all(
+            _covers([iv for r in tail if r.get('protocol')==proto
+                     for iv in _port_intervals(r['ports'])])
+            for proto in ('tcp','udp'))
         if not closed:
             raise ValueError(
                 "raw egress allow rules do not close egress by themselves; "
@@ -192,7 +208,15 @@ def normalize_egress(egress="off", allow: Iterable | None = None):
     "off" -> False (nothing out), "open" -> True (everything out),
     "allowlist" -> allow rules only (requires ``allow=`` CIDR entries).
     Raw bool / raw rule list pass through for backwards compatibility.
+    ``allow=`` with any other preset is refused, never silently
+    ignored: ``egress="open", allow=[...]`` must not read as a
+    restriction while opening everything, and ``egress="off"`` with
+    an allow list must not read as an allowlist.
     """
+    if allow is not None and egress != "allowlist":
+        raise ValueError(
+            "allow= only applies to egress='allowlist'; refusing to "
+            f"silently ignore it next to egress={egress!r}")
     if isinstance(egress, bool):
         return ("open" if egress else "off"), egress
     if isinstance(egress, (list, tuple)):
@@ -1010,8 +1034,14 @@ class Branchbox(_Base):
         if allow is not None and not isinstance(allow,(str,bytes)):
             allow=list(allow)   # materialise once for every preset
         self._check_fork_point(point, acknowledge_data_disks)
-        presets = [normalize_egress(e, allow)
-                   for e in (egresses or [egress] * count)]
+        chosen = egresses or [egress] * count
+        if allow is not None and "allowlist" not in chosen:
+            raise ValueError(
+                "allow= feeds an 'allowlist' preset; none of the "
+                "chosen egress presets is 'allowlist', refusing to "
+                "silently ignore it")
+        presets = [normalize_egress(e, allow if e == "allowlist" else None)
+                   for e in chosen]
         pinned = False
         if pin_point:
             self.client.point.pin(point)
@@ -1587,8 +1617,14 @@ class AsyncBranchbox(_Base):
         if allow is not None and not isinstance(allow,(str,bytes)):
             allow=list(allow)   # materialise once for every preset
         self._check_fork_point(point, acknowledge_data_disks)
-        presets = [normalize_egress(e, allow)
-                   for e in (egresses or [egress] * count)]
+        chosen = egresses or [egress] * count
+        if allow is not None and "allowlist" not in chosen:
+            raise ValueError(
+                "allow= feeds an 'allowlist' preset; none of the "
+                "chosen egress presets is 'allowlist', refusing to "
+                "silently ignore it")
+        presets = [normalize_egress(e, allow if e == "allowlist" else None)
+                   for e in chosen]
         pinned = False
         if pin_point:
             await self.client.point.pin(point)
@@ -1790,6 +1826,19 @@ class AsyncBranchbox(_Base):
                         if branch.egress_value is not None else branch.egress), replace=branch)
         fresh.timeline=list(branch.timeline)+[step]
         return Transaction(fresh,result,point,False,True,label)
+
+    async def rewind(self, branch: Branch, point=None) -> Branch:
+        """Async mirror of Branchbox.rewind (was missing: the async
+        surface silently lacked a sync method)."""
+        self._check_registered(branch)
+        if point is None:
+            committed=[s for s in branch.timeline if s.get("committed")]
+            if not committed: raise ValueError(f"branch {branch.name} has no committed transactional step to rewind to")
+            raise ValueError("pass the Point object to rewind to (timeline stores ids for attestation)")
+        fresh=await self.rollback(point, name=branch.name, egress=(branch.egress_value
+                        if branch.egress_value is not None else branch.egress), replace=branch)
+        fresh.timeline=list(branch.timeline)+[{"label":"rewind","point":point.id,"code":None,"committed":True,"rolled_back":True}]
+        return fresh
 
     async def snapshot(self, branch: Branch, root: str = "/workspace", *,
                        max_files: int = 1000, max_dirs: int = 1000,

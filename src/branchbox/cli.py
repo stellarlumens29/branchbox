@@ -175,8 +175,18 @@ def _save_state(path: str, box, *, fake: bool, control=None,
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(json.dumps(state, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # rename alone is not durability
         os.chmod(tmp, 0o600)
         os.replace(tmp, target)
+        try:  # persist the rename itself; best-effort on odd fs
+            dir_fd = os.open(str(target.parent or "."), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
     except BaseException:
         try: os.unlink(tmp)
         except OSError: pass
@@ -247,8 +257,20 @@ def _load_state(path: str, fake: bool) -> dict:
     def _reject_constant(value):
         raise ValueError(f"non-finite number {value}")
 
+    def _reject_duplicates(pairs):
+        # {"fake": true, "fake": false} must not parse last-wins:
+        # the state file drives keep/discard against a real
+        # cluster, so ambiguous input is refused outright.
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
     try:
-        state = json.loads(raw, parse_constant=_reject_constant)
+        state = json.loads(raw, parse_constant=_reject_constant,
+                           object_pairs_hook=_reject_duplicates)
     except (ValueError, UnicodeDecodeError):
         _bad_state(path, "is not valid JSON")
     if not isinstance(state, dict):

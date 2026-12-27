@@ -17,7 +17,8 @@ from branchbox.core import Branchbox  # noqa: E402
 
 EXPECTED = ["python_version", "package_version", "virtax_descriptor",
             "egress_fail_closed", "attestation_tamper", "ebpf_compiler",
-            "dashboard_defaults"]
+            "dashboard_defaults", "systems_evidence",
+            "dashboard_malformed_snapshot"]
 
 
 class DoctorTest(unittest.TestCase):

@@ -85,6 +85,9 @@ Same surface with `await`. Differences worth knowing:
 - `run_all(..., return_exceptions=True)` yields a failed branch's
   exception in place instead of cancelling its peers.
 - `diff`/`review` snapshot both branches concurrently.
+- `rewind` mirrors the sync method (public method sets are
+  test-pinned identical); `allow=` next to a non-allowlist preset
+  is refused in both, never silently ignored.
 
 ## Egress presets
 

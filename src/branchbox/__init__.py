@@ -16,5 +16,5 @@ __all__ = ["AsyncBranchbox", "Branch", "Branchbox", "BranchExpired",
            "compile_ebpf_egress", "compute_diff", "ebpf_load_evidence",
            "ebpf_loader_plan", "evaluate_legs",
            "normalize_egress", "postgres_fork_evidence",
-           "systems_proof", "verify_ebpf_source"]
+           "systems_proof", "verify_ebpf_source", "__version__"]
 __version__ = "0.2.0"

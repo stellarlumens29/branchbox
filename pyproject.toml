@@ -40,6 +40,9 @@ dev = ["grpcio-tools>=1.60,<2"]
 [project.scripts]
 branchbox = "branchbox.cli:main"
 
+[tool.setuptools]
+license-files = ["LICENSE", "NOTICE"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

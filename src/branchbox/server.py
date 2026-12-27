@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import html
 import ipaddress
+import socket
 import json
 import math
 import re
@@ -121,40 +122,70 @@ def _host_only(host_header):
 
 
 def _label(value):
-    return (str(value).replace("\\", "\\\\").replace('"', '\\"')
+    cleaned = "".join(c if ord(c) >= 32 and ord(c) != 127 else " "
+                      for c in str(value))
+    return (cleaned.replace("\\", "\\\\").replace('"', '\\"')
             .replace("\n", " ").replace("\r", " "))
 
 
 def _coerce(snapshot):
-    """Accept a dashboard_snapshot() or a legacy meter_summary()."""
-    if "by_egress" in snapshot:
-        return snapshot
+    """Accept a dashboard_snapshot() or a legacy meter_summary().
+
+    Crafted/duck-typed snapshots are normalized, never trusted:
+    missing tables, non-dict branch rows, non-dict timeline /
+    attestation values and non-dict totals all degrade to empty
+    defaults instead of crashing the dashboard or /metrics (a
+    monitoring surface that 500s on one bad row hides every branch).
+    """
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    raw_branches = snapshot.get("branches")
+    if not isinstance(raw_branches, dict):
+        raw_branches = {}
     branches = {}
-    for n, m in (snapshot.get("branches") or {}).items():
+    for n, m in raw_branches.items():
         m = m if isinstance(m, dict) else {}
-        branches[n] = {"execs": 0, "input_bytes": 0, "output_bytes": 0,
-                       "wall_seconds": 0, "egress": "off", "state": "running",
-                       "verified": False, "ttl_left": None,
-                       "last_code": None, **m,
-                       "parent": m.get("parent"), "network": m.get("network"),
-                       "age_seconds": _num(m.get("age_seconds")),
-                       "idle_seconds": _num(m.get("idle_seconds")),
-                       "timeline": m.get("timeline") or [],
-                       "attestation": m.get("attestation") or
-                       {"timeline_digest": "0" * 64,
-                        "chain_verified": True, "steps": 0}}
+        timeline = m.get("timeline")
+        attest = m.get("attestation")
+        branches[str(n)] = {
+            "execs": 0, "input_bytes": 0, "output_bytes": 0,
+            "wall_seconds": 0, "egress": "off", "state": "running",
+            "verified": False, "ttl_left": None, "last_code": None,
+            **{k: v for k, v in m.items()
+               if k not in ("timeline", "attestation")},
+            "parent": m.get("parent"), "network": m.get("network"),
+            "age_seconds": _num(m.get("age_seconds")),
+            "idle_seconds": _num(m.get("idle_seconds")),
+            "timeline": [s for s in timeline if isinstance(s, dict)]
+            if isinstance(timeline, list) else [],
+            "attestation": attest if isinstance(attest, dict) else
+            {"timeline_digest": "0" * 64, "chain_verified": True,
+             "steps": 0}}
+        for key in ("egress", "state"):
+            if not isinstance(branches[str(n)].get(key), str):
+                branches[str(n)][key] = "off" if key == "egress" \
+                    else "running"
     by_egress, by_state = {}, {}
     for m in branches.values():
         by_egress[m["egress"]] = by_egress.get(m["egress"], 0) + 1
         by_state[m["state"]] = by_state.get(m["state"], 0) + 1
-    return {"branch_count": len(branches), "execs": 0, "input_bytes": 0,
-            "output_bytes": 0, "wall_seconds": 0, **snapshot,
-            "branches": branches, "by_egress": by_egress,
-            "by_state": by_state,
-            "verified_count": sum(1 for m in branches.values()
-                                  if m.get("verified")),
-            "timeline": {"committed": 0, "rolled_back": 0, "steps": 0},
-            "events": [], "event_seq": 0}
+    timeline_totals = snapshot.get("timeline")
+    return {
+        "branch_count": len(branches), "execs": 0, "input_bytes": 0,
+        "output_bytes": 0, "wall_seconds": 0,
+        **{k: v for k, v in snapshot.items()
+           if k not in ("branches", "by_egress", "by_state",
+                        "timeline", "verified_count", "branch_count")},
+        "branches": branches, "by_egress": by_egress,
+        "by_state": by_state,
+        "verified_count": sum(1 for m in branches.values()
+                              if m.get("verified")),
+        "timeline": timeline_totals if isinstance(timeline_totals, dict)
+        else {"committed": 0, "rolled_back": 0, "steps": 0},
+        "events": snapshot.get("events")
+        if isinstance(snapshot.get("events"), list) else [],
+        "event_seq": _int(snapshot.get("event_seq"))}
+
 
 
 def prometheus(snapshot):
@@ -168,7 +199,14 @@ def prometheus(snapshot):
         if labels:
             lab = "{" + ",".join(
                 f'{k}="{_label(v)}"' for k, v in sorted(labels.items())) + "}"
-        lines.append(f"{name}{lab} {_num(value)}")
+        number = _num(value)
+        # Counts/counters/bytes are never negative; a crafted
+        # snapshot must not emit a negative counter (Prometheus
+        # treats it as a reset and rates go nonsense). ttl_left is
+        # the one legitimately-negative gauge (expired branch).
+        if not name.endswith("ttl_left_seconds"):
+            number = max(0, number)
+        lines.append(f"{name}{lab} {number}")
 
     lines.append("# TYPE branchbox_branches gauge")
     gauge("branchbox_branches", snapshot.get("branch_count", 0))
@@ -575,7 +613,10 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
                 self.connection.settimeout(10)  # backpressure: drop slow SSE clients instead of blocking a thread forever
 
                 def emit(event):
-                    payload = json.dumps(event, sort_keys=True)
+                    if not isinstance(event, dict):
+                        event = {"seq": since, "kind": "malformed"}
+                    payload = json.dumps(event, sort_keys=True,
+                                         default=str)
                     if len(payload) > 8192:  # bounded frame, keep valid JSON
                         payload = json.dumps({"seq": _int(event.get("seq")), "kind": "truncated"}, sort_keys=True)
                     kind = re.sub(r"[^A-Za-z0-9_.-]", "_",
@@ -637,6 +678,11 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
         do_POST = do_PUT = do_DELETE = do_PATCH = _readonly
         do_OPTIONS = do_TRACE = do_CONNECT = _readonly
 
+    if ":" in host:  # IPv6 literal (validated loopback/token above)
+        server_cls = type("_BoundedV6", (_BoundedThreadingHTTPServer,),
+                          {"address_family": socket.AF_INET6})
+        return server_cls((host, port, 0, 0), H,
+                          max_connections=max_connections)
     return _BoundedThreadingHTTPServer(
         (host, port), H, max_connections=max_connections)
 

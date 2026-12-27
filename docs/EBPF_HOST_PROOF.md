@@ -9,7 +9,12 @@ cleanup, on a disposable veth pair inside the nested guest.
 That is the claim, exactly: production-host loading is still
 **not claimed** (no run on a production host interface), and
 guest/host service slots + Postgres fork live runs remain
-pending — not claimed. Source generation + static verifier are
+pending — not claimed. The compiler gained a fragment-offset
+guard after that run (non-first fragments carry attacker payload
+where the destination port would be read), so the current source
+sha differs from `da02e0e319abaeed` and needs a fresh live run
+before its exact sha is claimed loaded; the pass above stands for
+the source that actually ran. Source generation + static verifier are
 also judge-runnable anywhere (`examples/systems_proof.py`,
 `branchbox doctor`).
 
