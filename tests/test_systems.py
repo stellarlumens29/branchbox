@@ -76,3 +76,15 @@ class SystemsMax(unittest.TestCase):
     def test_systems_proof_postgres_valid(self):
         proof=systems_proof(); self.assertTrue(proof["postgres_valid"])
         self.assertTrue(proof["postgres_evidence_passed"] and proof["ebpf_source_verified"])
+
+class EbpfLoaderPlanTcTypeTests(unittest.TestCase):
+    def test_add_and_del_name_bpf_type(self):
+        from branchbox.systems import ebpf_loader_plan
+        plan = ebpf_loader_plan("eth0")
+        self.assertIn(
+            "tc filter add dev eth0 egress pref 49151 "
+            "handle 0xbb01 bpf da obj branchbox_egress.o sec tc",
+            plan)
+        self.assertIn(
+            "tc filter del dev eth0 egress pref 49151 "
+            "handle 0xbb01 bpf", plan)

@@ -72,7 +72,11 @@
 # for loopback/private registry hosts, https otherwise),
 # PROOF_REGISTRY_USERNAME / PROOF_REGISTRY_PASSWORD (only if the
 # registry requires auth for reads; never echoed),
-# PROOF_IMAGE_PLATFORM (default linux/amd64),
+# PROOF_IMAGE_PLATFORM (default from uname -m:
+# x86_64=linux/amd64, aarch64/arm64=linux/arm64),
+# PROOF_REGISTRY_INSECURE=1 (self-signed https registry:
+# crane --insecure push + curl -k verify; default strict),
+# PROOF_REGISTRY_PREFLIGHT=0 (skip the http /v2/ preflight),
 # PROOF_CRANE (crane binary path; used only when its sha256
 # matches the crane.sha256 pin recorded beside it by the live
 # runner's verified bootstrap -- an unverified crane from PATH
@@ -115,6 +119,12 @@ fail() {
         REASON=no-space ;;
       *"failed to resolve"*|*"Temporary failure in name resolution"*|*"network is unreachable"*)
         REASON=network-unreachable ;;
+      *"cannot assign requested address"*)
+        REASON=registry-not-local ;;
+      *"connection refused"*|*"Connection refused"*)
+        REASON=registry-unreachable ;;
+      *[Uu]nauthorized*|*"authentication required"*)
+        REASON=registry-auth ;;
       *"SyntaxError"*|*"syntax error"*)
         REASON=build-syntax-error ;;
     esac
@@ -169,8 +179,11 @@ esac
 # tunnel it says nothing about the cluster-facing pull, and in
 # cluster.toml it would point each worker at itself.
 case "$REGISTRY" in
-  '[::1]'*|localhost|localhost:*|127.*|0.0.0.0|0.0.0.0:*)
+  '[::1]'*|'[::]'*|localhost|localhost:*|127.*|0.0.0.0|0.0.0.0:*|0.*)
     echo "loopback registry reference cannot be pulled by the cluster: $IMAGE (use the exact cluster-facing reference, e.g. 10.0.2.15:5000/branchbox-proof:8, run inside the guest)" >&2
+    exit 2 ;;
+  '[fe8'*|'[fe9'*|'[fea'*|'[feb'*|'[FE8'*|'[FE9'*|'[FEA'*|'[FEB'*)
+    echo "link-local registry reference cannot be pulled by the cluster (zone ambiguity): $IMAGE" >&2
     exit 2 ;;
 esac
 case "$REST" in
@@ -189,12 +202,60 @@ fi
 cd "$(dirname "$0")/.." || exit 1
 : >"$LOG" || exit 1
 
-HOST="${REGISTRY%%:*}"
+# Host extraction that survives bracketed IPv6: the old
+# ${REGISTRY%%:*} turned [fd00::15]:5000 into "[" and every
+# scheme/proxy decision after it was wrong.
+case "$REGISTRY" in
+  '['*']'*)
+    HOST="${REGISTRY#\[}"
+    HOST="${HOST%%\]*}"
+    ;;
+  *)
+    HOST="${REGISTRY%%:*}"
+    ;;
+esac
+# Platform from uname, not a hardcoded amd64: on an arm64
+# guest the old default built (or emulated) an amd64 image
+# the cluster could not run, and verify then demanded amd64.
+PLATFORM="${PROOF_IMAGE_PLATFORM:-}"
+if [ -z "$PLATFORM" ]; then
+  case "$(uname -m)" in
+    x86_64|amd64) PLATFORM=linux/amd64 ;;
+    aarch64|arm64) PLATFORM=linux/arm64 ;;
+    *) echo "unsupported machine for proof image platform: $(uname -m) (set PROOF_IMAGE_PLATFORM)" >&2; exit 2 ;;
+  esac
+fi
+case "$PLATFORM" in
+  linux/*) ;;
+  *) echo "PROOF_IMAGE_PLATFORM must be linux/<arch>: $PLATFORM" >&2; exit 2 ;;
+esac
+# The cluster-facing registry is never reached through an
+# operator proxy: export NO_PROXY for crane/docker/curl so
+# health/push/verify all talk to the registry itself.
+for _np in "$HOST" "[$HOST]"; do
+  case ",${NO_PROXY:-}," in
+    *",$_np,"*) ;;
+    *) NO_PROXY="${NO_PROXY:+$NO_PROXY,}$_np" ;;
+  esac
+  case ",${no_proxy:-}," in
+    *",$_np,"*) ;;
+    *) no_proxy="${no_proxy:+$no_proxy,}$_np" ;;
+  esac
+done
+export NO_PROXY no_proxy
 SCHEME="${PROOF_REGISTRY_SCHEME:-}"
 if [ -z "$SCHEME" ]; then
   case "$HOST" in
     localhost|127.*|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*)
       SCHEME=http ;;
+    *:*)
+      # IPv6: unique-local fc00::/7 is the private registry
+      # shape (plain HTTP like RFC1918); global is https.
+      case "$HOST" in
+        [Ff][Cc]*|[Ff][Dd]*) SCHEME=http ;;
+        *) SCHEME=https ;;
+      esac
+      ;;
     *)
       SCHEME=https ;;
   esac
@@ -301,7 +362,9 @@ PYEOF
 
 buildx_push() {
   INSECURE=""
-  [ "$SCHEME" = "http" ] && INSECURE=",registry.insecure=true"
+  if [ "$SCHEME" = "http" ] || [ "${PROOF_REGISTRY_INSECURE:-0}" = "1" ]; then
+    INSECURE=",registry.insecure=true"
+  fi
   docker buildx build --platform "$PLATFORM" \
     --provenance=false --sbom=false \
     --output "type=image,name=$IMAGE,push=true,oci-mediatypes=true$INSECURE" \
@@ -309,58 +372,7 @@ buildx_push() {
     >>"$LOG" 2>&1
 }
 
-if [ "$VERIFY_ONLY" -eq 0 ]; then
-# --- build: one platform, one plain manifest, no attestations ---
-PLATFORM="${PROOF_IMAGE_PLATFORM:-linux/amd64}"
-ensure_docker || fail build -
-if docker buildx version >>"$LOG" 2>&1; then
-  PUSHED=0
-  if [ "$SCHEME" = "http" ] && CRANE="$(find_crane)"; then
-    # Primary http route: build OCI layout locally (docker
-    # never talks to the registry), crane pushes over plain
-    # HTTP. crane wants an unpacked layout directory, not
-    # the tar. OCI media types stay pinned end to end.
-    OCI_TAR="$(mktemp -u).oci.tar"
-    LAYOUT="$(mktemp -d)"
-    if docker buildx build --platform "$PLATFORM" \
-        --provenance=false --sbom=false \
-        --output "type=oci,dest=$OCI_TAR,oci-mediatypes=true" \
-        -f examples/Dockerfile.guest-host-proof . \
-        >>"$LOG" 2>&1 \
-        && tar -xf "$OCI_TAR" -C "$LAYOUT" >>"$LOG" 2>&1; then
-      if "$CRANE" push --insecure --platform "$PLATFORM" "$LAYOUT" "$IMAGE" \
-          >>"$LOG" 2>&1; then
-        PUSHED=1
-        echo "pushed via crane --insecure --platform $PLATFORM (http registry, single manifest not index)" >>"$LOG"
-      else
-        echo "crane push --insecure failed; daemon-config fallback" >>"$LOG"
-      fi
-    else
-      echo "oci layout build failed; daemon-config fallback" >>"$LOG"
-    fi
-    rm -rf "$LAYOUT" "$OCI_TAR"
-  fi
-  if [ "$PUSHED" -eq 0 ]; then
-    # https registry, or http without a working crane: make
-    # docker itself speak HTTP to this exact registry first.
-    if [ "$SCHEME" = "http" ]; then
-      ensure_insecure_registry || fail insecure-registry -
-    fi
-    buildx_push || fail build-push -
-  fi
-else
-  docker build -f examples/Dockerfile.guest-host-proof \
-    -t "$IMAGE" . >>"$LOG" 2>&1 || fail build -
-  docker image inspect "$IMAGE" >>"$LOG" 2>&1 || fail inspect -
-  if [ "$SCHEME" = "http" ]; then
-    ensure_insecure_registry || fail insecure-registry -
-  fi
-  docker push "$IMAGE" >>"$LOG" 2>&1 || fail push -
-fi
-fi
-
-# --- verify the registry serves THIS tag manifest + blobs ---
-
+# --- verify helpers (also the local-registry preflight) ---
 ACCEPT="application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json"
 
 # curl with optional registry auth via config on stdin, so the
@@ -370,19 +382,106 @@ registry_get() {
   # prints HTTP code
   RANGE_ARGS=""
   [ -n "${4:-}" ] && RANGE_ARGS="-H Range:$4"
+  # Verify speaks to the registry itself (noproxy), and TLS
+  # verification is strict unless the operator explicitly
+  # declared a self-signed registry insecure.
+  INSECURE_ARGS=""
+  [ "${PROOF_REGISTRY_INSECURE:-0}" = "1" ] && INSECURE_ARGS="-k"
   if [ -n "${PROOF_REGISTRY_USERNAME:-}" ]; then
     # Escape for curl config syntax; a quote/backslash/newline in
     # a credential must not become extra curl options.
     esc_user="$(printf '%s' "$PROOF_REGISTRY_USERNAME" | tr -d '\n\r' | sed 's/\\/\\\\/g; s/"/\\"/g')"
     esc_pass="$(printf '%s' "${PROOF_REGISTRY_PASSWORD:-}" | tr -d '\n\r' | sed 's/\\/\\\\/g; s/"/\\"/g')"
     printf 'user = "%s:%s"\n' "$esc_user" "$esc_pass" | \
-      curl -sS -K - -H "Accept: $ACCEPT" $RANGE_ARGS \
+      curl -sS -K - --noproxy "$HOST" $INSECURE_ARGS -H "Accept: $ACCEPT" $RANGE_ARGS \
         -o "$2" -D "$3" -w '%{http_code}' "$1" 2>>"$LOG"
   else
-    curl -sS -H "Accept: $ACCEPT" $RANGE_ARGS \
+    curl -sS --noproxy "$HOST" $INSECURE_ARGS -H "Accept: $ACCEPT" $RANGE_ARGS \
       -o "$2" -D "$3" -w '%{http_code}' "$1" 2>>"$LOG"
   fi
 }
+
+if [ "$VERIFY_ONLY" -eq 0 ]; then
+# --- build: one platform, one plain manifest, no attestations ---
+# Local (http) registry preflight before the expensive build:
+# a registry that is not answering /v2/ here will not accept
+# the push either, and building first only hid that for the
+# length of a build. 401/403 still proves a registry answers.
+if [ "$SCHEME" = "http" ] && [ "${PROOF_REGISTRY_PREFLIGHT:-1}" != "0" ]; then
+  PF_BODY="$(mktemp)"; PF_HEADERS="$(mktemp)"
+  PF_CODE="$(registry_get "$SCHEME://$REGISTRY/v2/" "$PF_BODY" "$PF_HEADERS")" || PF_CODE="000"
+  rm -f "$PF_BODY" "$PF_HEADERS"
+  case "$PF_CODE" in
+    # Only unreachable/proxy-dead fails preflight; any HTTP
+    # answer (200/401/403/404) proves a listener and the
+    # push/verify stages classify the rest precisely.
+    000|502|503|504) fail registry-preflight "$PF_CODE" ;;
+    *) ;;
+  esac
+fi
+ensure_docker || fail build -
+if docker buildx version >>"$LOG" 2>&1; then
+  PUSHED=0
+  CRANE_ROUTE=0
+  if [ "$SCHEME" = "http" ] || [ "${PROOF_REGISTRY_INSECURE:-0}" = "1" ]; then
+    CRANE_ROUTE=1
+  fi
+  if [ "$CRANE_ROUTE" -eq 1 ] && CRANE="$(find_crane)"; then
+    # Primary http/insecure route: build OCI layout locally
+    # (docker never talks to the registry), crane pushes
+    # --insecure. crane wants an unpacked layout directory,
+    # not the tar. OCI media types stay pinned end to end.
+    OCI_TAR="$(mktemp -u).oci.tar"
+    LAYOUT="$(mktemp -d)"
+    if docker buildx build --platform "$PLATFORM" \
+        --provenance=false --sbom=false \
+        --output "type=oci,dest=$OCI_TAR,oci-mediatypes=true" \
+        -f examples/Dockerfile.guest-host-proof . \
+        >>"$LOG" 2>&1 \
+        && tar -xf "$OCI_TAR" -C "$LAYOUT" >>"$LOG" 2>&1; then
+      # Log offset: only this push's output may trigger the
+      # daemon-config fallback, and only for a TLS-shape
+      # failure. The old any-failure fallback restarted
+      # docker and rewrote daemon.json for auth/no-space/
+      # network failures it could never fix, masking them.
+      PUSH_OFFSET="$(wc -c <"$LOG" | tr -d ' ')"
+      if "$CRANE" push --insecure --platform "$PLATFORM" "$LAYOUT" "$IMAGE" \
+          >>"$LOG" 2>&1; then
+        PUSHED=1
+        echo "pushed via crane --insecure --platform $PLATFORM (single manifest not index)" >>"$LOG"
+      elif tail -c "+$((PUSH_OFFSET + 1))" "$LOG" 2>/dev/null | grep -qiE 'server gave HTTP response to HTTPS client|first record does not look like a TLS handshake|tls: first record|http: server gave HTTP'; then
+        echo "crane push TLS-shape failure; daemon-config fallback" >>"$LOG"
+      else
+        rm -rf "$LAYOUT" "$OCI_TAR"
+        fail crane-push -
+      fi
+    else
+      rm -rf "$LAYOUT" "$OCI_TAR"
+      fail build -
+    fi
+    rm -rf "$LAYOUT" "$OCI_TAR"
+  fi
+  if [ "$PUSHED" -eq 0 ]; then
+    # https registry, or http/insecure without a working
+    # crane (or a TLS-shape crane failure): make docker
+    # itself speak to this exact registry first.
+    if [ "$SCHEME" = "http" ] || [ "${PROOF_REGISTRY_INSECURE:-0}" = "1" ]; then
+      ensure_insecure_registry || fail insecure-registry -
+    fi
+    buildx_push || fail build-push -
+  fi
+else
+  docker build -f examples/Dockerfile.guest-host-proof \
+    -t "$IMAGE" . >>"$LOG" 2>&1 || fail build -
+  docker image inspect "$IMAGE" >>"$LOG" 2>&1 || fail inspect -
+  if [ "$SCHEME" = "http" ] || [ "${PROOF_REGISTRY_INSECURE:-0}" = "1" ]; then
+    ensure_insecure_registry || fail insecure-registry -
+  fi
+  docker push "$IMAGE" >>"$LOG" 2>&1 || fail push -
+fi
+fi
+
+# --- verify the registry serves THIS tag manifest + blobs ---
 
 TMPDIR_WORK="$(mktemp -d)" || fail tmp -
 trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
@@ -437,7 +536,7 @@ command -v python3 >/dev/null 2>&1 || fail manifest-parse -
 parse_manifest() {
   # $1 file, $2 expected digest; prints blob digests, or
   # CHILD <digest> for an index, or exits with a class code.
-  python3 - "$1" "$2" "${PROOF_IMAGE_PLATFORM:-linux/amd64}" <<'PYEOF'
+  python3 - "$1" "$2" "$PLATFORM" <<'PYEOF'
 import hashlib, json, re, sys
 path, digest, platform = sys.argv[1], sys.argv[2], sys.argv[3]
 raw = open(path, "rb").read()
@@ -541,7 +640,7 @@ for blob in $BLOBS; do
       "$TMPDIR_WORK/config.json" "$TMPDIR_WORK/blob.headers")" || CODE="000"
     case "$CODE" in 200|206) ;; *) fail blob "${CODE:-000}" ;; esac
     python3 - "$TMPDIR_WORK/config.json" \
-        "${PROOF_IMAGE_PLATFORM:-linux/amd64}" <<'PYEOF' || fail config-platform -
+        "$PLATFORM" <<'PYEOF' || fail config-platform -
 import json, sys
 try:
     c = json.load(open(sys.argv[1]))

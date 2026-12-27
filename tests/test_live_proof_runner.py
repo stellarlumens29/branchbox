@@ -180,6 +180,16 @@ class PersistentBinaryTests(unittest.TestCase):
 
 
 class RegistryTests(unittest.TestCase):
+    def setUp(self):
+        # Fake starts use the nested-guest address, which is
+        # not local to the test host: stub the bind preflight
+        # (its real behaviour is pinned in FiveDoorsTests).
+        self._preflight = runner_mod._registry_local_preflight
+        runner_mod._registry_local_preflight = lambda cfg: None
+
+    def tearDown(self):
+        runner_mod._registry_local_preflight = self._preflight
+
     def test_starts_crane_with_persistent_disk(self):
         with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
             cfg = cfg_in(tmp)
@@ -702,18 +712,23 @@ class ClusterTomlTests(unittest.TestCase):
         self.assertIn('at = "10.99.0.10"', rendered)
         self.assertNotIn('at = "10.64.0.10"', rendered)
 
-    def test_duplicate_host_at_refused(self):
+    def test_duplicate_host_at_moves_iteratively(self):
+        # .10 taken by another host service: whois iterates
+        # to the next free overlay address instead of
+        # refusing the whole converge.
         dup = CLUSTER + (
             '\n[[cluster.host_services]]\n'
             'name = "metadata"\nat = "10.64.0.10"\n'
             'image = "example.com/meta:1"\n')
-        with self.assertRaisesRegex(RuntimeError, "toml-invalid"):
-            runner_mod.render_cluster_toml(
-                dup, "10.0.2.15:5000/branchbox-proof:8")
+        rendered = runner_mod.render_cluster_toml(
+            dup, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn('name = "metadata"', rendered)
+        self.assertIn('at = "10.64.0.11"', rendered)
 
 
 class RunAllTests(unittest.TestCase):
-    def _run(self, tmp, *, ebpf_confirm=True, fail_leg=None):
+    def _run(self, tmp, *, ebpf_confirm=True, fail_leg=None,
+             registry_external=False):
         cfg = cfg_in(tmp, ebpf_confirm=ebpf_confirm)
         toml = pathlib.Path(tmp) / "cluster.toml"
         toml.write_text(CLUSTER)
@@ -782,9 +797,10 @@ class RunAllTests(unittest.TestCase):
         lines = []
         original = runner_mod._pid_is_registry
         original_disk = runner_mod._pid_is_our_disk_daemon
-        runner_mod._pid_is_registry = lambda pid, cfg: True
+        runner_mod._pid_is_registry = \
+            lambda pid, cfg: not registry_external
         runner_mod._pid_is_our_disk_daemon = \
-            lambda pid, cfg: True
+            lambda pid, cfg: not registry_external
         alive = {os.getpid(): True}
 
         def fake_killer(pid, sig):
@@ -1094,13 +1110,22 @@ class DiscoveryAndReasonTests(unittest.TestCase):
                 def poll(self):
                     return 1
 
+            def dead_popen(*a, **kw):
+                # This daemon's own exit line, after the
+                # pre-existing log content (log offset).
+                with open(cfg.state / "logs" / "registry.log",
+                          "a") as fh:
+                    fh.write("bind: address already in use\n")
+                return DeadProc()
+
             with self.assertRaises(RuntimeError) as caught:
                 runner_mod.ensure_registry(
                     cfg, cfg.state / "bin" / "crane",
                     opener=lambda url, timeout: (_ for _ in ())
                     .throw(OSError("down")),
-                    popen=lambda *a, **kw: DeadProc(),
-                    sleep=lambda s: None, wait_seconds=1)
+                    popen=dead_popen,
+                    sleep=lambda s: None, wait_seconds=1,
+                    preflight=lambda cfg: None)
             self.assertEqual(
                 runner_mod.classify_reason(caught.exception),
                 "registry-address-in-use")
@@ -1373,3 +1398,443 @@ class LeakedAssetsSweepTests(unittest.TestCase):
         counts = mod.sweep(client, passes=1)
         self.assertFalse(counts["passed"])
         self.assertEqual(counts["reason"], "unavailable")
+
+
+class FiveDoorsTests(unittest.TestCase):
+    """27 Dec tambal: registry preflight/log-offset/poll/clean,
+    skip-image, push fallback/TLS/platform/noproxy,
+    dockerignore, config slug, toml wrap, host iteration,
+    IPv6 classify/support."""
+
+    def _cfg(self, tmp, **kw):
+        return cfg_in(tmp, **kw)
+
+    def test_ipv6_registry_supported_and_classified(self):
+        cfg = runner_mod.Config(
+            registry="[fd00::15]:5000",
+            state=pathlib.Path.home() / "state")
+        runner_mod.validate_config(cfg)
+        self.assertEqual(cfg.registry_address, "[fd00::15]:5000")
+        self.assertEqual(cfg.image,
+                         "[fd00::15]:5000/branchbox-proof:8")
+        urls = []
+
+        def opener(url, timeout):
+            urls.append(url)
+            return _Healthy()
+
+        self.assertTrue(runner_mod.registry_healthy(
+            "[fd00::15]", opener))
+        self.assertEqual(
+            urls[0], "http://[fd00::15]:5000/v2/")
+        for registry, token in (
+                ("[::1]:5000", "registry-loopback"),
+                ("[::]:5000", "registry-unspecified"),
+                ("[fe80::1]:5000", "registry-link-local"),
+                ("fd00::15", "registry-ipv6-brackets"),
+                ("127.0.0.1:5000", "registry-loopback"),
+                ("0.0.0.0:5000", "registry-unspecified")):
+            with self.assertRaisesRegex(ValueError, token,
+                                        msg=registry):
+                runner_mod.validate_config(runner_mod.Config(
+                    registry=registry,
+                    state=pathlib.Path.home() / "state"))
+
+    def test_config_slug_never_echoes_token(self):
+        import contextlib
+        import io as _io
+        out = _io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = runner_mod.main(
+                ["--registry",
+                 "https://user:SECRETTOKENVALUE@host:5000"])
+        self.assertEqual(code, 2)
+        self.assertNotIn("SECRETTOKENVALUE", out.getvalue())
+        self.assertIn("reason=config:registry-invalid",
+                      out.getvalue())
+        # Generic "invalid" is not a TOML failure.
+        self.assertEqual(
+            runner_mod.classify_reason(
+                RuntimeError("invalid platform linux/ppc")),
+            "failed")
+        self.assertEqual(
+            runner_mod.classify_reason(
+                RuntimeError("toml parse blew up")),
+            "toml-invalid")
+
+    def test_registry_local_preflight_classified(self):
+        import errno as _errno
+
+        class Sock:
+            def __init__(self, err):
+                self.err = err
+
+            def bind(self, addr):
+                if self.err:
+                    raise OSError(self.err, "bind failed")
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = self._cfg(tmp)
+            for err, token in (
+                    (_errno.EADDRNOTAVAIL, "registry-not-local"),
+                    (_errno.EADDRINUSE,
+                     "registry-address-in-use"),
+                    (_errno.EACCES,
+                     "registry-permission-denied")):
+                with self.assertRaisesRegex(
+                        RuntimeError, token):
+                    runner_mod._registry_local_preflight(
+                        cfg, binder=lambda fam, typ, e=err:
+                        Sock(e))
+            # Local bind passes; hostname is left to crane.
+            runner_mod._registry_local_preflight(
+                cfg, binder=lambda fam, typ: Sock(None))
+            cfg2 = self._cfg(
+                tmp, registry="registry.example.com:5000")
+            runner_mod._registry_local_preflight(
+                cfg2, binder=lambda fam, typ: self.fail(
+                    "hostname bind-checked"))
+
+    def _dead_registry(self, tmp, stale, fresh):
+        cfg = self._cfg(tmp)
+        (cfg.state / "logs" / "registry.log").write_text(stale)
+
+        class DeadProc:
+            pid = 4244
+
+            def poll(self):
+                return 1
+
+        def popen(*a, **kw):
+            with open(cfg.state / "logs" / "registry.log",
+                      "a") as fh:
+                fh.write(fresh)
+            return DeadProc()
+
+        calls = {"n": 0}
+
+        def opener(url, timeout):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("down before start")
+            return _Healthy()
+
+        with self.assertRaises(RuntimeError) as caught:
+            runner_mod.ensure_registry(
+                cfg, cfg.state / "bin" / "crane",
+                opener=opener,
+                popen=popen, sleep=lambda s: None,
+                wait_seconds=1, preflight=lambda cfg: None)
+        return str(caught.exception)
+
+    def test_log_offset_and_poll_before_health(self):
+        # Stale log must not misname this daemon's exit, and
+        # a dead daemon is never "started" because health
+        # answered (poll before health).
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            msg = self._dead_registry(
+                tmp, "permission denied\n" * 50,
+                "bind: address already in use\n")
+            self.assertIn("registry-address-in-use", msg)
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            msg = self._dead_registry(
+                tmp, "address already in use\n" * 50,
+                "listen: permission denied\n")
+            self.assertIn("registry-permission-denied", msg)
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            msg = self._dead_registry(
+                tmp, "", "cannot assign requested address\n")
+            self.assertIn("registry-not-local", msg)
+
+    def test_unhealthy_wide_bound_ours_cleaned(self):
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = self._cfg(tmp)
+            (cfg.state / "registry.pid").write_text("1111")
+            alive = {1111: True}
+            killed = []
+            started = {}
+
+            class FakeProc:
+                pid = 4242
+
+                def poll(self):
+                    return None
+
+            def opener(url, timeout):
+                if "argv" not in started:
+                    raise OSError("silent")
+                return _Healthy()
+
+            original = runner_mod._pid_is_our_disk_daemon
+            runner_mod._pid_is_our_disk_daemon = \
+                lambda pid, cfg: pid == 1111
+            try:
+                state = runner_mod.ensure_registry(
+                    cfg, cfg.state / "bin" / "crane",
+                    opener=opener,
+                    popen=lambda argv, **kw: (
+                        started.__setitem__("argv", argv),
+                        FakeProc())[1],
+                    sleep=lambda s: None,
+                    pid_checker=lambda pid, cfg: False,
+                    killer=lambda pid, sig: (
+                        killed.append(pid),
+                        alive.__setitem__(pid, False)),
+                    pid_alive=lambda pid: alive.get(pid, False),
+                    preflight=lambda cfg: None)
+            finally:
+                runner_mod._pid_is_our_disk_daemon = original
+            self.assertEqual(state, "restarted")
+            self.assertEqual(killed, [1111])
+            self.assertIn("10.0.2.15:5000", started["argv"])
+
+    def test_skip_image_when_registry_failed(self):
+        run_all = RunAllTests()
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            _, code, lines, seen = run_all._run(
+                tmp, registry_external=True)
+            self.assertEqual(code, 1)
+            self.assertIn("state=failed", lines[0])
+            self.assertIn("stage=skipped", lines[1])
+            self.assertIn("reason=registry-failed", lines[1])
+            self.assertIn("up=skipped", lines[2])
+            self.assertFalse(any(
+                "push_proof_image" in " ".join(
+                    str(p) for p in argv)
+                for argv, _ in seen))
+            self.assertIn("registry=false", lines[-1])
+            self.assertIn("image=false", lines[-1])
+            # Independent legs still ran.
+            self.assertIn("guest_host=true", lines[-1])
+
+    def test_toml_wrap_wrong_types_and_backup_fallback(self):
+        wrong = ('[cluster]\nname = "nested"\n'
+                 'control = "not-a-list"\n'
+                 '[[worker]]\nname = "worker-0"\n')
+        with self.assertRaisesRegex(RuntimeError,
+                                    "toml-invalid"):
+            runner_mod.render_cluster_toml(
+                wrong, "10.0.2.15:5000/branchbox-proof:8")
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = self._cfg(tmp)
+            toml = pathlib.Path(tmp) / "cluster.toml"
+            toml.write_text(wrong)
+            cfg.cluster_toml = toml
+            (cfg.state / "cluster.toml.bak").write_text(CLUSTER)
+            runner_mod.apply_cluster_toml(
+                cfg, "10.0.2.15:5000/branchbox-proof@sha256:"
+                + "a" * 64)
+            self.assertIn("branchbox-proof@sha256:",
+                          toml.read_text())
+
+    def test_host_address_iterative_small_and_ipv6(self):
+        small = CLUSTER.replace(
+            'name = "nested"',
+            'name = "nested"\naddresses = "10.99.0.0/30"')
+        small = small.replace('at = "10.64.0.10"',
+                              'at = "10.99.0.1"')
+        # branchbox-whois block is dropped/re-rendered; the
+        # kept metrics service has no at, so .1 is free here.
+        rendered = runner_mod.render_cluster_toml(
+            small, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn('at = "10.99.0.1"', rendered)
+        base = {"cluster": {
+            "addresses": "fd00::/120",
+            "host_services": [{"name": "meta",
+                               "at": "fd00::a"}]}}
+        self.assertEqual(
+            runner_mod._host_service_address(base), "fd00::b")
+        base = {"cluster": {
+            "addresses": "10.99.0.0/30",
+            "host_services": [{"name": "a", "at": "10.99.0.1"},
+                              {"name": "b",
+                               "at": "10.99.0.2"}]}}
+        with self.assertRaisesRegex(RuntimeError,
+                                    "toml-invalid"):
+            runner_mod._host_service_address(base)
+
+    def test_dockerignore_excludes_operator_state(self):
+        ignore = (ROOT / ".dockerignore").read_text()
+        for pattern in (".git", ".virtax-state", "cluster.toml",
+                        "*.env", "*token*", "*secret*",
+                        "*api-key*"):
+            self.assertIn(pattern, ignore)
+        lines = [line.strip() for line in ignore.splitlines()
+                 if line.strip() and not line.startswith("#")]
+        self.assertNotIn("src", lines)
+        self.assertNotIn("examples", lines)
+
+    def _push_harness(self, tmp, *, crane_fail="", uname="x86_64",
+                      arch="amd64"):
+        bindir = pathlib.Path(tmp) / "bin"
+        bindir.mkdir(exist_ok=True)
+        log = pathlib.Path(tmp) / "fake.log"
+        docker = bindir / "docker"
+        docker.write_text(
+            "#!/bin/sh\n"
+            'echo "docker $*" >>"$FAKE_LOG"\n'
+            'for arg in "$@"; do case "$arg" in\n'
+            '  *type=oci,dest=*) dest="${arg#*dest=}"; '
+            'dest="${dest%%,*}"; tar -cf "$dest" -T /dev/null ;;\n'
+            "esac; done\nexit 0\n")
+        crane = bindir / "crane"
+        crane.write_text(
+            "#!/bin/sh\n"
+            'echo "crane $*" >>"$FAKE_LOG"\n'
+            'if [ -n "$FAKE_CRANE_FAIL" ]; then '
+            'echo "$FAKE_CRANE_FAIL" >&2; exit 1; fi\n'
+            "exit 0\n")
+        (bindir / "crane.sha256").write_text(
+            hashlib.sha256(crane.read_bytes()).hexdigest()
+            + "\n")
+        uname_bin = bindir / "uname"
+        uname_bin.write_text(
+            "#!/bin/sh\n"
+            f'echo "{uname}"\n')
+        curl = bindir / "curl"
+        curl.write_text(
+            "#!/bin/sh\n"
+            'echo "curl $*" >>"$FAKE_LOG"\n'
+            "body= headers= url=\n"
+            "while [ $# -gt 0 ]; do case \"$1\" in\n"
+            "  -o) body=$2; shift 2 ;;\n"
+            "  -D) headers=$2; shift 2 ;;\n"
+            "  -w|-H|--noproxy) shift 2 ;;\n"
+            "  -K) cat >/dev/null; shift 2 ;;\n"
+            "  *) url=$1; shift ;;\n"
+            "esac; done\n"
+            'case "$url" in\n'
+            "  */v2/) printf '{}' >\"$body\"; "
+            "printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' >\"$headers\"; "
+            "printf '200' ;;\n"
+            "  */tags/list) printf '{\"tags\":[\"8\"]}' "
+            ">\"$body\"; printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' "
+            ">\"$headers\"; printf '200' ;;\n"
+            "  */blobs/sha256:bbbb*) printf "
+            "'{\"os\":\"linux\",\"architecture\":\""
+            + arch + "\"}' >\"$body\"; "
+            "printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' >\"$headers\"; "
+            "printf '200' ;;\n"
+            "  */blobs/*) printf 'x' >\"$body\"; "
+            "printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' >\"$headers\"; "
+            "printf '200' ;;\n"
+            "  *) printf '%s' '{\"schemaVersion\":2,"
+            "\"mediaType\":\"application/vnd.oci.image."
+            "manifest.v1+json\",\"config\":{\"mediaType\":"
+            "\"application/vnd.oci.image.config.v1+json\","
+            "\"digest\":\"sha256:" + "b" * 64 + "\",\"size\":42},"
+            "\"layers\":[{\"mediaType\":\"application/vnd.oci."
+            "image.layer.v1.tar+gzip\",\"digest\":\"sha256:"
+            + "c" * 64 + "\",\"size\":123}]}' >\"$body\"; "
+            "printf 'HTTP/1.1 200 OK\\r\\n"
+            "Docker-Content-Digest: sha256:"
+            "2baa7be591cbb927c69a065c3bf691befdbf3867aa1194070"
+            "ea096a50df65ea0\\r\\n\\r\\n' >\"$headers\"; "
+            "printf '200' ;;\n"
+            "esac\n")
+        for tool in (docker, crane, uname_bin, curl):
+            tool.chmod(0o755)
+        env = dict(os.environ)
+        env["PATH"] = f"{bindir}:{env['PATH']}"
+        env["FAKE_LOG"] = str(log)
+        env["FAKE_CRANE_FAIL"] = crane_fail
+        env["PROOF_CRANE"] = str(crane)
+        env["PROOF_PUSH_LOG"] = str(
+            pathlib.Path(tmp) / "push.log")
+        env["PROOF_DOCKER_DAEMON_JSON"] = str(
+            pathlib.Path(tmp) / "daemon.json")
+        env["PROOF_MANIFEST_ATTEMPTS"] = "1"
+        env.pop("PROOF_IMAGE_PLATFORM", None)
+        env["http_proxy"] = "http://proxy.invalid:3128"
+        env["https_proxy"] = "http://proxy.invalid:3128"
+        return env, log
+
+    def _run_push(self, tmp, env, *args):
+        return subprocess.run(
+            ["sh", str(ROOT / "examples" /
+                       "push_proof_image.sh"), *args],
+            capture_output=True, text=True, env=env, cwd=tmp,
+            timeout=60)
+
+    def test_push_crane_non_tls_failure_no_daemon_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = self._push_harness(
+                tmp, crane_fail="unauthorized: auth required")
+            run = self._run_push(
+                tmp, env, "10.0.2.15:5000/branchbox-proof:8")
+            self.assertEqual(run.returncode, 1, run.stdout)
+            self.assertIn("stage=crane-push", run.stdout)
+            self.assertFalse(
+                (pathlib.Path(tmp) / "daemon.json").exists())
+            text = log.read_text()
+            self.assertIn("crane push --insecure", text)
+            self.assertNotIn("push=true", text)
+            # Local preflight + noproxy verify shape.
+            self.assertIn("--noproxy 10.0.2.15", text)
+            self.assertIn("http://10.0.2.15:5000/v2/", text)
+
+    def test_push_platform_from_uname_and_ipv6_verify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = self._push_harness(
+                tmp, uname="aarch64", arch="arm64")
+            run = self._run_push(
+                tmp, env, "--verify-only",
+                "[fd00::15]:5000/branchbox-proof:8")
+            self.assertEqual(run.returncode, 0,
+                             run.stdout + run.stderr)
+            self.assertIn("manifest=ok", run.stdout)
+            text = log.read_text()
+            self.assertIn("--noproxy fd00::15", text)
+            self.assertIn(
+                "http://[fd00::15]:5000/v2/branchbox-proof/"
+                "manifests/8", text)
+            # Strict TLS by default: no -k on verify curls.
+            self.assertNotIn("curl -sS --noproxy fd00::15 -k",
+                             text)
+
+    def test_push_script_static_doors(self):
+        script = (ROOT / "examples" /
+                  "push_proof_image.sh").read_text()
+        for needle in ("uname -m", "linux/arm64", "NO_PROXY",
+                       "--noproxy", "registry-preflight",
+                       "PROOF_REGISTRY_INSECURE",
+                       "PUSH_OFFSET", "stage=crane-push"
+                       if False else "fail crane-push"):
+            self.assertIn(needle, script)
+
+    def test_push_tls_failure_falls_back_and_insecure_verify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = self._push_harness(
+                tmp,
+                crane_fail="http: server gave HTTP response "
+                           "to HTTPS client")
+            run = self._run_push(
+                tmp, env, "10.0.2.15:5000/branchbox-proof:8")
+            self.assertEqual(run.returncode, 0,
+                             run.stdout + run.stderr)
+            self.assertIn("manifest=ok", run.stdout)
+            text = log.read_text()
+            self.assertIn("push=true", text)
+            self.assertIn("registry.insecure=true", text)
+            self.assertTrue(
+                (pathlib.Path(tmp) / "daemon.json").exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = self._push_harness(tmp)
+            env["PROOF_REGISTRY_INSECURE"] = "1"
+            run = self._run_push(
+                tmp, env, "--verify-only",
+                "registry.example.com/branchbox-proof:8")
+            self.assertEqual(run.returncode, 0,
+                             run.stdout + run.stderr)
+            self.assertIn("--noproxy registry.example.com -k",
+                          log.read_text())

@@ -62,14 +62,18 @@ class FakePgBox:
         self.rows = {"mch_source": {}, "mch_branch": {}}
         self.discarded = []
         self.removed_points = []
+        self.timeouts = {"sandbox": [], "checkpoint": [],
+                         "fork": [], "exec": [], "discard": []}
         outer = self
 
         class MachineApi:
             def exec(self, machine, command, timeout=None):
+                outer.timeouts["exec"].append(timeout)
                 return outer._exec(machine.id, command[-1])
 
         class PointApi:
-            def remove(self, point):
+            def remove(self, point, timeout=None):
+                outer.timeouts["discard"].append(timeout)
                 if not outer.cleanup_ok:
                     raise RuntimeError("point remove failed")
                 outer.removed_points.append(point.id)
@@ -85,20 +89,25 @@ class FakePgBox:
 
     def sandbox(self, image, **kw):
         assert kw["egress"] == "off"
+        self.timeouts["sandbox"].append(kw.get("create_timeout"))
         return FakeMachine("mch_source")
 
-    def checkpoint(self, machine, name=None):
+    def checkpoint(self, machine, name=None, timeout=None):
+        self.timeouts["checkpoint"].append(timeout)
         self.rows["mch_branch"] = dict(self.rows["mch_source"])
         return FakeMachine("pnt_pg")
 
     def fork(self, point, count, **kw):
         assert kw["egress"] == "off"
+        self.timeouts["fork"].append(kw.get("create_timeout"))
         return [FakeBranch()]
 
-    def discard(self, branch, force=False):
+    def discard(self, branch, force=False, timeout=None):
+        self.timeouts["discard"].append(timeout)
         self.discarded.append(branch.name)
 
-    def discard_sandbox(self, machine):
+    def discard_sandbox(self, machine, timeout=None):
+        self.timeouts["discard"].append(timeout)
         self.discarded.append(machine.id)
 
     def _exec(self, machine_id, script):
@@ -136,13 +145,19 @@ class FakeClock:
 
 
 def run_pg(box, env=None):
+    code, lines, _clock = run_pg_clock(box, env)
+    return code, lines
+
+
+def run_pg_clock(box, env=None):
     clock = FakeClock()
+    box.clock = clock
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         code = pg.run_proof(box, env=env or {},
                             now=clock.now, sleep=clock.sleep)
     lines = [line for line in out.getvalue().splitlines() if line]
-    return code, lines
+    return code, lines, clock
 
 
 class PostgresForkProofTests(unittest.TestCase):
@@ -777,3 +792,234 @@ class MachineCreateExactReasonRegressionTests(unittest.TestCase):
                                 "failed_legs": ["detached"]})
         self.assertIn("reason=detach:show:permission-denied",
                       line)
+
+
+class TcFilterTypeAndExactBoolRegressionTests(unittest.TestCase):
+    """tc del needs the explicit bpf type matching the add, and
+    _filter_present must be an exact bool: pref-only show output
+    returned a re.Match, failing the is-True leg and crashing
+    the proof JSON."""
+
+    def test_filter_present_exact_bool(self):
+        self.assertIs(ebpf._filter_present(
+            "filter protocol all pref 49151 bpf chain 0"), True)
+        self.assertIs(ebpf._filter_present(
+            "filter bpf handle 0xbb01"), True)
+        self.assertIs(ebpf._filter_present(
+            "filter bpf branchbox_egress"), True)
+        self.assertIs(ebpf._filter_present(
+            "filter protocol all pref 100 bpf chain 0"), False)
+        self.assertIs(ebpf._filter_present(""), False)
+        self.assertIs(ebpf._filter_present(None), False)
+
+    def test_pref_only_show_passes_and_del_names_bpf_type(self):
+        class PrefOnlyRunner(FakeRunner):
+            def __call__(self, argv, **kw):
+                if argv[:3] == ["tc", "filter", "show"]:
+                    self.calls.append(argv)
+                    return FakeDone(
+                        0, "filter protocol all pref 49151 "
+                        "bpf chain 0 handle 0x1"
+                        if self.attached else "")
+                return super().__call__(argv, **kw)
+
+        code, lines, runner = run_ebpf(runner=PrefOnlyRunner())
+        self.assertEqual(code, 0, lines)
+        result = json.loads(lines[1].split(" ", 1)[1])
+        self.assertIs(result["filter_visible"], True)
+        self.assertIs(result["detached"], True)
+        self.assertIs(result["cleanup"], True)
+        adds = [c for c in runner.calls
+                if c[:3] == ["tc", "filter", "add"]]
+        dels = [c for c in runner.calls
+                if c[:3] == ["tc", "filter", "del"]]
+        self.assertEqual(len(adds), 1)
+        self.assertIn("bpf", adds[0])
+        self.assertEqual(dels, [[
+            "tc", "filter", "del", "dev", "eth0", "egress",
+            "pref", ebpf.FILTER_PREF, "handle",
+            ebpf.FILTER_HANDLE, "bpf"]])
+
+    def test_guest_config_slug_not_redacted(self):
+        # Config ValueErrors slugify to a 40+ char hyphen-joined
+        # token; re-sanitizing ate it as an opaque long token and
+        # the short line read config:valueerror:-redacted.
+        gh = load("guest_host_live_slot")
+        try:
+            gh.proof_settings({"BRANCHBOX_PROOF_TIMEOUT": "abc"})
+            self.fail("config must refuse")
+        except ValueError as error:
+            reason = gh.startup_reason("config", error)
+        self.assertIn("branchbox_proof_timeout", reason)
+        self.assertNotIn("redacted", reason)
+        line = gh.short_result(
+            {"failed_legs": ["config"], "guest_reason": reason,
+             "cleanup": True})
+        self.assertIn("branchbox_proof_timeout", line)
+        self.assertNotIn("redacted", line)
+        # Idempotent, but opaque runs / secret keywords still die.
+        self.assertEqual(gh.sanitize_token(reason), reason)
+        self.assertNotIn("a" * 64,
+                         gh.sanitize_token("x:" + "a" * 64))
+        self.assertNotIn(
+            "supersecretvalue123",
+            gh.sanitize_token("token-supersecretvalue123"))
+
+
+class DeadlinePropagationTests(unittest.TestCase):
+    """Overall deadline shared by every stage: reserves for
+    checkpoint/fork/branch/evidence/cleanup, timeouts clamped
+    to stage boundaries, source-ready cannot consume all."""
+
+    # overall=60: cleanup reserve 6 (work_by=54), evidence
+    # 4.8, branch 18, mid 7.2 -> source budget 54-7.2-18-4.8
+    # = 24.0 even when ready_timeout asks for 300.
+    ENV = {"BRANCHBOX_PG_TIMEOUT": "60",
+           "BRANCHBOX_PG_READY_TIMEOUT": "300"}
+
+    def test_timeouts_propagated_and_clamped(self):
+        box = FakePgBox()
+        code, lines, clock = run_pg_clock(box, env=self.ENV)
+        self.assertEqual(code, 0, lines)
+        # Sandbox create: 70% of the 24s source share, not the
+        # 300s client default.
+        self.assertEqual(len(box.timeouts["sandbox"]), 1)
+        self.assertAlmostEqual(box.timeouts["sandbox"][0], 16.8)
+        # Checkpoint leaves fork reserve (4.8): boundary
+        # 54-18-4.8-4.8 = 26.4; fork boundary 54-18-4.8=31.2.
+        self.assertAlmostEqual(box.timeouts["checkpoint"][0], 26.4)
+        self.assertAlmostEqual(box.timeouts["fork"][0], 31.2)
+        # Every exec clamped to the work boundary (54), cap 60.
+        self.assertTrue(box.timeouts["exec"])
+        self.assertTrue(all(0 < t <= 54
+                            for t in box.timeouts["exec"]))
+        # Cleanup timeouts clamped to fair slices of the time
+        # left to the overall deadline, unused slice rolling
+        # forward (work finished at t=0: 60/3, 60/2, 60; had
+        # work used all of work_by, slices would start at
+        # 6/3=2 from the cleanup reserve).
+        self.assertEqual(box.timeouts["discard"],
+                         [20.0, 30.0, 60.0])
+        result = json.loads(lines[1].split(" ", 1)[1])
+        self.assertEqual(result["timeouts"]["cleanup_reserve"], 6.0)
+        self.assertEqual(result["timeouts"]["source_budget"], 24.0)
+
+    def test_source_ready_cannot_consume_all(self):
+        box = FakePgBox(ready=False)
+        code, lines, clock = run_pg_clock(box, env=self.ENV)
+        self.assertEqual(code, 1)
+        self.assertIn("source_ready", lines[0])
+        self.assertIn("cleanup=true", lines[0])
+        # Stopped at the 24s source boundary despite
+        # ready_timeout=300: mid/branch/evidence/cleanup
+        # reserves (36s) untouched, checkpoint/fork never ran.
+        self.assertLessEqual(clock.t, 24.0)
+        self.assertEqual(box.timeouts["checkpoint"], [])
+        self.assertEqual(box.timeouts["fork"], [])
+        self.assertEqual(box.discarded, ["mch_source"])
+        # Readiness exec timeouts exact-clamped, never rounded
+        # up past the boundary.
+        self.assertTrue(all(0 < t <= 24.0
+                            for t in box.timeouts["exec"]))
+
+    def test_branch_ready_cannot_eat_evidence_or_cleanup(self):
+        box = FakePgBox()
+        real_fork = box.fork
+
+        def fork(point, count, **kw):
+            branches = real_fork(point, count, **kw)
+            box.ready = False  # branch never becomes ready
+            return branches
+
+        box.fork = fork
+        code, lines, clock = run_pg_clock(box, env=self.ENV)
+        self.assertEqual(code, 1)
+        self.assertIn("branch_ready", lines[0])
+        self.assertIn("cleanup=true", lines[0])
+        # Branch boundary = work_by 54 - evidence 4.8 = 49.2;
+        # cleanup reserve (54..60) still intact and spent on
+        # removing branch+source+point.
+        self.assertLessEqual(clock.t, 49.2)
+        self.assertEqual(box.discarded,
+                         ["branchbox-pg-branch-0", "mch_source"])
+        self.assertEqual(box.removed_points, ["pnt_pg"])
+
+    def test_slow_checkpoint_starves_fork_not_cleanup(self):
+        box = FakePgBox()
+        real_checkpoint = box.checkpoint
+
+        def checkpoint(machine, name=None, timeout=None):
+            point = real_checkpoint(machine, name=name,
+                                    timeout=timeout)
+            box.clock.t += 100.0  # capture overran its budget
+            return point
+
+        box.checkpoint = checkpoint
+        code, lines, clock = run_pg_clock(box, env=self.ENV)
+        self.assertEqual(code, 1)
+        self.assertIn("reason=fork:timed-out", lines[0])
+        self.assertIn("cleanup=true", lines[0])
+        # Fork never started on borrowed reserve time; cleanup
+        # still attempted every asset exactly once (no retry
+        # sleeps past the deadline).
+        self.assertEqual(box.timeouts["fork"], [])
+        self.assertEqual(box.discarded, ["mch_source"])
+        self.assertEqual(box.removed_points, ["pnt_pg"])
+
+    def test_cleanup_reserve_split_across_assets(self):
+        clock = FakeClock()
+        attempted = []
+
+        class Box:
+            class client:
+                class point:
+                    @staticmethod
+                    def unpin(point, timeout=None):
+                        attempted.append(("unpin", timeout))
+
+                    @staticmethod
+                    def remove(point, timeout=None):
+                        attempted.append(("point", timeout))
+                        raise RuntimeError("still in use")
+
+            @staticmethod
+            def discard(branch, force=False, timeout=None):
+                attempted.append(("branch", timeout))
+                raise RuntimeError("busy")
+
+            @staticmethod
+            def discard_sandbox(machine, timeout=None):
+                attempted.append(("source", timeout))
+                raise RuntimeError("busy")
+
+        result = {"errors": {}}
+        ok = pg._cleanup(Box(), "src", "br", "pnt", result,
+                         sleep=clock.sleep, deadline=9.0,
+                         now=clock.now)
+        self.assertFalse(ok)
+        # Each asset got its fair 3s slice: retries/sleeps of
+        # the failing branch did not starve source/point, and
+        # total cleanup time stayed inside the 9s reserve.
+        self.assertLessEqual(clock.t, 9.0)
+        labels = [label for label, _ in attempted]
+        for label in ("branch", "source", "point"):
+            self.assertIn(label, labels)
+        self.assertTrue(all(t is None or 0 <= t <= 3.0
+                            for _, t in attempted))
+        self.assertIn("cleanup", result["errors"])
+
+    def test_no_timeout_client_still_works(self):
+        # Current Branchbox checkpoint/discard accept no
+        # timeout kwarg: propagation must not TypeError them.
+        box = FakePgBox()
+        def checkpoint(machine, name=None):
+            box.rows["mch_branch"] = dict(box.rows["mch_source"])
+            return FakeMachine("pnt_pg")
+
+        box.checkpoint = checkpoint
+        box.discard = lambda branch, force=False: \
+            box.discarded.append(branch.name)
+        box.discard_sandbox = lambda machine: \
+            box.discarded.append(machine.id)
+        code, lines = run_pg(box, env=self.ENV)
+        self.assertEqual(code, 0, lines)

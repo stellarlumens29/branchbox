@@ -1,0 +1,36 @@
+# Proof-image build context hygiene.
+# examples/Dockerfile.guest-host-proof copies only
+# examples/guest_host_live_slot.py, examples/branchbox-service.sh
+# and src/. Everything below is operator state that must never
+# be sent to the docker daemon as build context: cluster config,
+# minted API keys, env files and token/secret-shaped files once
+# rode along because the whole repo root was the context.
+.git
+.github
+.virtax-state
+.virtax-gate
+cluster.toml
+**/cluster.toml
+.env
+*.env
+**/*.env
+.bug-hunt.env
+.branchbox.env
+*token*
+**/*token*
+*secret*
+**/*secret*
+*api-key*
+**/*api-key*
+*credential*
+**/*credential*
+proof-image-push.log
+*.log
+.branchbox-host-diag.json
+branchbox-state*.json
+__pycache__
+**/__pycache__
+*.pyc
+build
+dist
+*.egg-info

@@ -108,6 +108,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -188,16 +189,25 @@ class Config:
         return f"{self.registry}/branchbox-proof:{self.tag}"
 
     @property
+    def registry_host(self) -> str:
+        return _split_registry(self.registry)[0]
+
+    @property
+    def registry_port(self) -> int:
+        return _split_registry(self.registry)[1] or 5000
+
+    @property
     def registry_address(self) -> str:
         """Bind address: the cluster-facing reference itself.
 
         The registry is unauthenticated plain HTTP, so it
         binds exactly the address the cluster pulls from --
         never 0.0.0.0 (every interface) and never loopback
-        (the cluster could not pull)."""
-        if ":" in self.registry:
-            return self.registry
-        return f"{self.registry}:5000"
+        (the cluster could not pull). IPv6 hosts stay
+        bracketed so the port is unambiguous."""
+        host, port = _split_registry(self.registry)
+        authority = f"[{host}]" if ":" in host else host
+        return f"{authority}:{port or 5000}"
 
     def pinned_image(self, digest: str) -> str:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""):
@@ -211,29 +221,97 @@ def _is_tmp(path: Path) -> bool:
                for root in TMP_ROOTS)
 
 
+def _split_registry(registry: str):
+    """(host, port|None) for host[:port] / [ipv6][:port].
+
+    Bare IPv6 is refused by validate_config: without brackets
+    the port boundary is ambiguous in an image reference.
+    This splitter only parses shape; classification of the
+    host (loopback/unspecified/link-local) is validate's job.
+    """
+    text = (registry or "").strip()
+    if text.startswith("["):
+        match = re.fullmatch(r"\[([^\]]+)\](?::([0-9]{1,5}))?",
+                             text)
+        if not match:
+            return text, None
+        return match.group(1), int(match.group(2)) \
+            if match.group(2) else None
+    if text.count(":") == 1:
+        host, _, port = text.rpartition(":")
+        return host, int(port) if port.isdigit() else None
+    return text, None
+
+
 def validate_config(cfg: Config) -> None:
-    host = cfg.registry.rsplit(":", 1)[0].strip("[]").lower()
-    if host in ("localhost", "::1", "0.0.0.0") or \
-            host.startswith("127."):
+    if "://" in cfg.registry or "@" in cfg.registry or \
+            any(ch.isspace() for ch in cfg.registry):
         raise ValueError(
-            "registry must be the cluster-facing reference, "
-            "not loopback")
-    if not re.fullmatch(r"[A-Za-z0-9._-]+(?::[0-9]{1,5})?",
-                        cfg.registry):
-        raise ValueError("registry must be host[:port]")
-    if ":" in cfg.registry:
-        port = int(cfg.registry.rsplit(":", 1)[1])
-        if not 1 <= port <= 65535:
-            raise ValueError("registry port out of range")
+            "registry-invalid: registry must be host[:port] "
+            "or [ipv6][:port], no scheme or credentials")
+    host, port = _split_registry(cfg.registry)
+    lowered = host.lower()
+    # Classify the host before shape checks so the short line
+    # names the actual trap (loopback tunnel, unspecified
+    # wildcard, link-local zone) instead of a generic invalid.
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if lowered == "localhost" or \
+            (address is not None and address.is_loopback):
+        raise ValueError(
+            "registry-loopback: registry must be the "
+            "cluster-facing reference, not loopback")
+    if address is not None and address.is_unspecified:
+        raise ValueError(
+            "registry-unspecified: registry must be the "
+            "cluster-facing reference, not the wildcard")
+    if address is not None and address.is_link_local:
+        raise ValueError(
+            "registry-link-local: link-local registry needs a "
+            "zone the cluster cannot pull; use the "
+            "cluster-facing address")
+    if cfg.registry.count(":") > 1 and \
+            not cfg.registry.startswith("["):
+        raise ValueError(
+            "registry-ipv6-brackets: IPv6 registry must be "
+            "[address]:port")
+    if address is not None:
+        if address.version == 6 and \
+                not cfg.registry.startswith("["):
+            raise ValueError(
+                "registry-ipv6-brackets: IPv6 registry must "
+                "be [address]:port")
+    elif not re.fullmatch(r"[A-Za-z0-9._-]+", host):
+        raise ValueError("registry-invalid: registry must be "
+                         "host[:port] or [ipv6][:port]")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(
+            "registry-port: registry port out of range")
+    if ":" in cfg.registry and port is None and \
+            not cfg.registry.startswith("["):
+        raise ValueError("registry-invalid: registry must be "
+                         "host[:port] or [ipv6][:port]")
+    if cfg.registry.startswith("[") and (
+            address is None or address.version != 6 or
+            not re.fullmatch(r"\[[^\]]+\](?::[0-9]{1,5})?",
+                             cfg.registry)):
+        raise ValueError("registry-invalid: registry must be "
+                         "host[:port] or [ipv6][:port]")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}",
                         cfg.tag) or cfg.tag == "latest":
-        raise ValueError("tag must be explicit and not latest")
+        raise ValueError(
+            "tag-invalid: tag must be explicit and not latest")
     if _is_tmp(cfg.state):
         raise ValueError(
-            "state dir must be persistent, not under /tmp")
+            "state-tmp: state dir must be persistent, "
+            "not under /tmp")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}",
                         cfg.ebpf_interface):
-        raise ValueError("ebpf interface must be a plain ifname")
+        raise ValueError(
+            "ebpf-interface-invalid: ebpf interface must be "
+            "a plain ifname")
 
 
 def config_from_env(env=None, argv=None) -> Config:
@@ -310,13 +388,19 @@ def classify_reason(error) -> str:
             ("external-registry", ("external registry",)),
             ("registry-not-answering",
              ("did not answer", "not answering")),
+            ("registry-not-local",
+             ("cannot assign requested address",
+              "address not available", "not a local address")),
             ("address-in-use", ("address already in use",)),
             ("permission-denied", ("permission denied",)),
             ("cluster-toml-not-found",
              ("cluster.toml not found",)),
             ("no-worker-room",
              ("no worker has room", "no-room", "pool has no room")),
-            ("toml-invalid", ("toml", "expected", "invalid")),
+            # Only a real TOML mention is toml-invalid: the
+            # old "invalid"/"expected" needles relabelled any
+            # invalid registry/platform as a cluster.toml bug.
+            ("toml-invalid", ("toml",)),
             ("not-found", ("not found", "no such file"))):
         if any(needle in lowered for needle in needles):
             return token
@@ -405,6 +489,15 @@ def _api_from_cluster_toml(path: Path):
         if isinstance(value, str) and re.fullmatch(
                 r"[A-Za-z0-9._-]+:[0-9]{1,5}", value):
             return value
+        if isinstance(value, str):
+            host, port = _split_registry(value)
+            try:
+                address = ipaddress.ip_address(host)
+            except ValueError:
+                address = None
+            if address is not None and address.version == 6 \
+                    and port and value.startswith("["):
+                return value
     hosts = [control.get("listen"), control.get("at"),
              cluster.get("at"), cluster.get("listen")]
     ssh = cluster.get("ssh") or control.get("ssh")
@@ -414,6 +507,19 @@ def _api_from_cluster_toml(path: Path):
         if not isinstance(host, str):
             continue
         host = host.strip()
+        # Bracketed or bare IPv6: the API authority brackets
+        # it and the control port is appended outside.
+        bare = host.strip("[]")
+        try:
+            address = ipaddress.ip_address(bare)
+        except ValueError:
+            address = None
+        if address is not None and address.version == 6:
+            if address.is_unspecified or address.is_loopback:
+                continue
+            _, port = _split_registry(host) \
+                if host.startswith("[") else (bare, None)
+            return f"[{bare}]:{port or 7400}"
         if ":" in host:  # listen may carry a port already
             name, _, port = host.rpartition(":")
             if port.isdigit() and name not in ("", "0.0.0.0"):
@@ -801,10 +907,18 @@ def registry_healthy(registry: str, opener=None,
     so it only answers when the registry can actually serve
     the proof image. Any failure = not healthy.
     """
-    opener = opener or urllib.request.urlopen
+    if opener is None:
+        # The registry is cluster-facing plain HTTP: a proxy
+        # from the operator env must never answer (or refuse)
+        # for it, or health proves the proxy, not the daemon.
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({})).open
+    host, port = _split_registry(registry)
+    authority = f"[{host}]" if ":" in host else host
+    authority = f"{authority}:{port or 5000}"
     try:
         for path in ("/v2/", "/v2/_catalog?n=1"):
-            with opener(f"http://{registry}{path}",
+            with opener(f"http://{authority}{path}",
                         timeout=timeout) as response:
                 if getattr(response, "status", 200) != 200:
                     return False
@@ -906,10 +1020,57 @@ def _stop_daemon(pid: int, killer, pid_alive, sleep) -> bool:
     return not pid_alive(pid)
 
 
+def _registry_local_preflight(cfg: Config, binder=None) -> None:
+    """The bind address must be local before crane starts.
+
+    A registry reference that is not assigned to this guest
+    (stale DHCP address, wrong interface) made crane exit
+    cannot-assign and the short line hid it as exited. A
+    throwaway bind names it up front: not-local, in-use (an
+    unidentified squatter -- never killed), or permission.
+    Hostnames are left to crane/DNS; only IP literals, the
+    cluster-facing shape, can be bind-checked honestly.
+    """
+    host, port = cfg.registry_host, cfg.registry_port
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    family = socket.AF_INET6 if address.version == 6 \
+        else socket.AF_INET
+    sock = (binder or socket.socket)(family, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, port))
+    except OSError as error:
+        if error.errno in (99, 49):  # EADDRNOTAVAIL
+            raise RuntimeError(
+                "registry-not-local: registry address is not "
+                "assigned to this host; use the exact "
+                "cluster-facing address of this guest") from None
+        if error.errno == 98:  # EADDRINUSE
+            raise RuntimeError(
+                "registry-address-in-use: registry port is "
+                "held by a process this runner does not own; "
+                "stop it and re-run") from None
+        if error.errno in (13, 1):  # EACCES/EPERM
+            raise RuntimeError(
+                "registry-permission-denied: cannot bind the "
+                "registry address") from None
+        raise RuntimeError(
+            "registry-bind-failed: cannot bind the registry "
+            f"address ({type(error).__name__})") from None
+    finally:
+        try:
+            sock.close()
+        except Exception:  # noqa: BLE001 - preflight only
+            pass
+
+
 def ensure_registry(cfg: Config, crane: Path, opener=None,
                     popen=subprocess.Popen, sleep=time.sleep,
                     wait_seconds=30.0, pid_checker=None,
-                    killer=None, pid_alive=None) -> str:
+                    killer=None, pid_alive=None,
+                    preflight=None) -> str:
     """Start (or reuse/restart) the persistent crane registry.
 
     Returns "reused", "started" or "restarted". A healthy
@@ -968,12 +1129,17 @@ def ensure_registry(cfg: Config, crane: Path, opener=None,
                 "reference but not the persistent crane --disk "
                 "daemon; stop it and re-run")
     pid = read_pid()
-    if pid and pid_checker(pid, cfg):
-        # Ours but silent. One failed probe could be a slow
+    if pid and (pid_checker(pid, cfg)
+                or _pid_is_our_disk_daemon(pid, cfg)):
+        # Ours but silent -- exact-bound or legacy wide-bound
+        # alike: the wide-bound unhealthy daemon used to fall
+        # through, hold the port, and kill every fresh start
+        # address-in-use. One failed probe could be a slow
         # catalog walk; only a confirmed-silent daemon dies.
         for _ in range(2):
             sleep(0.5)
-            if registry_healthy(cfg.registry, opener):
+            if registry_healthy(cfg.registry, opener) \
+                    and pid_checker(pid, cfg):
                 return "reused"
         if not _stop_daemon(pid, killer, pid_alive, sleep):
             raise RuntimeError(
@@ -984,9 +1150,21 @@ def ensure_registry(cfg: Config, crane: Path, opener=None,
         restarted = True
     elif pid and not pid_alive(pid):
         pidfile.unlink(missing_ok=True)  # stale pidfile only
+    # Local preflight only once reuse/external/stale-ours are
+    # settled: a healthy daemon legitimately holds the port,
+    # and an external one is refused by identity, not bind.
+    (preflight or _registry_local_preflight)(cfg)
     for attempt in (1, 2):
-        log = open(cfg.state / "logs" / "registry.log", "ab")
-        os.chmod(cfg.state / "logs" / "registry.log", 0o600)
+        log_path = cfg.state / "logs" / "registry.log"
+        # Offset into the appended log: classifying this
+        # daemon's exit from the whole tail let a previous
+        # run's address-in-use misname a permission failure.
+        try:
+            log_offset = log_path.stat().st_size
+        except OSError:
+            log_offset = 0
+        log = open(log_path, "ab")
+        os.chmod(log_path, 0o600)
         try:
             proc = popen(
                 [str(crane), "registry", "serve",
@@ -1001,10 +1179,15 @@ def ensure_registry(cfg: Config, crane: Path, opener=None,
         os.chmod(pidfile, 0o600)
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
-            if registry_healthy(cfg.registry, opener):
-                return "restarted" if restarted else "started"
+            # Poll before health: a daemon that already exited
+            # must not be reported started because something
+            # else answered the health probe in its place.
             if proc.poll() is not None:
                 break
+            if registry_healthy(cfg.registry, opener):
+                if proc.poll() is not None:
+                    break
+                return "restarted" if restarted else "started"
             sleep(0.5)
         if proc.poll() is not None:
             # Name why the daemon died from its own log tail --
@@ -1012,14 +1195,17 @@ def ensure_registry(cfg: Config, crane: Path, opener=None,
             # permission-denied need different operator fixes
             # and a bare "failed" once hid both for a whole run.
             try:
-                tail = (cfg.state / "logs" / "registry.log") \
-                    .read_bytes()[-4096:].decode(
+                with open(log_path, "rb") as handle:
+                    handle.seek(log_offset)
+                    tail = handle.read()[-4096:].decode(
                         errors="replace").lower()
             except OSError:
                 tail = ""
             kind = ("address-in-use"
                     if "address already in use" in tail else
-                    "permission-denied"
+                    "not-local"
+                    if "cannot assign requested address" in tail
+                    else "permission-denied"
                     if "permission denied" in tail else "exited")
             raise RuntimeError(
                 f"registry-{kind}: crane registry exited "
@@ -1209,7 +1395,7 @@ def _inline_kept_services(lines):
     return blocks
 
 
-def render_cluster_toml(original: str, image: str) -> str:
+def _render_cluster_toml(original: str, image: str) -> str:
     """Replace the two Branchbox service blocks, keep the rest.
 
     Text-level block surgery (comments and unrelated blocks are
@@ -1246,16 +1432,33 @@ def render_cluster_toml(original: str, image: str) -> str:
     # back to the last good backup instead of writing a file
     # that wedges cluster-up.
     base = tomllib.loads(kept + extra)
-    if not isinstance(base.get("cluster"), dict):
+    if not isinstance(base, dict) or \
+            not isinstance(base.get("cluster"), dict):
         raise RuntimeError(
             "toml-invalid: cluster.toml has no [cluster] table")
-    if not base.get("control"):
+    if not isinstance(base.get("control"), list) or \
+            not base.get("control") or not all(
+                isinstance(node, dict)
+                for node in base["control"]):
         raise RuntimeError(
             "toml-invalid: cluster.toml has no [[control]] node")
-    if not base.get("worker"):
+    if not isinstance(base.get("worker"), list) or \
+            not base.get("worker") or not all(
+                isinstance(node, dict)
+                for node in base["worker"]):
         raise RuntimeError(
             "toml-invalid: cluster.toml has no [[worker]] node "
             "(no worker has room for any machine)")
+    for key in ("guest_services", "host_services"):
+        entries = base["cluster"].get(key)
+        if entries is not None and (
+                not isinstance(entries, list) or not all(
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("name"), str)
+                    for entry in entries)):
+            raise RuntimeError(
+                f"toml-invalid: cluster.{key} must be a list "
+                "of named service tables")
     host_at = _host_service_address(base)
     # Pin the release: [release] version = "latest" (or no
     # [release] at all, which defaults to latest) would let
@@ -1313,6 +1516,29 @@ command = ["/branchbox-service", "host"]
     return rendered
 
 
+def render_cluster_toml(original: str, image: str) -> str:
+    """Render, with every failure classified toml-invalid.
+
+    The backup fallback in apply_cluster_toml keys on that
+    token; a raw TOMLDecodeError/TypeError escaping from a
+    later parse or a wrong-typed table bypassed the fallback
+    and wedged the cluster leg on a file with a known-good
+    backup sitting in state.
+    """
+    try:
+        return _render_cluster_toml(original, image)
+    except RuntimeError as error:
+        if "toml-invalid" in str(error):
+            raise
+        raise RuntimeError(
+            f"toml-invalid: cluster.toml render failed "
+            f"({type(error).__name__})") from None
+    except Exception as error:  # noqa: BLE001 - classified
+        raise RuntimeError(
+            f"toml-invalid: cluster.toml does not parse "
+            f"({type(error).__name__})") from None
+
+
 def _pin_release_version(kept: str) -> str:
     """Force [release] version to the pinned proof release."""
     lines = kept.splitlines(keepends=True)
@@ -1339,18 +1565,17 @@ def _host_service_address(base) -> str:
     Default overlay 10.64.0.0/10 holds 10.64.0.10; a custom
     [cluster] addresses CIDR that excludes it made the
     installer refuse the host service (toml-invalid at up).
-    Pick network+10 when it fits and is not already taken by
-    another host service; the client probes the listed
-    address, so a moved address still verifies.
+    Candidates iterate -- preferred .10 first, then upward,
+    then the low offsets for small CIDRs -- skipping taken
+    addresses instead of refusing when .10 alone is taken by
+    another host service. IPv6 overlays iterate the same way.
+    The client probes the listed address, so a moved address
+    still verifies.
     """
     cluster = base.get("cluster") or {}
-    taken = {entry.get("at") for entry in
-             cluster.get("host_services", [])
-             if isinstance(entry, dict)}
-    if "10.64.0.10" in taken:
-        raise RuntimeError(
-            "toml-invalid: host_services at 10.64.0.10 already "
-            "taken by another service")
+    taken = {str(entry.get("at"))
+             for entry in cluster.get("host_services", [])
+             if isinstance(entry, dict) and entry.get("at")}
     raw = cluster.get("addresses") or "10.64.0.0/10"
     try:
         network = ipaddress.ip_network(str(raw), strict=False)
@@ -1358,15 +1583,29 @@ def _host_service_address(base) -> str:
         raise RuntimeError(
             "toml-invalid: [cluster] addresses is not a CIDR") \
             from None
-    if ipaddress.ip_address("10.64.0.10") in network:
-        return "10.64.0.10"
-    candidate = network.network_address + 10
-    if candidate not in network or str(candidate) in taken:
-        raise RuntimeError(
-            "toml-invalid: no free host service address in "
-            "[cluster] addresses")
-    return str(candidate)
-
+    preferred = None
+    if network.version == 4:
+        candidate = ipaddress.ip_address("10.64.0.10")
+        if candidate in network:
+            preferred = candidate
+    limit = min(network.num_addresses, 100000)
+    offsets = list(range(10, limit)) + list(range(1, 10))
+    ordered = ([preferred] if preferred is not None else []) + [
+        network.network_address + offset for offset in offsets]
+    seen = set()
+    for candidate in ordered:
+        if candidate in seen or candidate not in network:
+            continue
+        seen.add(candidate)
+        if network.version == 4 and network.num_addresses > 2 \
+                and candidate in (network.network_address,
+                                  network.broadcast_address):
+            continue
+        if str(candidate) not in taken:
+            return str(candidate)
+    raise RuntimeError(
+        "toml-invalid: no free host service address in "
+        "[cluster] addresses")
 
 def apply_cluster_toml(cfg: Config, image: str, cwd=None,
                        home=None) -> Path:
@@ -1574,11 +1813,22 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         # --insecure` the OCI layout instead.
         if verdicts.get("registry") and crane is not None:
             push_env["PROOF_CRANE"] = str(crane)
-        line, code, ok = run_leg(
-            "proof-image",
-            ["sh", str(ROOT / "examples" / "push_proof_image.sh"),
-             cfg.image],
-            "PROOF-IMAGE-RESULT", cfg, push_env, runner)
+        if verdicts.get("registry"):
+            line, code, ok = run_leg(
+                "proof-image",
+                ["sh", str(ROOT / "examples" /
+                           "push_proof_image.sh"),
+                 cfg.image],
+                "PROOF-IMAGE-RESULT", cfg, push_env, runner)
+        else:
+            # No registry, no push: building/pushing against a
+            # failed or external registry wastes the run and
+            # can verify an image the cluster cannot pull.
+            line = (f"PROOF-IMAGE-RESULT image={cfg.image} "
+                    "manifest=missing stage=skipped "
+                    "reason=registry-failed http=- log="
+                    + push_env["PROOF_PUSH_LOG"])
+            code, ok = 1, False
         if ok:
             pinned = cfg.pinned_image(proof_image_digest(line))
         lines.append(line)
@@ -1753,9 +2003,14 @@ def main(argv=None) -> int:
     except (ValueError, SystemExit) as error:
         if isinstance(error, SystemExit) and error.code == 0:
             raise
-        print("LIVE-PROOF-RESULT passed=false reason=config:"
-              + re.sub(r"[^a-z0-9:._-]+", "-",
-                       str(error).lower())[:80])
+        # Token only: slugifying the raw message echoed
+        # operator values (a token pasted into --registry
+        # rode the short line into logs/results).
+        token = classify_reason(error)
+        if token == "failed":
+            token = "config-invalid"
+        print("LIVE-PROOF-RESULT passed=false "
+              f"reason=config:{token}")
         return 2
     return run_all(cfg)
 

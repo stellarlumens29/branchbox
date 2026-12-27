@@ -122,8 +122,21 @@ def sanitize_message(text, limit=300) -> str:
 
 def sanitize_token(text, limit=96) -> str:
     """Short machine token [a-z0-9:._-]: the only shape a startup
-    reason/stage may take in the short result line or diag file."""
-    out = sanitize_message(text, limit=limit * 2).lower()
+    reason/stage may take in the short result line or diag file.
+
+    Idempotent on an already-token slug: reasons are re-sanitized
+    at every hop (classify -> startup_reason -> short line/diag),
+    and the long-token redaction ate the slug on the second pass
+    (config errors read `valueerror:-redacted`, naming nothing),
+    because a hyphen/underscore-joined slug is one 40+ char match.
+    Opaque runs still redact: a contiguous 40+ alnum run (digest,
+    id, key) or a secret keyword never survives either path."""
+    raw = str(text or "")
+    if re.fullmatch(r"[a-z0-9:._-]+", raw):
+        out = _SECRET_RE.sub(r"\1=<redacted>", raw)
+        out = re.sub(r"[a-z0-9]{40,}", "<redacted>", out)
+    else:
+        out = sanitize_message(raw, limit=limit * 2).lower()
     out = _TOKEN_OK_RE.sub("-", out).strip("-.:_")
     return out[:limit].strip("-.:_") or "unknown"
 

@@ -26,7 +26,15 @@ only when every leg is exactly true; 1 leg failure; 2 bad
 config. Knobs: BRANCHBOX_PG_IMAGE (default
 docker.io/library/postgres:17-alpine), BRANCHBOX_PG_TIMEOUT
 (overall seconds, default 600), BRANCHBOX_PG_READY_TIMEOUT
-(per-machine readiness seconds, default 300).
+(per-machine readiness seconds, default 300). The overall
+deadline is a hard wall shared by every stage: a cleanup
+reserve is carved out first, source readiness is capped so
+seed/checkpoint/fork/branch/evidence keep their share, and
+sandbox/checkpoint/fork/exec/cleanup timeouts are clamped to
+the time left before their stage boundary (passed through
+where the client API accepts a timeout) -- no single stage,
+source-ready included, can consume the whole budget and
+starve cleanup.
 
 Honesty: until a run exits 0 on a real cluster this is a proof
 package, not a proven live fork. See docs/POSTGRES_FORK_PROOF.md.
@@ -180,6 +188,47 @@ def short_result(result):
     return " ".join(parts)[:260]
 
 
+def _supports(fn, name):
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        for p in params.values())
+
+
+def _timeout_kw(fn, value, names=("timeout",)):
+    """{name: value} for the first timeout kwarg fn accepts.
+
+    sandbox/fork take create_timeout, exec takes timeout;
+    checkpoint/discard take neither on the current client, so
+    they get no kwarg (a TypeError there would fail the leg)
+    and are bounded by the deadline checks around them plus
+    the clamped connect/transport timeout. A client that does
+    accept one receives the clamped stage budget."""
+    if not value or value <= 0:
+        return {}
+    for name in names:
+        if _supports(fn, name):
+            return {name: value}
+    return {}
+
+
+def _budget(boundary, now, stage, cap=None):
+    """Seconds left before boundary, clamped to cap.
+
+    Raises TimeoutError when the stage boundary is already
+    spent, so a stage never starts (or starts a retry) with
+    time borrowed from a later stage's reserve."""
+    remaining = boundary - now()
+    if remaining <= 0:
+        raise TimeoutError(
+            f"overall deadline timed out before {stage}")
+    return min(cap, remaining) if cap else remaining
+
+
 def _exec(box, machine, script, timeout=60):
     result = box.client.machine.exec(
         machine, ["/bin/sh", "-c", script], timeout=timeout)
@@ -277,7 +326,9 @@ def _wait_ready(box, machine, deadline, now, sleep):
                 box, machine,
                 "pg_isready -h /tmp -U postgres; "
                 + PSQL + "'SELECT 1'",
-                timeout=max(1, min(30, int(remaining))))
+                # Exact clamp: int()/max(1, ...) rounded a
+                # sub-second remainder UP past the boundary.
+                timeout=min(30.0, remaining))
             last = out or err
             if code == 0 and "accepting connections" in out \
                     and out.rstrip().endswith("1"):
@@ -313,15 +364,45 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         return 2
     own = box is None
     source = branch = point = None
-    deadline = now() + cfg["overall_timeout"]
+    overall = cfg["overall_timeout"]
+    deadline = now() + overall
+    # Budget split of the ONE overall deadline. Cleanup gets
+    # its reserve first (work must finish by work_by, cleanup
+    # by deadline); evidence and branch-ready reserves then
+    # bound checkpoint/fork, and seed/checkpoint/fork reserve
+    # bounds source readiness -- ready_timeout alone used to
+    # let source_ready eat the entire overall budget, leaving
+    # checkpoint/fork/cleanup to overrun or never run. Unused
+    # time rolls forward: boundaries are computed from the
+    # reserves, not fixed offsets, so a fast source gives
+    # checkpoint/fork/branch more, never less.
+    cleanup_reserve = min(60.0, overall * 0.10)
+    work_by = deadline - cleanup_reserve
+    evidence_reserve = min(60.0, overall * 0.08)
+    branch_reserve = min(cfg["ready_timeout"], overall * 0.30)
+    mid_reserve = min(180.0, overall * 0.12)  # seed+checkpoint+fork
+    fork_reserve = min(120.0, overall * 0.08)
+    result["timeouts"] = {
+        "overall": overall,
+        "cleanup_reserve": round(cleanup_reserve, 3),
+        "evidence_reserve": round(evidence_reserve, 3),
+        "branch_reserve": round(branch_reserve, 3),
+        "mid_reserve": round(mid_reserve, 3)}
     stage = "connect"
     try:
         if own:
             from branchbox import Branchbox
             from virtax import connect
-            box = Branchbox(connect(timeout=180), default_ttl=900)
+            # Transport timeout clamped too: a fixed 180s RPC
+            # bound could itself overrun a short overall
+            # deadline; it also bounds the timeout-less
+            # get/logs/capture/remove RPCs below.
+            box = Branchbox(
+                connect(timeout=_budget(
+                    work_by, now, "connect", cap=180.0)),
+                default_ttl=900)
         stage = "source-create"
-        _check_deadline(deadline, now, "source-create")
+        _check_deadline(work_by, now, "source-create")
         # Unique names per run: a leaked machine/point from a
         # failed run must not collide with (or be mistaken for)
         # this run's source.
@@ -333,21 +414,36 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         # when a second boot on a fresh disk can prove it.
         # 4GiB: initdb + CHECKPOINT + capture on 2GiB is the
         # shape that stopped live; guest/host proof uses 4GiB.
+        # ONE source boundary for create+ready across BOTH
+        # attempts: ready_timeout from now, but never into the
+        # mid/branch/evidence/cleanup reserves. A retry does
+        # not mint a fresh ready_timeout.
+        source_by = min(
+            now() + cfg["ready_timeout"],
+            work_by - mid_reserve - branch_reserve
+            - evidence_reserve)
+        result["timeouts"]["source_budget"] = round(
+            max(0.0, source_by - now()), 3)
         for attempt in (1, 2):
-            _check_deadline(deadline, now, "source-create")
+            # Raises before creating anything when the source
+            # share is already spent (reserves >= overall).
+            create_budget = _budget(source_by, now, "source-create")
             try:
                 # wait=False: a stopped boot keeps its id, so
                 # _wait_ready can name phase/ended + boot-log
                 # reason and cleanup removes exactly it. wait=True
                 # raised did-not-arrive and hid all three.
-                import inspect as _inspect
                 _kw = {}
-                try:
-                    if "wait" in _inspect.signature(
-                            box.sandbox).parameters:
-                        _kw["wait"] = False
-                except (TypeError, ValueError):
-                    pass
+                if _supports(box.sandbox, "wait"):
+                    _kw["wait"] = False
+                # Create gets at most 70% of the remaining
+                # source share so readiness polling keeps a
+                # slice; clamped create_timeout replaces the
+                # 300s client default that ignored the deadline.
+                _kw.update(_timeout_kw(
+                    box.sandbox,
+                    min(300.0, create_budget * 0.7),
+                    names=("create_timeout", "timeout")))
                 source = box.sandbox(
                     cfg["image"],
                     name=f"branchbox-pg-source-{suffix}-{attempt}",
@@ -368,10 +464,8 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
                 continue
             result["ids"]["source"] = source.id
             result["source_boot_attempts"] = attempt
-            ready_by = min(deadline,
-                           now() + cfg["ready_timeout"])
             ok, attempts, detail = _wait_ready(
-                box, source, ready_by, now, sleep)
+                box, source, source_by, now, sleep)
             result["source_ready"] = ok
             result["source_attempts"] = attempts
             if ok:
@@ -380,39 +474,60 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
                 raise RuntimeError(
                     f"source not ready: {detail}")
             try:
-                box.discard_sandbox(source)
+                # Bounded by what is left of the source share;
+                # the retry boot keeps the rest, not a new one.
+                box.discard_sandbox(source, **_timeout_kw(
+                    box.discard_sandbox,
+                    max(0.0, source_by - now())))
             except Exception as error:  # noqa: BLE001
                 # Retry anyway, but a leaked stopped source is
                 # recorded, never silently forgotten.
                 result["errors"]["source-retry-discard"] = \
                     _sanitize(error)
             source = None
+        # Seed+checkpoint+fork must finish by mid_by so
+        # branch-ready/evidence/cleanup keep their reserves;
+        # checkpoint additionally leaves fork_reserve for fork.
+        mid_by = work_by - branch_reserve - evidence_reserve
         stage = "seed"
-        _check_deadline(deadline, now, "seed")
         code, out, err = _exec(box, source, PSQL + (
             "'CREATE TABLE IF NOT EXISTS branchbox_proof "
             "(id int PRIMARY KEY, note text); "
             "INSERT INTO branchbox_proof VALUES (1, $$pre-fork$$) "
             "ON CONFLICT (id) DO UPDATE SET note=EXCLUDED.note; "
             "CHECKPOINT; SELECT note FROM branchbox_proof "
-            "WHERE id=1'"))
+            "WHERE id=1'"),
+            timeout=_budget(mid_by - fork_reserve, now, "seed",
+                            cap=60.0))
         result["seed_written"] = code == 0 and out.endswith("pre-fork")
         if not result["seed_written"]:
             raise RuntimeError(f"seed failed: {out} {err}")
         stage = "checkpoint"
-        _check_deadline(deadline, now, "checkpoint")
-        point = box.checkpoint(source, name=f"branchbox-pg-point-{suffix}")
+        point = box.checkpoint(
+            source, name=f"branchbox-pg-point-{suffix}",
+            **_timeout_kw(
+                box.checkpoint,
+                _budget(mid_by - fork_reserve, now, "checkpoint",
+                        cap=300.0),
+                names=("timeout", "create_timeout")))
         result["ids"]["point"] = point.id
         result["checkpoint"] = True
         stage = "fork"
-        _check_deadline(deadline, now, "fork")
-        branches = box.fork(point, 1, prefix=f"branchbox-pg-branch-{suffix}",
-                            egress="off")
+        branches = box.fork(
+            point, 1, prefix=f"branchbox-pg-branch-{suffix}",
+            egress="off",
+            **_timeout_kw(
+                box.fork,
+                _budget(mid_by, now, "fork", cap=300.0),
+                names=("create_timeout", "timeout")))
         branch = branches[0]
         result["ids"]["branch"] = branch.machine.id
         result["fork_created"] = True
         stage = "branch-ready"
-        ready_by = min(deadline, now() + cfg["ready_timeout"])
+        # Branch readiness likewise cannot eat evidence or
+        # the cleanup reserve.
+        ready_by = min(now() + cfg["ready_timeout"],
+                       work_by - evidence_reserve)
         ok, attempts, detail = _wait_ready(
             box, branch.machine, ready_by, now, sleep)
         result["branch_ready"] = ok
@@ -420,24 +535,25 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         if not ok:
             raise RuntimeError(f"branch not ready: {detail}")
         stage = "marker"
-        _check_deadline(deadline, now, "marker")
         code, out, err = _exec(box, branch.machine, PSQL + (
-            "'SELECT note FROM branchbox_proof WHERE id=1'"))
+            "'SELECT note FROM branchbox_proof WHERE id=1'"),
+            timeout=_budget(work_by, now, "marker", cap=60.0))
         result["marker_present"] = code == 0 and out == "pre-fork"
         stage = "divergence"
-        _check_deadline(deadline, now, "divergence")
         code, out, err = _exec(box, branch.machine, PSQL + (
             "'INSERT INTO branchbox_proof VALUES "
             "(2, $$branch-only$$) ON CONFLICT (id) DO NOTHING; "
-            "SELECT count(*) FROM branchbox_proof WHERE id=2'"))
+            "SELECT count(*) FROM branchbox_proof WHERE id=2'"),
+            timeout=_budget(work_by, now, "divergence", cap=60.0))
         branch_has = code == 0 and out.endswith("1")
         code, out, err = _exec(box, source, PSQL + (
-            "'SELECT count(*) FROM branchbox_proof WHERE id=2'"))
+            "'SELECT count(*) FROM branchbox_proof WHERE id=2'"),
+            timeout=_budget(work_by, now, "divergence", cap=60.0))
         source_has = not (code == 0 and out == "0")
         result["divergence_isolated"] = bool(
             branch_has and not source_has)
         stage = "evidence"
-        _check_deadline(deadline, now, "evidence")
+        _check_deadline(work_by, now, "evidence")
         # Real evidence legs, measured on the branch now (not
         # hardcoded): pg_isready output, SELECT 1, LSN, and
         # recovery state. Boolean || text renders 'false' in
@@ -446,11 +562,13 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         code, ready_out, err = _exec(
             box, branch.machine,
             "pg_isready -h /tmp -U postgres; "
-            + PSQL + "'SELECT 1'")
+            + PSQL + "'SELECT 1'",
+            timeout=_budget(work_by, now, "evidence", cap=60.0))
         select_one = code == 0 and ready_out.rstrip().endswith("1")
         code, lsn, err = _exec(box, branch.machine, PSQL + (
             "'SELECT pg_current_wal_lsn() || $$|$$ || "
-            "pg_is_in_recovery()'"))
+            "pg_is_in_recovery()'"),
+            timeout=_budget(work_by, now, "evidence", cap=60.0))
         lsn_value, _, recovery = lsn.strip().splitlines()[-1] \
             .partition("|") if lsn.strip() else ("", "", "")
         result["lsn"] = lsn_value.strip()
@@ -471,8 +589,11 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
             f"{type(error).__name__}: {error}", 400)
         result["reason"] = classify(stage, error)
     finally:
-        result["cleanup"] = _cleanup(box, source, branch, point,
-                                      result)
+        # Cleanup spends only its reserve: bounded by the
+        # overall deadline, on the same clock/sleep as work.
+        result["cleanup"] = _cleanup(
+            box, source, branch, point, result,
+            sleep=sleep, deadline=deadline, now=now)
         if own and box is not None:
             try:
                 box.client.close()
@@ -491,44 +612,83 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
 
 
 def _cleanup(box, source, branch, point, result,
-             sleep=None, attempts=4) -> bool:
+             sleep=None, attempts=4, deadline=None,
+             now=None) -> bool:
     """Discard branch/source/point with retries: discard is async
     and point-remove right after fork-discard fails in-use live,
-    leaking the point. Missing counts as cleaned."""
+    leaking the point. Missing counts as cleaned.
+
+    Bounded by deadline (the cleanup reserve): the remaining
+    reserve is split across the assets still to remove, so one
+    failing discard's retries/sleeps cannot starve the others,
+    retry sleeps clamp to the asset's slice, and timeouts pass
+    through clamped where the client accepts one. Every asset
+    still gets a first attempt even if work overran into the
+    reserve -- a leak is worse than a late cleanup -- but no
+    retry or sleep starts past the deadline."""
     import time as _time
     sleep = sleep or _time.sleep
+    now = now or _time.monotonic
     if box is None:
         return True
+    assets = []
+    if branch is not None:
+        assets.append(("branch", lambda budget: box.discard(
+            branch, force=True,
+            **_timeout_kw(box.discard, budget))))
+    if source is not None:
+        assets.append(("source", lambda budget:
+                       box.discard_sandbox(
+                           source,
+                           **_timeout_kw(box.discard_sandbox,
+                                         budget))))
+    if point is not None:
+        def _remove_point(budget):
+            try:
+                box.client.point.unpin(
+                    point, **_timeout_kw(
+                        box.client.point.unpin, budget))
+            except Exception:  # noqa: BLE001 - remove decides
+                pass
+            box.client.point.remove(
+                point, **_timeout_kw(
+                    box.client.point.remove, budget))
+        assets.append(("point", _remove_point))
     errors = []
-
-    def _retry(label, fn):
+    for index, (label, fn) in enumerate(assets):
+        remaining_assets = len(assets) - index
+        if deadline is None:
+            asset_by = None
+        else:
+            # Fair slice of what is left; unused slice from a
+            # fast asset rolls into the next asset's share.
+            asset_by = now() + max(
+                0.0, deadline - now()) / remaining_assets
         last = None
         for attempt in range(max(1, attempts)):
+            budget = None if asset_by is None else \
+                max(0.0, asset_by - now())
             try:
-                fn()
-                return
+                fn(budget)
+                last = None
+                break
             except Exception as error:  # noqa: BLE001 - leg
                 text = f"{type(error).__name__} {error}".lower()
                 if any(k in text for k in
                        ("not found", "missing", "no such")):
-                    return
+                    last = None
+                    break
                 last = error
-                if attempt + 1 < attempts:
-                    sleep(min(2.0 * (attempt + 1), 8.0))
-        errors.append(f"{label}: {_sanitize(last)}")
-
-    if branch is not None:
-        _retry("branch", lambda: box.discard(branch, force=True))
-    if source is not None:
-        _retry("source", lambda: box.discard_sandbox(source))
-    if point is not None:
-        def _remove_point():
-            try:
-                box.client.point.unpin(point)
-            except Exception:  # noqa: BLE001 - remove decides
-                pass
-            box.client.point.remove(point)
-        _retry("point", _remove_point)
+                if attempt + 1 >= attempts:
+                    break
+                delay = min(2.0 * (attempt + 1), 8.0)
+                if asset_by is not None:
+                    delay = min(delay, asset_by - now())
+                    if delay <= 0:
+                        break
+                sleep(delay)
+        if last is not None:
+            errors.append(f"{label}: {_sanitize(last)}")
     if errors:
         result["errors"]["cleanup"] = "; ".join(errors)[:400]
     return not errors

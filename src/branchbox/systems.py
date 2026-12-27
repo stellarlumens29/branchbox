@@ -239,7 +239,7 @@ def ebpf_loader_plan(interface: str) -> list[str]:
             f"tc filter add dev {interface} egress pref 49151 handle 0xbb01 bpf da obj branchbox_egress.o sec tc",
             f"tc filter show dev {interface} egress",
             "probe allowed host succeeds and non-allowed host fails (positive control)",
-            f"tc filter del dev {interface} egress pref 49151 handle 0xbb01"]
+            f"tc filter del dev {interface} egress pref 49151 handle 0xbb01 bpf"]
 
 
 # --- Live proof packages: fail-closed leg evaluation -----------------

@@ -84,11 +84,13 @@ FILTER_HANDLE = "0xbb01"
 
 def _filter_present(show_output):
     """Our filter in `tc filter show` output (pref or handle or the
-    program name), not just any bpf filter."""
+    program name), not just any bpf filter. Exact bool: legs pass
+    only on `is True`, and a re.Match here failed filter_visible
+    (and crashed the proof JSON) on pref-only show output."""
     out = show_output or ""
-    return ("branchbox" in out
-            or re.search(r"pref\s+" + FILTER_PREF + r"\b", out)
-            or FILTER_HANDLE in out)
+    return bool("branchbox" in out
+                or re.search(r"pref\s+" + FILTER_PREF + r"\b", out)
+                or FILTER_HANDLE in out)
 
 
 def _sanitize(text, limit=300):
@@ -529,7 +531,8 @@ def run_proof(*, interface, allow, probe_allow=None,
         code, out, err = _run(
             ["tc", "filter", "show", "dev", interface, "egress"],
             runner)
-        result["filter_visible"] = code == 0 and _filter_present(out)
+        result["filter_visible"] = bool(
+            code == 0 and _filter_present(out))
         stage = "probe"
         result["allowed_probe"] = _probe(*allow_probe, prober)
         result["denied_probe"] = not _probe(*deny_probe, prober)
@@ -591,9 +594,12 @@ def _detach(interface, attached, runner, result, sleep=None,
     gone = False
     for attempt in range(max(1, attempts)):
         try:
+            # Explicit bpf type, matching the add: a typeless del
+            # can miss the bpf classifier at this pref/handle.
             code, out, err = _run(
                 ["tc", "filter", "del", "dev", interface, "egress",
-                 "pref", FILTER_PREF, "handle", FILTER_HANDLE],
+                 "pref", FILTER_PREF, "handle", FILTER_HANDLE,
+                 "bpf"],
                 runner)
             del_error = None if code == 0 else _sanitize(err)
             code, out, err = _run(
