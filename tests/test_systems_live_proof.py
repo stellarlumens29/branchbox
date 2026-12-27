@@ -635,3 +635,99 @@ class ToolchainAndShortLineTests(unittest.TestCase):
             "POSTGRES-FORK-RESULT passed=false"))
         self.assertIn("reason=runner:", line)
         self.assertNotIn("abc123", line)
+
+
+class CleanupRetryRegressionTests(unittest.TestCase):
+    """Live cleanup=false / sweep-failed / detached races:
+    async removal must retry, missing counts as gone, transient
+    sweep failures a later pass repairs are not failures."""
+
+    def test_sweep_transient_failure_repaired_not_failed(self):
+        sweep_mod = load("cleanup_leaked_assets")
+        calls = {"remove": 0}
+
+        class NS:
+            def __init__(self, items): self._items = items
+            def list(self, **kw): return list(self._items)
+            def remove(self, _id, **kw):
+                calls["remove"] += 1
+                if calls["remove"] == 1:
+                    raise RuntimeError("in use busy")
+                self._items = [i for i in self._items
+                               if i.id != _id]
+            def stop(self, _id, **kw): pass
+            def unpin(self, _id): pass
+
+        class Item:
+            def __init__(self, id, name): self.id, self.name = id, name
+
+        class Client:
+            machine = NS([Item("m1", "branchbox-pg-source-x")])
+            point = NS([]); disk = NS([]); network = NS([])
+
+        counts = sweep_mod.sweep(Client())
+        self.assertTrue(counts["passed"])
+        self.assertEqual(counts["failed"], 0)
+        self.assertEqual(counts["reason"], "none")
+
+    def test_guest_cleanup_retries_network_remove(self):
+        gh = load("guest_host_live_slot")
+        state = {"net": 0}
+
+        class Machine:
+            def stop(self, *a, **k): pass
+            def remove(self, *a, **k): pass
+            def get(self, *a, **k): raise RuntimeError("not found")
+
+        class Network:
+            def remove(self, *a, **k):
+                state["net"] += 1
+                if state["net"] < 3:
+                    raise RuntimeError("in use")
+
+        class Client:
+            machine = Machine(); network = Network()
+
+        result = {"errors": {}}
+        self.assertTrue(gh._cleanup(
+            Client(), "m1", result, network_id="n1",
+            sleep=lambda s: None))
+        self.assertEqual(state["net"], 3)
+
+    def test_postgres_cleanup_retries_point_remove(self):
+        pg = load("postgres_fork_live")
+        state = {"point": 0}
+
+        class Point:
+            def unpin(self, *a, **k): pass
+            def remove(self, *a, **k):
+                state["point"] += 1
+                if state["point"] < 2:
+                    raise RuntimeError("still in use")
+
+        class Box:
+            client = type("C", (), {"point": Point()})()
+            def discard(self, *a, **k): pass
+            def discard_sandbox(self, *a, **k): pass
+
+        result = {"errors": {}}
+        self.assertTrue(pg._cleanup(
+            Box(), "src", "br", "pnt", result,
+            sleep=lambda s: None))
+
+    def test_ebpf_detach_del_error_but_gone_passes(self):
+        eb = load("ebpf_host_load_proof")
+
+        def runner(argv, **kw):
+            if "del" in argv:
+                return SimpleNamespace(
+                    returncode=1, stdout="",
+                    stderr="RTNETLINK answers: No such file")
+            return SimpleNamespace(returncode=0, stdout="",
+                                   stderr="")
+
+        result = {"errors": {}}
+        gone, clean = eb._detach("bbveth0", True, runner, result,
+                                 sleep=lambda s: None)
+        self.assertTrue(gone)
+        self.assertTrue(clean)

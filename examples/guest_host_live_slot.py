@@ -1205,44 +1205,57 @@ def _capture_diag(client, machine_id, settings, result):
         result["machine_log_error"] = startup_reason("log", error)
 
 
-def _cleanup(client, machine_id, result, *, network_id=None) -> bool:
-    """Stop, remove, and confirm the proof machine is gone, then
-    remove its network. Every step is attempted even when an
-    earlier one fails; the leg passes only when removal succeeded
-    AND a follow-up get no longer finds the machine AND the
-    network (when one was created) was removed."""
+def _cleanup(client, machine_id, result, *, network_id=None,
+             sleep=time.sleep, attempts=4) -> bool:
+    """Stop, remove, confirm gone, remove network -- with retries.
+
+    Removal is async on the worker: a single remove/network-remove
+    right after stop races it and fails in-use, leaking the asset
+    and failing cleanup=false live. Retry each removal a few
+    times with backoff; missing counts as gone. The leg passes
+    only when machine is verifiably gone and network removed."""
     errors = []
-    removed = machine_id is None
-    gone = machine_id is None
-    if machine_id is not None:
-        try:
-            client.machine.stop(machine_id, force=True, wait=True,
-                                timeout=60)
-        except Exception as error:  # noqa: BLE001 - removal tried
-            errors.append(f"stop: {_err(error)}")
-        removed = False
-        try:
-            client.machine.remove(machine_id)
-            removed = True
-        except Exception as error:  # noqa: BLE001 - leg failure
-            errors.append(f"remove: {_err(error)}")
-        gone = False
-        if removed:
+
+    def _missing(error):
+        text = f"{type(error).__name__} {error}".lower()
+        return any(k in text for k in
+                   ("not found", "missing", "no such", "gone"))
+
+    def _retry(label, fn):
+        last = None
+        for attempt in range(max(1, attempts)):
             try:
-                client.machine.get(machine_id)
-                errors.append("machine still gettable after remove")
-            except Exception:  # noqa: BLE001 - missing is the goal
-                gone = True
-    net_removed = network_id is None
-    if network_id is not None:
-        try:
-            client.network.remove(network_id)
-            net_removed = True
-        except Exception as error:  # noqa: BLE001 - leg failure
-            errors.append(f"network remove: {_err(error)}")
+                fn()
+                return True
+            except Exception as error:  # noqa: BLE001 - leg
+                if _missing(error):
+                    return True
+                last = error
+                if attempt + 1 < attempts:
+                    sleep(min(2.0 * (attempt + 1), 8.0))
+        errors.append(f"{label}: {_err(last)}")
+        return False
+
+    removed = gone = machine_id is None
+    if machine_id is not None:
+        _retry("stop", lambda: client.machine.stop(
+            machine_id, force=True, wait=True, timeout=60))
+        removed = _retry(
+            "remove", lambda: client.machine.remove(machine_id))
+        if removed:
+            def _confirm_gone():
+                try:
+                    client.machine.get(machine_id)
+                except Exception:  # noqa: BLE001 - missing=goal
+                    return
+                raise RuntimeError("machine still gettable")
+            gone = _retry("confirm-gone", _confirm_gone)
+    net_removed = network_id is None or _retry(
+        "network remove",
+        lambda: client.network.remove(network_id))
     if errors:
         result["errors"]["cleanup"] = "; ".join(errors)
-    return removed and gone and net_removed
+    return bool(removed and gone and net_removed)
 
 
 def main(argv=None):

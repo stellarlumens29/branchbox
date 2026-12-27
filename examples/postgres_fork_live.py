@@ -446,25 +446,45 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
     return 0 if result["passed"] else 1
 
 
-def _cleanup(box, source, branch, point, result) -> bool:
+def _cleanup(box, source, branch, point, result,
+             sleep=None, attempts=4) -> bool:
+    """Discard branch/source/point with retries: discard is async
+    and point-remove right after fork-discard fails in-use live,
+    leaking the point. Missing counts as cleaned."""
+    import time as _time
+    sleep = sleep or _time.sleep
     if box is None:
         return True
     errors = []
+
+    def _retry(label, fn):
+        last = None
+        for attempt in range(max(1, attempts)):
+            try:
+                fn()
+                return
+            except Exception as error:  # noqa: BLE001 - leg
+                text = f"{type(error).__name__} {error}".lower()
+                if any(k in text for k in
+                       ("not found", "missing", "no such")):
+                    return
+                last = error
+                if attempt + 1 < attempts:
+                    sleep(min(2.0 * (attempt + 1), 8.0))
+        errors.append(f"{label}: {_sanitize(last)}")
+
     if branch is not None:
-        try:
-            box.discard(branch, force=True)
-        except Exception as error:  # noqa: BLE001 - cleanup leg
-            errors.append(f"branch: {_sanitize(error)}")
+        _retry("branch", lambda: box.discard(branch, force=True))
     if source is not None:
-        try:
-            box.discard_sandbox(source)
-        except Exception as error:  # noqa: BLE001 - cleanup leg
-            errors.append(f"source: {_sanitize(error)}")
+        _retry("source", lambda: box.discard_sandbox(source))
     if point is not None:
-        try:
+        def _remove_point():
+            try:
+                box.client.point.unpin(point)
+            except Exception:  # noqa: BLE001 - remove decides
+                pass
             box.client.point.remove(point)
-        except Exception as error:  # noqa: BLE001 - cleanup leg
-            errors.append(f"point: {_sanitize(error)}")
+        _retry("point", _remove_point)
     if errors:
         result["errors"]["cleanup"] = "; ".join(errors)[:400]
     return not errors

@@ -94,7 +94,7 @@ PYTHONPATH=src python3 examples/prompt_injection_harness.py --json
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-Measured on the author's machine: harness ≈0.7 s, full suite 460 tests
+Measured on the author's machine: harness ≈0.7 s, full suite 464 tests
 passing.
 
 ### Real-cluster subset (measured 23 Dec 2026)

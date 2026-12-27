@@ -86,7 +86,13 @@ def sweep(client, passes=3) -> dict:
                 counts["machines"] += 1
             except Exception:  # noqa: BLE001 - retry after stop
                 try:
-                    client.machine.stop(machine.id, force=True)
+                    # wait=True: remove right after an async stop
+                    # races the worker and fails in-use live.
+                    try:
+                        client.machine.stop(machine.id, force=True,
+                                            wait=True, timeout=60)
+                    except TypeError:
+                        client.machine.stop(machine.id, force=True)
                     client.machine.remove(machine.id, disks="all")
                     counts["machines"] += 1
                 except Exception as error:  # noqa: BLE001
@@ -105,6 +111,10 @@ def sweep(client, passes=3) -> dict:
             remaining.add("points-unknown")
         for point in points:
             try:
+                try:
+                    client.point.unpin(point.id)
+                except Exception:  # noqa: BLE001 - remove decides
+                    pass
                 client.point.remove(point.id)
                 counts["points"] += 1
             except Exception as error:  # noqa: BLE001
@@ -125,6 +135,10 @@ def sweep(client, passes=3) -> dict:
             remaining.add("disks-unknown")
         for disk in disks:
             try:
+                try:
+                    client.disk.unpin(disk.id)
+                except Exception:  # noqa: BLE001 - remove decides
+                    pass
                 client.disk.remove(disk.id)
                 counts["disks"] += 1
             except Exception as error:  # noqa: BLE001
@@ -155,8 +169,16 @@ def sweep(client, passes=3) -> dict:
         if not remaining:
             break
     counts["passed"] = not remaining
-    if remaining and counts["reason"] == "none":
-        counts["reason"] = "in-use"
+    if not remaining:
+        # A failure a later pass repaired is not a failure of
+        # the sweep; counting it made passed=true failed=N
+        # lines the runner read as a failed sweep.
+        counts["failed"] = 0
+        counts["reason"] = "none"
+    else:
+        counts["failed"] = max(counts["failed"], len(remaining))
+        if counts["reason"] == "none":
+            counts["reason"] = "in-use"
     return counts
 
 

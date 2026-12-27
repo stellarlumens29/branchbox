@@ -574,31 +574,39 @@ def run_proof(*, interface, allow, probe_allow=None,
     return 0 if result["passed"] else 1
 
 
-def _detach(interface, attached, runner, result):
-    """Always attempt removal of OUR filter only (pref+handle --
-    a bare egress delete would remove every tenant's filter);
-    detached/cleanup pass only when ours is verifiably gone.
-    Other filters remaining on the interface are not ours to
-    delete and do not fail cleanup."""
+def _detach(interface, attached, runner, result, sleep=None,
+            attempts=3):
+    """Remove OUR filter only (pref+handle), retrying: tc del can
+    race clsact teardown and report error while the filter is in
+    fact gone -- verified-gone is the verdict, not the del exit
+    code alone. Other tenants' filters never fail cleanup."""
+    import time as _time
+    sleep = sleep or _time.sleep
     if not attached:
         return True, True
     errors = []
-    try:
-        code, out, err = _run(
-            ["tc", "filter", "del", "dev", interface, "egress",
-             "pref", FILTER_PREF, "handle", FILTER_HANDLE],
-            runner)
-        if code != 0:
-            errors.append(f"filter del: {_sanitize(err)}")
-        code, out, err = _run(
-            ["tc", "filter", "show", "dev", interface, "egress"],
-            runner)
-        gone = code == 0 and not _filter_present(out)
-    except Exception as error:  # noqa: BLE001 - cleanup leg
-        # A missing tc / runner timeout in finally must fail
-        # the cleanup leg, never swallow the short result line.
-        errors.append(f"detach: {_sanitize(error)}")
-        gone = False
+    gone = False
+    for attempt in range(max(1, attempts)):
+        try:
+            code, out, err = _run(
+                ["tc", "filter", "del", "dev", interface, "egress",
+                 "pref", FILTER_PREF, "handle", FILTER_HANDLE],
+                runner)
+            del_error = None if code == 0 else _sanitize(err)
+            code, out, err = _run(
+                ["tc", "filter", "show", "dev", interface,
+                 "egress"], runner)
+            gone = code == 0 and not _filter_present(out)
+            if gone:
+                errors = []
+                break
+            errors = [f"filter del: {del_error}"] if del_error \
+                else []
+        except Exception as error:  # noqa: BLE001 - cleanup leg
+            errors = [f"detach: {_sanitize(error)}"]
+            gone = False
+        if attempt + 1 < attempts:
+            sleep(1.0 * (attempt + 1))
     if errors or not gone:
         result["errors"]["cleanup"] = "; ".join(errors)[:400] \
             or "filter still visible after detach"
