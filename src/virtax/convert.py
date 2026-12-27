@@ -275,13 +275,42 @@ def create_machine_request(*, from_, name=None, labels=None, tags=None,
     return request
 
 
+def _ingress_port(value, what="port") -> int:
+    """One ingress port, strictly: a real int in 1..65535.
+
+    bool/float/str ports are refused, never coerced -- int(True)==1,
+    int(80.9)==80 and int("80")==80 would each silently publish a
+    port nobody named, and 0/>65535/from>to must fail here with a
+    ValueError, not as a wire error or a KeyError on missing keys."""
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not 1 <= value <= 65535:
+        raise ValueError(f"bad ingress {what}: {value!r} "
+                         "(want int in 1..65535)")
+    return value
+
+
 def port_or_range_in(port) -> dict:
-    """int -> {port}, {from,to}/(from,to) -> {ports:{from,to}} (PortOrRange)."""
+    """int -> {port}, {from,to}/(from,to) -> {ports:{from,to}} (PortOrRange).
+
+    Strict like egress ports: exact keys, int bounds in 1..65535,
+    from <= to; anything else raises ValueError."""
     if isinstance(port, dict):
-        return {"ports": {"from": port["from"], "to": port["to"]}}
-    if isinstance(port, (tuple, list)):
-        return {"ports": {"from": port[0], "to": port[1]}}
-    return {"port": int(port)}
+        if set(port) != {"from", "to"}:
+            raise ValueError(f"bad ingress port range: {port!r} "
+                             "(want exactly {'from', 'to'})")
+        lo, hi = port["from"], port["to"]
+    elif isinstance(port, (tuple, list)):
+        if len(port) != 2:
+            raise ValueError(f"bad ingress port range: {port!r} "
+                             "(want a (from, to) pair)")
+        lo, hi = port
+    else:
+        return {"port": _ingress_port(port)}
+    lo = _ingress_port(lo, "port range from")
+    hi = _ingress_port(hi, "port range to")
+    if lo > hi:
+        raise ValueError(f"bad ingress port range: {port!r} (from > to)")
+    return {"ports": {"from": lo, "to": hi}}
 
 
 def address_blocks_in(blocks) -> dict:
@@ -315,18 +344,54 @@ def address_blocks_in(blocks) -> dict:
     return {"from": {"blocks": out}}
 
 
-def target_in(to) -> dict:
-    """Port target {machine, net, port} (dict or object attrs)."""
+def _target_fields(to, keys, what) -> dict:
+    """Exact-key dict / attribute object -> {key: value}.
+
+    Missing or extra keys and missing attributes raise ValueError
+    here, never a bare KeyError/AttributeError from deep in a
+    request builder, and an unknown key is never silently dropped
+    (a typo'd 'nets' must not publish to a default net)."""
     if isinstance(to, dict):
-        return {"machine": ref(to["machine"]), "net": to["net"],
-                "port": int(to["port"])}
-    return {"machine": ref(to.machine), "net": to.net, "port": int(to.port)}
+        if set(to) != set(keys):
+            raise ValueError(f"bad {what} target: {to!r} "
+                             f"(want exactly {sorted(keys)})")
+        return {key: to[key] for key in keys}
+    fields = {}
+    for key in keys:
+        if not hasattr(to, key):
+            raise ValueError(f"bad {what} target: {to!r} "
+                             f"(missing {key!r})")
+        fields[key] = getattr(to, key)
+    return fields
+
+
+def _machine_ref(value, what) -> str:
+    machine = value if isinstance(value, str) \
+        else getattr(value, "id", None)
+    if not isinstance(machine, str) or not machine:
+        raise ValueError(f"bad {what} target machine: {value!r}")
+    return machine
+
+
+def target_in(to) -> dict:
+    """Port target {machine, net, port} (dict or object attrs).
+
+    Strict: exact keys, net a non-empty str name, port an int in
+    1..65535 (see _ingress_port)."""
+    fields = _target_fields(to, ("machine", "net", "port"), "ingress")
+    net = fields["net"]
+    if not isinstance(net, str) or not net:
+        raise ValueError(f"bad ingress target net: {net!r} "
+                         "(want a non-empty net name str)")
+    return {"machine": _machine_ref(fields["machine"], "ingress"),
+            "net": net, "port": _ingress_port(fields["port"])}
 
 
 def host_target_in(to) -> dict:
-    if isinstance(to, dict):
-        return {"machine": ref(to["machine"]), "port": int(to["port"])}
-    return {"machine": ref(to.machine), "port": int(to.port)}
+    """Host target {machine, port}; strict like target_in."""
+    fields = _target_fields(to, ("machine", "port"), "host")
+    return {"machine": _machine_ref(fields["machine"], "host"),
+            "port": _ingress_port(fields["port"])}
 
 
 def certificate_choice_in(certificate) -> dict:

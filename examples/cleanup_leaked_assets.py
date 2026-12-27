@@ -6,8 +6,11 @@ worker memory/CPU, so later runs die "no worker has room for
 the machine" even though nothing real is running -- the leak
 wedges the proof exactly like the stale registry daemon did.
 
-Scope is deliberately narrow: only assets whose name starts
-with a Branchbox proof prefix are removed. Operator machines,
+Scope is deliberately narrow: only assets whose name matches
+a full Branchbox proof-name shape (role + run suffix, see
+_ours) are removed -- never a bare prefix match, which would
+delete an operator asset merely named branchbox-pg-*. Operator
+machines,
 other tenants, and unnamed assets are never touched. Order is
 machines (with their disks) -> points -> unused named disks ->
 networks, repeated for a few passes because a network only
@@ -25,16 +28,35 @@ import os
 import re
 import sys
 
-# Proof asset name prefixes. Guest/host: branchbox-guest-host-
-# proof[-net]-<suffix>. Postgres: branchbox-pg-source/point/
-# branch-<suffix>, fork networks branchbox-branchbox-pg-... .
+# Proof asset name shapes. Guest/host:
+# branchbox-guest-host-proof[-net]-<run-suffix>. Postgres:
+# branchbox-pg-source/point/branch-<run-suffix>, own fork/sandbox
+# networks branchbox-branchbox-pg-source/branch-<...>-<hex>.
+# A bare prefix is NOT enough: branchbox-pg-backup,
+# branchbox-pg-disk, branchbox-guest-host-proof and
+# branchbox-guest-host-proof-net (no run suffix) are operator-
+# looking names and are never swept. Residual: an operator asset
+# deliberately named exactly like a proof run is indistinguishable
+# from a leak by name alone.
+_SUFFIX = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+_PROOF_NAME = re.compile(
+    r"branchbox-guest-host-proof(?:-net)?-" + _SUFFIX
+    + r"|branchbox-pg-(?:source|point|branch)-" + _SUFFIX
+    + r"|branchbox-branchbox-pg-(?:source|branch)-" + _SUFFIX)
 PREFIXES = ("branchbox-guest-host-proof", "branchbox-pg-",
             "branchbox-branchbox-pg-")
 NETWORK_PREFIXES = PREFIXES
 
 
-def _ours(name, prefixes=PREFIXES) -> bool:
-    return isinstance(name, str) and name.startswith(prefixes)
+def _ours(name, prefixes=None) -> bool:
+    # ``prefixes`` kept for call-site compatibility; the shape
+    # check above is the scope, for every asset kind.
+    # The bare network name would otherwise parse as the machine
+    # shape with run suffix "net".
+    if name == "branchbox-guest-host-proof-net":
+        return False
+    return isinstance(name, str) and len(name) <= 200 \
+        and _PROOF_NAME.fullmatch(name) is not None
 
 
 def _reason(error) -> str:
@@ -61,16 +83,28 @@ def sweep(client, passes=3) -> dict:
     classified so the short line names the class. A list call
     failing outright is a failure too (assets unknown != clean).
     """
+    if isinstance(passes, bool) or not isinstance(passes, int) \
+            or not 1 <= passes <= 5:
+        raise ValueError("passes must be an int in 1..5")
     counts = {"machines": 0, "points": 0, "disks": 0,
               "networks": 0, "failed": 0, "reason": "none"}
     remaining = set()
+    removed_ids = {kind: set() for kind in
+                   ("machines", "points", "disks", "networks")}
+
+    def mark_removed(kind, asset_id):
+        # The same id can be listed again on a later pass (stale
+        # list, remove-then-missing): count each asset once.
+        if asset_id not in removed_ids[kind]:
+            removed_ids[kind].add(asset_id)
+            counts[kind] += 1
 
     def note_failure(error):
         counts["failed"] += 1
         if counts["reason"] == "none":
             counts["reason"] = _reason(error)
 
-    for _ in range(max(1, passes)):
+    for _ in range(passes):
         remaining = set()
         # Machines first: they hold the worker room.
         try:
@@ -83,7 +117,7 @@ def sweep(client, passes=3) -> dict:
         for machine in machines:
             try:
                 client.machine.remove(machine.id, disks="all")
-                counts["machines"] += 1
+                mark_removed("machines", machine.id)
             except Exception:  # noqa: BLE001 - retry after stop
                 try:
                     # wait=True: remove right after an async stop
@@ -94,10 +128,10 @@ def sweep(client, passes=3) -> dict:
                     except TypeError:
                         client.machine.stop(machine.id, force=True)
                     client.machine.remove(machine.id, disks="all")
-                    counts["machines"] += 1
+                    mark_removed("machines", machine.id)
                 except Exception as error:  # noqa: BLE001
                     if _reason(error) == "missing":
-                        counts["machines"] += 1
+                        mark_removed("machines", machine.id)
                     else:
                         note_failure(error)
                         remaining.add(machine.id)
@@ -116,10 +150,10 @@ def sweep(client, passes=3) -> dict:
                 except Exception:  # noqa: BLE001 - remove decides
                     pass
                 client.point.remove(point.id)
-                counts["points"] += 1
+                mark_removed("points", point.id)
             except Exception as error:  # noqa: BLE001
                 if _reason(error) == "missing":
-                    counts["points"] += 1
+                    mark_removed("points", point.id)
                 else:
                     note_failure(error)
                     remaining.add(point.id)
@@ -140,10 +174,10 @@ def sweep(client, passes=3) -> dict:
                 except Exception:  # noqa: BLE001 - remove decides
                     pass
                 client.disk.remove(disk.id)
-                counts["disks"] += 1
+                mark_removed("disks", disk.id)
             except Exception as error:  # noqa: BLE001
                 if _reason(error) == "missing":
-                    counts["disks"] += 1
+                    mark_removed("disks", disk.id)
                 else:
                     note_failure(error)
                     remaining.add(disk.id)
@@ -159,10 +193,10 @@ def sweep(client, passes=3) -> dict:
         for network in networks:
             try:
                 client.network.remove(network.id)
-                counts["networks"] += 1
+                mark_removed("networks", network.id)
             except Exception as error:  # noqa: BLE001
                 if _reason(error) == "missing":
-                    counts["networks"] += 1
+                    mark_removed("networks", network.id)
                 else:
                     note_failure(error)
                     remaining.add(network.id)

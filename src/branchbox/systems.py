@@ -10,7 +10,7 @@ branching is a plan + safety validator over point forks, not a
 reimplementation of PostgreSQL storage.
 """
 from __future__ import annotations
-import hashlib, ipaddress, json, math, re
+import hashlib, ipaddress, json, math, re, threading
 from urllib.parse import quote
 from dataclasses import dataclass, field
 
@@ -23,6 +23,11 @@ class WarmPool:
     slo_p95_ms: float = 500.0
     warm: list = field(default_factory=list)
     active: list = field(default_factory=list)
+    # Guards warm/active: concurrent acquire/release/plan from
+    # worker threads must not lose updates or hand one branch to
+    # two callers. RLock so composed calls may re-enter.
+    _lock: object = field(default_factory=threading.RLock,
+                          repr=False, compare=False)
     def __post_init__(self):
         if isinstance(self.target_warm,bool) or not isinstance(self.target_warm,int) or self.target_warm<0: raise ValueError("target_warm")
         if isinstance(self.max_branches,bool) or not isinstance(self.max_branches,int) or self.max_branches<self.target_warm: raise ValueError("max_branches")
@@ -31,22 +36,25 @@ class WarmPool:
     def plan(self, queue_depth: int, p95_ms: float) -> dict:
         if isinstance(queue_depth,bool) or not isinstance(queue_depth,int) or queue_depth < 0: raise ValueError("queue_depth")
         if isinstance(p95_ms,bool) or not isinstance(p95_ms,(int,float)) or not math.isfinite(p95_ms) or p95_ms < 0: raise ValueError("p95_ms")
-        want = min(self.max_branches, self.target_warm + queue_depth)
-        if p95_ms > self.slo_p95_ms: want = min(self.max_branches, want + 1)
-        have = len(self.warm) + len(self.active)
-        return {"fork": max(0, want - have), "drain": max(0, have - want),
-                "want": want, "slo_breach": p95_ms > self.slo_p95_ms}
+        with self._lock:
+            want = min(self.max_branches, self.target_warm + queue_depth)
+            if p95_ms > self.slo_p95_ms: want = min(self.max_branches, want + 1)
+            have = len(self.warm) + len(self.active)
+            return {"fork": max(0, want - have), "drain": max(0, have - want),
+                    "want": want, "slo_breach": p95_ms > self.slo_p95_ms}
     def acquire(self):
-        if not self.warm: return None
-        b = self.warm.pop()
-        if not any(x is b for x in self.active): self.active.append(b)
-        return b
+        with self._lock:
+            if not self.warm: return None
+            b = self.warm.pop()
+            if not any(x is b for x in self.active): self.active.append(b)
+            return b
     def release(self, b, *, healthy: bool = True):
-        was_active=any(x is b for x in self.active)
-        self.active=[x for x in self.active if x is not b]
-        if not was_active: return "unknown"
-        if healthy and not any(x is b for x in self.warm) and len(self.warm) < self.target_warm: self.warm.append(b)
-        return "warm" if healthy and any(x is b for x in self.warm) else "discard"
+        with self._lock:
+            was_active=any(x is b for x in self.active)
+            self.active=[x for x in self.active if x is not b]
+            if not was_active: return "unknown"
+            if healthy and not any(x is b for x in self.warm) and len(self.warm) < self.target_warm: self.warm.append(b)
+            return "warm" if healthy and any(x is b for x in self.warm) else "discard"
 
 # --- Hitless ingress drain (sluice-class L7) ---
 @dataclass
@@ -56,40 +64,51 @@ class Endpoint:
 class IngressRouter:
     """Weighted L7 routing with hitless drain: a draining endpoint gets
     no new requests but existing inflight completes (0 RST by design)."""
-    def __init__(self): self.endpoints: dict[str, Endpoint] = {}
+    def __init__(self):
+        self.endpoints: dict[str, Endpoint] = {}
+        # Guards endpoints + Endpoint.state/inflight: concurrent
+        # route/complete/drain must not lose inflight updates (a
+        # lost decrement wedges drain forever; a lost increment
+        # drains under live requests). RLock: canary() -> drain().
+        self._lock = threading.RLock()
     def add(self, name, weight=100):
-        if not isinstance(name,str) or not name or len(name)>128: raise ValueError("name")
-        if name in self.endpoints: raise ValueError("duplicate endpoint")
-        if isinstance(weight,bool) or not isinstance(weight,int) or not 1<=weight<=1000000: raise ValueError("weight must be positive int")
-        self.endpoints[name] = Endpoint(name, weight)
+        with self._lock:
+            if not isinstance(name,str) or not name or len(name)>128: raise ValueError("name")
+            if name in self.endpoints: raise ValueError("duplicate endpoint")
+            if isinstance(weight,bool) or not isinstance(weight,int) or not 1<=weight<=1000000: raise ValueError("weight must be positive int")
+            self.endpoints[name] = Endpoint(name, weight)
     def route(self, key: str):
         if not isinstance(key,str): raise ValueError("key must be str")
-        live = [e for e in self.endpoints.values() if e.state == "serving"]
-        if not live: return None
-        total = sum(e.weight for e in live)
-        slot = int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % total
-        for e in live:
-            if slot < e.weight: e.inflight += 1; return e.name
-            slot -= e.weight
-        live[-1].inflight += 1; return live[-1].name
+        with self._lock:
+            live = [e for e in self.endpoints.values() if e.state == "serving"]
+            if not live: return None
+            total = sum(e.weight for e in live)
+            slot = int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % total
+            for e in live:
+                if slot < e.weight: e.inflight += 1; return e.name
+                slot -= e.weight
+            live[-1].inflight += 1; return live[-1].name
     def complete(self, name):
-        if name not in self.endpoints: raise ValueError("unknown endpoint")
-        e = self.endpoints[name]; e.inflight = max(0, e.inflight - 1)
-        if e.state == "draining" and e.inflight == 0: e.state = "drained"
-        return e.state
+        with self._lock:
+            if name not in self.endpoints: raise ValueError("unknown endpoint")
+            e = self.endpoints[name]; e.inflight = max(0, e.inflight - 1)
+            if e.state == "draining" and e.inflight == 0: e.state = "drained"
+            return e.state
     def drain(self, name):
-        if name not in self.endpoints: raise ValueError("unknown endpoint")
-        e = self.endpoints[name]
-        e.state = "drained" if e.inflight == 0 else "draining"
-        return e.state
+        with self._lock:
+            if name not in self.endpoints: raise ValueError("unknown endpoint")
+            e = self.endpoints[name]
+            e.state = "drained" if e.inflight == 0 else "draining"
+            return e.state
     def canary(self, name, percent: int, error_rate: float, max_error: float = 0.01):
         """SLO auto-rollback decision for a canary endpoint."""
-        if name not in self.endpoints: raise ValueError("unknown endpoint")
-        if isinstance(percent,bool) or not isinstance(percent,int) or not 0 <= percent <= 100: raise ValueError("percent")
-        if any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) or not 0<=x<=1 for x in (error_rate,max_error)): raise ValueError("error rate")
-        if error_rate > max_error:
-            self.drain(name); return {"action": "rollback", "reason": "slo_breach"}
-        return {"action": "promote" if percent >= 100 else "hold", "percent": percent}
+        with self._lock:
+            if name not in self.endpoints: raise ValueError("unknown endpoint")
+            if isinstance(percent,bool) or not isinstance(percent,int) or not 0 <= percent <= 100: raise ValueError("percent")
+            if any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) or not 0<=x<=1 for x in (error_rate,max_error)): raise ValueError("error rate")
+            if error_rate > max_error:
+                self.drain(name); return {"action": "rollback", "reason": "slo_breach"}
+            return {"action": "promote" if percent >= 100 else "hold", "percent": percent}
 
 # --- Postgres branching (vxpg-class) ---
 @dataclass

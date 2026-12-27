@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import ipaddress
 import json
 import posixpath
@@ -727,26 +728,47 @@ class _Base:
             if isinstance(identity["execs"], bool) or \
                     not isinstance(identity["execs"], int) or \
                     identity["execs"] < 0: return False
-            for field_name in ("branch", "machine", "point", "egress",
-                               "state"):
+            for field_name in ("branch", "machine", "point"):
                 if not isinstance(identity[field_name], str) or \
                         not identity[field_name]: return False
-            for field_name in ("parent", "marker_sha256", "network"):
+            # Documented labels only: Branch.egress is a
+            # normalize_egress label (off/open/allowlist/custom for
+            # raw rules) and Branch.state is running|hibernated.
+            # Any other string is a forged/re-labelled bundle, even
+            # if its digest was recomputed to match.
+            if identity["egress"] not in ("off", "open", "allowlist",
+                                          "custom"): return False
+            if identity["state"] not in ("running", "hibernated"):
+                return False
+            for field_name in ("parent", "network"):
                 if identity[field_name] is not None and \
                         not isinstance(identity[field_name], str):
                     return False
+            marker = identity["marker_sha256"]
+            if marker is not None and (not isinstance(marker, str)
+                    or len(marker) != 64 or any(
+                        c not in "0123456789abcdef" for c in marker)):
+                return False
             timeline=bundle.get("timeline", [])
             if not isinstance(timeline, list): return False
+            # Bounded work: an unbounded timeline / step is a DoS
+            # against any verifier handed an untrusted bundle.
+            if len(timeline) > 10000: return False
             chain="0"*64
             for step in timeline:
                 if not isinstance(step, dict): return False
                 raw={k:v for k,v in step.items() if k!="chain"}
                 payload=json.dumps({"prev":chain,"step":raw},sort_keys=True,
                                    separators=(",",":"),allow_nan=False)
+                if len(payload.encode()) > 65536: return False
                 chain=hashlib.sha256(payload.encode()).hexdigest()
-                if chain != step.get("chain"): return False
-            return cls._attestation_digest(identity, chain) == \
-                bundle.get("timeline_digest")
+                step_chain = step.get("chain")
+                if not isinstance(step_chain, str) or not \
+                        hmac.compare_digest(chain, step_chain):
+                    return False
+            digest = bundle.get("timeline_digest")
+            return isinstance(digest, str) and hmac.compare_digest(
+                cls._attestation_digest(identity, chain), digest)
         except (TypeError,ValueError,RecursionError):
             return False
     def meter(self) -> dict:
@@ -990,20 +1012,22 @@ class Branchbox(_Base):
         self._check_fork_point(point, acknowledge_data_disks)
         presets = [normalize_egress(e, allow)
                    for e in (egresses or [egress] * count)]
+        pinned = False
         if pin_point:
             self.client.point.pin(point)
-        shared = None if isolate else self.ensure_network()
-        names = []
-        for i in range(count):
-            wanted = f"{prefix}-{i}"
-            name = wanted
-            n = 2
-            while name in self.branches or name in names:
-                name = f"{wanted}-{n}"
-                n += 1
-            names.append(name)
+            pinned = True
         made: list[Branch] = []
         try:
+            shared = None if isolate else self.ensure_network()
+            names = []
+            for i in range(count):
+                wanted = f"{prefix}-{i}"
+                name = wanted
+                n = 2
+                while name in self.branches or name in names:
+                    name = f"{wanted}-{n}"
+                    n += 1
+                names.append(name)
             for name, (label, value) in zip(names, presets):
                 image = self.client.image.point(point)
                 # Same-network traffic is not egress-filtered (measured
@@ -1021,10 +1045,29 @@ class Branchbox(_Base):
                         try: self.client.network.remove(network)
                         except Exception: pass
                     raise
-                branch=self._register(name, machine, point, label, ttl,
-                                      parent=parent, egress_value=value,
-                                      network=network,
-                                      own_network=shared is None)
+                try:
+                    branch=self._register(name, machine, point, label, ttl,
+                                          parent=parent, egress_value=value,
+                                          network=network,
+                                          own_network=shared is None)
+                except BaseException:
+                    # Register failed after the machine exists: it is
+                    # in no registry (or half-registered if _emit
+                    # raised after insertion), so discard() can never
+                    # reach it. Remove machine + own network here or
+                    # both leak on the cluster.
+                    self.branches.pop(name, None)
+                    try:
+                        self.client.machine.stop(machine, force=True,
+                                                 wait=True)
+                    except Exception: pass
+                    try:
+                        self.client.machine.remove(machine, disks="boot")
+                    except Exception: pass
+                    if shared is None:
+                        try: self.client.network.remove(network)
+                        except Exception: pass
+                    raise
                 made.append(branch); self._verify_branch(branch)
         except BaseException:
             for branch in made:
@@ -1032,6 +1075,11 @@ class Branchbox(_Base):
                     self.discard(branch, force=True)
                 except Exception:
                     pass        # best effort; original error wins
+            if pinned:
+                # Only unpin a pin this fork took; a pin the caller
+                # already held must survive a failed fork.
+                try: self.client.point.unpin(point)
+                except Exception: pass
             raise
         return made
 
@@ -1408,8 +1456,16 @@ class AsyncBranchbox(_Base):
     clock: Clock = time.monotonic
     default_ttl: float | None = None
     max_output_bytes: int = 16*1024*1024
-    _network_lock: object = field(default_factory=asyncio.Lock,
+    # Lazy per running loop (see ensure_network): an asyncio.Lock
+    # created at construction can bind to a loop that is wrong or
+    # already closed by the time the box is used (asyncio.run()
+    # twice, box built outside async context).
+    _network_lock: object = field(default=None,
                                   repr=False, compare=False)
+    _network_lock_loop: object = field(default=None,
+                                       repr=False, compare=False)
+    _network_lock_guard: object = field(
+        default_factory=threading.Lock, repr=False, compare=False)
     # Eager (not lazy) so parallel run_all threads cannot race creating
     # the lock/journal/marker containers themselves.
     _event_lock: object = field(default_factory=threading.Lock,
@@ -1424,7 +1480,15 @@ class AsyncBranchbox(_Base):
                                    repr=False, compare=False)
 
     async def ensure_network(self, name: str = "branchbox"):
-        async with self._network_lock:
+        loop = asyncio.get_running_loop()
+        with self._network_lock_guard:
+            if self._network_lock is None or \
+                    self._network_lock_loop is not loop or \
+                    self._network_lock_loop.is_closed():
+                self._network_lock = asyncio.Lock()
+                self._network_lock_loop = loop
+            lock = self._network_lock
+        async with lock:
             if self.network is None:
                 self.network = await self.client.network.create(name=name)
             return self.network
@@ -1525,46 +1589,82 @@ class AsyncBranchbox(_Base):
         self._check_fork_point(point, acknowledge_data_disks)
         presets = [normalize_egress(e, allow)
                    for e in (egresses or [egress] * count)]
+        pinned = False
         if pin_point:
             await self.client.point.pin(point)
-        shared = None if isolate else await self.ensure_network()
-        names = []
-        for i in range(count):
-            wanted = f"{prefix}-{i}"
-            name, n = wanted, 2
-            while name in self.branches or name in names:
-                name = f"{wanted}-{n}"
-                n += 1
-            names.append(name)
-
+            pinned = True
         created: list[Branch] = []
-        async def make(name, label, value):
-            image = await self.client.image.point(point)
-            network = shared or await self.client.network.create(
-                name=f"branchbox-{name}-{secrets.token_hex(3)}")
-            try:
-                machine = await self.client.machine.create(
-                    from_=image, name=name,
-                    devices=[self.client.machine.net(network, egress=value)],
-                    wait=True, timeout=create_timeout)
-            except BaseException:
-                if shared is None:
-                    try: await self.client.network.remove(network)
-                    except Exception: pass
-                raise
-            branch=self._register(name, machine, point, label, ttl,
-                                  parent=parent, egress_value=value,
-                                  network=network,
-                                  own_network=shared is None)
-            # Track before verify: a verify failure must still clean up
-            # the registered branch+machine, not leak them.
-            created.append(branch)
-            return await self._verify_branch(branch)
+        try:
+            shared = None if isolate else await self.ensure_network()
+            names = []
+            for i in range(count):
+                wanted = f"{prefix}-{i}"
+                name, n = wanted, 2
+                while name in self.branches or name in names:
+                    name = f"{wanted}-{n}"
+                    n += 1
+                names.append(name)
 
-        results = await asyncio.gather(
-            *(make(n, label, value) for n, (label, value)
-              in zip(names, presets)),
-            return_exceptions=True)
+            async def make(name, label, value):
+                image = await self.client.image.point(point)
+                network = shared or await self.client.network.create(
+                    name=f"branchbox-{name}-{secrets.token_hex(3)}")
+                try:
+                    machine = await self.client.machine.create(
+                        from_=image, name=name,
+                        devices=[self.client.machine.net(network, egress=value)],
+                        wait=True, timeout=create_timeout)
+                except BaseException:
+                    if shared is None:
+                        try: await self.client.network.remove(network)
+                        except Exception: pass
+                    raise
+                try:
+                    branch=self._register(name, machine, point, label, ttl,
+                                          parent=parent, egress_value=value,
+                                          network=network,
+                                          own_network=shared is None)
+                except BaseException:
+                    # Register failed after the machine exists: no
+                    # registry entry reaches it, so remove machine +
+                    # own network here or both leak (sync mirror).
+                    self.branches.pop(name, None)
+                    try:
+                        await self.client.machine.stop(
+                            machine, force=True, wait=True)
+                    except Exception: pass
+                    try:
+                        await self.client.machine.remove(
+                            machine, disks="boot")
+                    except Exception: pass
+                    if shared is None:
+                        try: await self.client.network.remove(network)
+                        except Exception: pass
+                    raise
+                # Track before verify: a verify failure must still clean up
+                # the registered branch+machine, not leak them.
+                created.append(branch)
+                return await self._verify_branch(branch)
+
+            results = await asyncio.gather(
+                *(make(n, label, value) for n, (label, value)
+                  in zip(names, presets)),
+                return_exceptions=True)
+        except BaseException:
+            # Includes cancellation of the gather itself, where the
+            # per-branch results never arrive.
+            for branch in created:
+                try:
+                    await asyncio.shield(
+                        self.discard(branch, force=True))
+                except Exception:
+                    pass
+            if pinned:
+                try:
+                    await asyncio.shield(
+                        self.client.point.unpin(point))
+                except Exception: pass
+            raise
         made = [r for r in results if isinstance(r, Branch)]
         errors = [r for r in results if isinstance(r, BaseException)]
         if errors:
@@ -1573,6 +1673,10 @@ class AsyncBranchbox(_Base):
                     await self.discard(branch, force=True)
                 except Exception:
                     pass
+            if pinned:
+                # Only unpin a pin this fork took.
+                try: await self.client.point.unpin(point)
+                except Exception: pass
             raise errors[0]
         # gather preserves input order; made is already in branch order
         return made
