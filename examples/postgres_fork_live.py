@@ -15,7 +15,10 @@ itself a leg, so a leak fails the run.
     VIRTAX_API=<cluster> VIRTAX_API_KEY=<key> \
         python3 examples/postgres_fork_live.py
 
-Prints one short POSTGRES-FORK-RESULT line (verdict, failed
+Prints one short POSTGRES-FORK-RESULT line on EVERY exit --
+including import/config/runner crashes before the first leg
+(a leg that dies silently reads as no-short-line and hides
+the cause) -- (verdict, failed
 legs, classified stage:reason on failure -- no ids, no raw log
 text, no secrets) followed by one POSTGRES-FORK-PROOF JSON
 line. BRANCHBOX_PG_QUIET=1 prints only the short line. Exit 0
@@ -187,9 +190,6 @@ def _wait_ready(box, machine, deadline, now, sleep):
 
 def run_proof(box=None, *, env=None, now=time.monotonic,
               sleep=time.sleep) -> int:
-    from branchbox.systems import (PostgresBranchPlan,
-                                   postgres_fork_evidence)
-
     result = {leg: False for leg in LEGS}
     result.update({"ids": {}, "errors": {}})
     try:
@@ -197,6 +197,15 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
     except ValueError as error:
         result["cleanup"] = True
         result["reason"] = classify("config", error)
+        result.update(evaluate(result))
+        _print(result, env)
+        return 2
+    try:
+        from branchbox.systems import (PostgresBranchPlan,
+                                       postgres_fork_evidence)
+    except Exception as error:  # noqa: BLE001 - short line
+        result["cleanup"] = True
+        result["reason"] = classify("import", error)
         result.update(evaluate(result))
         _print(result, env)
         return 2
@@ -312,10 +321,14 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
                 box.client.close()
             except Exception:  # noqa: BLE001 - best effort
                 pass
-    result.update(evaluate(result))
-    result["fork_evidence"] = postgres_fork_evidence(result)
-    if result["passed"] != result["fork_evidence"]["passed"]:
+    try:
+        result.update(evaluate(result))
+        result["fork_evidence"] = postgres_fork_evidence(result)
+        if result["passed"] != result["fork_evidence"]["passed"]:
+            result["passed"] = False
+    except Exception as error:  # noqa: BLE001 - short line
         result["passed"] = False
+        result.setdefault("reason", classify("evidence", error))
     _print(result, env)
     return 0 if result["passed"] else 1
 
@@ -353,7 +366,14 @@ def _print(result, env=None):
 
 
 def main() -> int:
-    return run_proof()
+    try:
+        return run_proof()
+    except Exception as error:  # noqa: BLE001 - short line always
+        print("POSTGRES-FORK-RESULT passed=false "
+              "failed=" + ",".join(LEGS)
+              + " reason=" + classify("runner", error)
+              + " cleanup=false", flush=True)
+        return 1
 
 
 if __name__ == "__main__":

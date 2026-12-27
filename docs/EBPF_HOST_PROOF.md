@@ -18,7 +18,7 @@ true on a live run:
 
 | Leg | Requirement |
 |---|---|
-| `preflight` | plain ifname, `clang` + `tc` present, interface answers `tc qdisc show` |
+| `preflight` | plain ifname, `clang`/`clang-NN` + `tc` present (missing tools apt-installed on live runs, `BRANCHBOX_EBPF_INSTALL_TOOLS=0` opts out), interface answers `tc qdisc show` |
 | `source_verified` | static verifier: declared proto, endian helpers, bounds/IHL checks, default deny, license, no catch-all |
 | `compiled` | `clang -O2 -target bpf` produces a non-empty object |
 | `attached` | `clsact` qdisc + `tc filter add ... egress bpf da` succeed |

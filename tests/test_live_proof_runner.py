@@ -10,7 +10,10 @@ runner/opener/popen throughout.
 import importlib.util
 import os
 import pathlib
+import hashlib
+import io
 import subprocess
+import tarfile
 import sys
 import tempfile
 import unittest
@@ -107,7 +110,8 @@ class PersistentBinaryTests(unittest.TestCase):
             cfg = cfg_in(tmp)
             with self.assertRaises(RuntimeError) as caught:
                 runner_mod.resolve_binary(
-                    "crane", cfg, env={},
+                    "crane", cfg,
+                    env={"BRANCHBOX_CRANE_BOOTSTRAP": "0"},
                     which=lambda name: None)
             self.assertIn(str(cfg.state / "bin" / "crane"),
                           str(caught.exception))
@@ -493,3 +497,75 @@ class DiscoveryAndReasonTests(unittest.TestCase):
             self.assertEqual(
                 runner_mod.classify_reason(caught.exception),
                 "registry-address-in-use")
+
+
+class CraneBootstrapTests(unittest.TestCase):
+    def _tarball(self, payload=b"#!/bin/sh\necho crane\n"):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            info = tarfile.TarInfo("crane")
+            info.size = len(payload)
+            info.mode = 0o755
+            tar.addfile(info, io.BytesIO(payload))
+            evil = tarfile.TarInfo("../evil")
+            evil.size = 1
+            tar.addfile(evil, io.BytesIO(b"x"))
+        return buf.getvalue()
+
+    def test_bootstrap_pinned_sha_installs_persistent(self):
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            blob = self._tarball()
+            pin = dict(runner_mod.CRANE_SHA256)
+            pin["x86_64"] = hashlib.sha256(blob).hexdigest()
+            urls = []
+
+            class Resp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            def opener(url, timeout=0):
+                urls.append(url)
+                return Resp(blob)
+
+            old = runner_mod.CRANE_SHA256
+            runner_mod.CRANE_SHA256 = pin
+            try:
+                installed = runner_mod.resolve_binary(
+                    "crane", cfg, env={},
+                    which=lambda name: None,
+                    runner=lambda argv, **kw:
+                    subprocess.CompletedProcess(argv, 0, "v", ""),
+                    opener=opener, machine="x86_64")
+            finally:
+                runner_mod.CRANE_SHA256 = old
+            self.assertEqual(installed, cfg.state / "bin" / "crane")
+            self.assertTrue(os.access(installed, os.X_OK))
+            self.assertIn(runner_mod.CRANE_VERSION, urls[0])
+            self.assertFalse((cfg.state / "evil").exists())
+
+    def test_bootstrap_sha_mismatch_fails_closed(self):
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+
+            class Resp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            with self.assertRaises(RuntimeError) as caught:
+                runner_mod.resolve_binary(
+                    "crane", cfg, env={},
+                    which=lambda name: None,
+                    opener=lambda url, timeout=0: Resp(b"nope"),
+                    machine="x86_64")
+            self.assertIn("crane-bootstrap-failed: sha256",
+                          str(caught.exception))
+            self.assertFalse((cfg.state / "bin" / "crane").exists())

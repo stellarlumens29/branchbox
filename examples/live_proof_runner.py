@@ -31,10 +31,15 @@ It, in order:
 2. Ensures a persistent crane: ``$STATE/bin/crane`` wins; a crane
    found on PATH or in /tmp is copied there atomically first
    (migrating the old tmp download instead of depending on it),
-   then verified with ``crane version``. No binary is downloaded
-   -- an unverified download would be a worse failure mode; if
-   no crane exists anywhere the run fails closed naming the
-   exact persistent path to place one.
+   then verified with ``crane version``. If no crane exists
+   anywhere (fresh nested guest: the tmp download died with the
+   reboot and nothing replaced it), a pinned go-containerregistry
+   release is bootstrapped into persistent state instead --
+   exact version, sha256 verified against the pin below before
+   anything is extracted, only the ``crane`` member taken, then
+   ``crane version`` verified like a migrated copy. Opt out with
+   ``BRANCHBOX_CRANE_BOOTSTRAP=0`` (fails closed naming the exact
+   persistent path to place one by hand).
 3. Ensures the proof registry is serving on the cluster-facing
    reference (default ``10.0.2.15:5000``, the nested-guest
    address; override ``BRANCHBOX_PROOF_REGISTRY``): binds
@@ -79,6 +84,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
+import platform
+import tarfile
 import os
 import re
 import shutil
@@ -103,6 +111,18 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REGISTRY = "10.0.2.15:5000"
 DEFAULT_TAG = "8"
 TMP_ROOTS = ("/tmp", "/var/tmp")
+# Pinned crane bootstrap (go-containerregistry release asset
+# digests, verified against the GitHub release API). A fresh
+# nested guest has no crane anywhere; without bootstrap the
+# registry leg -- and with it image/cluster/guest-host -- dies
+# before proving anything. Pin + sha256 or nothing.
+CRANE_VERSION = "v0.22.1"
+CRANE_SHA256 = {
+    "x86_64": "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0",
+    "arm64": "898c0cff975f898a33e8c4580bdafb0e7c02c7faa33374e946762f97c4ab7110",
+}
+CRANE_ARCH = {"x86_64": "x86_64", "amd64": "x86_64",
+              "aarch64": "arm64", "arm64": "arm64"}
 SECRET_RE = re.compile(
     r"(?i)\b(api[_-]?key|token|secret|password|authorization|"
     r"bearer)\b\s*[:=]\s*\S+")
@@ -430,8 +450,72 @@ def _install_persistent(source: Path, dest: Path) -> Path:
     return dest
 
 
+def bootstrap_crane(cfg: Config, env=None, opener=None,
+                    runner=subprocess.run, machine=None) -> Path:
+    """Download pinned crane into persistent state, or fail
+    closed with a classified token. Only the ``crane`` regular
+    file is extracted (no paths, no links, size-capped), the
+    tarball sha256 must match the pin, and the installed copy
+    must answer ``crane version`` -- same bar as a migrated
+    tmp copy, so bootstrap cannot smuggle a broken binary in.
+    """
+    arch = CRANE_ARCH.get((machine or platform.machine()).lower())
+    if arch is None:
+        raise RuntimeError(
+            "crane-bootstrap-failed: unsupported-arch "
+            f"{machine or platform.machine()}")
+    url = ("https://github.com/google/go-containerregistry/"
+           f"releases/download/{CRANE_VERSION}/"
+           f"go-containerregistry_Linux_{arch}.tar.gz")
+    opener = opener or urllib.request.urlopen
+    try:
+        with opener(url, timeout=120) as response:
+            blob = response.read(64 * 1024 * 1024 + 1)
+    except Exception as error:  # noqa: BLE001 - classified
+        raise RuntimeError(
+            "crane-bootstrap-failed: download "
+            f"{type(error).__name__}") from error
+    if len(blob) > 64 * 1024 * 1024:
+        raise RuntimeError("crane-bootstrap-failed: oversize")
+    if hashlib.sha256(blob).hexdigest() != CRANE_SHA256[arch]:
+        raise RuntimeError("crane-bootstrap-failed: sha256-mismatch")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(blob),
+                          mode="r:gz") as tar:
+            member = next(
+                (m for m in tar.getmembers()
+                 if m.isfile()
+                 and pathlib.PurePosixPath(m.name).name == "crane"
+                 and 0 < m.size <= 128 * 1024 * 1024), None)
+            if member is None:
+                raise RuntimeError(
+                    "crane-bootstrap-failed: no-crane-member")
+            handle = tar.extractfile(member)
+            data = handle.read() if handle else b""
+    except RuntimeError:
+        raise
+    except Exception as error:  # noqa: BLE001 - classified
+        raise RuntimeError(
+            "crane-bootstrap-failed: extract "
+            f"{type(error).__name__}") from error
+    dest = cfg.state / "bin" / "crane"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + f".tmp-{os.getpid()}")
+    tmp.write_bytes(data)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dest)
+    check = runner([str(dest), "version"], capture_output=True,
+                   text=True, timeout=30)
+    if check.returncode != 0:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(
+            "crane-bootstrap-failed: version-check")
+    return dest
+
+
 def resolve_binary(name: str, cfg: Config, env=None,
-                   which=shutil.which, runner=subprocess.run) -> Path:
+                   which=shutil.which, runner=subprocess.run,
+                   opener=None, machine=None) -> Path:
     """Persistent binary or fail closed.
 
     Order: $STATE/bin/<name>, explicit env override, PATH,
@@ -468,6 +552,9 @@ def resolve_binary(name: str, cfg: Config, env=None,
                         "`crane version`; place a working "
                         f"crane at {dest}")
             return installed
+    if name == "crane" and \
+            env.get("BRANCHBOX_CRANE_BOOTSTRAP") != "0":
+        return bootstrap_crane(cfg, env, opener, runner, machine)
     raise RuntimeError(
         f"{name}-not-found: place it at {dest} (persistent, "
         "not /tmp) and re-run")
@@ -853,8 +940,10 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
                 ebpf_argv = ["sudo", "-n"] + ebpf_argv
         else:
             ebpf_argv.append("--dry-run")
+        # 900s: a fresh guest may apt-install clang/iproute2
+        # inside the leg before it can compile anything.
         legs.append(("ebpf-load", ebpf_argv,
-                     "EBPF-LOAD-RESULT", 300))
+                     "EBPF-LOAD-RESULT", 900))
         for name, argv, prefix, timeout in legs:
             line, code, ok_leg = run_leg(
                 name, argv, prefix, cfg, leg_env, runner,

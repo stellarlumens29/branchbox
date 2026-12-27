@@ -59,9 +59,13 @@ decision: live attach there still needs explicit
 2. **Persistent crane**: `$STATE/bin/crane` wins; a crane on
    PATH, `./crane`, `~/crane` or `/tmp/crane` is copied there
    atomically and verified with `crane version` (a broken copy
-   is deleted, never kept). Nothing is downloaded. If no crane
-   exists anywhere the run fails closed naming the exact
-   persistent path to place one.
+   is deleted, never kept). If no crane exists anywhere (fresh
+   nested guest), a pinned go-containerregistry release
+   (v0.22.1) is bootstrapped into `$STATE/bin/crane`: tarball
+   sha256 must match the pin in the runner before extraction,
+   only the `crane` member is taken, version-checked like a
+   migrated copy. `BRANCHBOX_CRANE_BOOTSTRAP=0` opts out and
+   fails closed naming the exact persistent path instead.
 3. **Persistent registry**: if `GET http://<registry>/v2/` does
    not answer 200 on the exact cluster-facing reference
    (default `10.0.2.15:5000`, override

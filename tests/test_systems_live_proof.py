@@ -219,7 +219,7 @@ class FakeRunner:
     def __call__(self, argv, capture_output=True, text=True,
                  timeout=60):
         self.calls.append(argv)
-        if argv[0] == "clang":
+        if "clang" in argv[0]:
             obj = argv[argv.index("-o") + 1]
             pathlib.Path(obj).write_bytes(b"\x7fELF-fake")
             return FakeDone(0)
@@ -438,3 +438,64 @@ class ManifestEbpfDiagRegressionTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(lines[0].startswith("EBPF-LOAD-RESULT"))
         self.assertIn("cleanup", lines[0])
+
+
+class ToolchainAndShortLineTests(unittest.TestCase):
+    def test_versioned_clang_counts(self):
+        code, lines, _ = run_ebpf(
+            which=lambda name: None
+            if name.startswith("clang") or name == "apt-get"
+            else f"/usr/bin/{name}")
+        # clang-18 absent too in that map: install path needs
+        # apt-get, also absent -> classified, short line kept.
+        self.assertEqual(code, 1)
+        self.assertIn("tools-missing", lines[0])
+        code, lines, _ = run_ebpf(
+            which=lambda name: "/usr/bin/clang-18"
+            if name == "clang-18" else
+            (None if name == "clang" else f"/usr/bin/{name}"))
+        self.assertEqual(code, 0, lines)
+
+    def test_missing_clang_installed_then_compiles(self):
+        state = {"installed": False}
+
+        def which(name):
+            if name.startswith("clang"):
+                return "/usr/bin/clang" if state["installed"] \
+                    else None
+            return f"/usr/bin/{name}"
+
+        def installer(missing, runner, geteuid=None):
+            self.assertEqual(missing, ["clang"])
+            state["installed"] = True
+
+        code, lines, _ = run_ebpf(which=which,
+                                  installer=installer)
+        self.assertEqual(code, 0, lines)
+        result = json.loads(lines[1].split(" ", 1)[1])
+        self.assertEqual(result["tools_installed"], ["clang"])
+
+    def test_install_opt_out_classified(self):
+        code, lines, _ = run_ebpf(
+            which=lambda name: None if name.startswith("clang")
+            else f"/usr/bin/{name}",
+            env={"BRANCHBOX_EBPF_INSTALL_TOOLS": "0"})
+        self.assertEqual(code, 1)
+        self.assertIn("reason=preflight:tools-missing", lines[0])
+
+    def test_postgres_main_crash_still_short_line(self):
+        out = io.StringIO()
+        original = pg.run_proof
+        pg.run_proof = lambda: (_ for _ in ()).throw(
+            RuntimeError("boom token=abc123"))
+        try:
+            with contextlib.redirect_stdout(out):
+                code = pg.main()
+        finally:
+            pg.run_proof = original
+        self.assertEqual(code, 1)
+        line = out.getvalue().strip()
+        self.assertTrue(line.startswith(
+            "POSTGRES-FORK-RESULT passed=false"))
+        self.assertIn("reason=runner:", line)
+        self.assertNotIn("abc123", line)

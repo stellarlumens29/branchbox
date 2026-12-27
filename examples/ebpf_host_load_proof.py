@@ -34,6 +34,15 @@ the short line. Exit 0 only when every leg is exactly true
 (dry-run exits 0 only for its labelled local legs and never
 claims loading); 1 leg failure; 2 bad config / missing confirm.
 
+Toolchain: a versioned ``clang-NN`` counts (Ubuntu guests often
+ship clang-18 with no unversioned ``clang`` -- that exact shape
+failed preflight live). If clang/tc/ip are still missing on a
+live (non-dry) run, the proof apt-installs ``clang iproute2``
+itself (sudo -n when not root; opt out
+``BRANCHBOX_EBPF_INSTALL_TOOLS=0``) instead of dying at
+preflight on a fresh nested guest; install failure is a
+classified ``tools-missing:<names>`` reason, never a hang.
+
 Honesty: until a live run exits 0 on a real host this is a proof
 package, not proven host loading. See docs/EBPF_HOST_PROOF.md.
 """
@@ -77,7 +86,9 @@ def classify(stage, error):
             ("invalid argument", "invalid-argument"),
             ("verifier", "verifier-rejected"),
             ("timed out", "timed-out"),
-            ("connection refused", "connection-refused")):
+            ("connection refused", "connection-refused"),
+            ("tools-missing", "tools-missing"),
+            ("missing tools", "tools-missing")):
         if needle in text:
             return f"{stage}:{code}"
     kind = type(error).__name__.lower() \
@@ -253,11 +264,58 @@ def _teardown_veth(runner, proc):
     return errors
 
 
+def find_clang(which=shutil.which):
+    """Unversioned clang, else newest clang-NN on PATH.
+
+    Ubuntu guests commonly ship clang-18 with no ``clang``
+    symlink; treating that as missing failed preflight live
+    on a host that could compile fine.
+    """
+    found = which("clang")
+    if found:
+        return found
+    for version in range(22, 13, -1):
+        found = which(f"clang-{version}")
+        if found:
+            return found
+    return None
+
+
+def _install_tools(missing, runner, geteuid=None):
+    """apt-install clang/iproute2 on a fresh guest, or raise
+    classified. Disposable nested guest only by construction:
+    the runner invokes this leg there; opt-out env is checked
+    by the caller. No shell, fixed argv, sudo -n only."""
+    packages = []
+    if "clang" in missing:
+        packages.append("clang")
+    if {"tc", "ip"} & set(missing):
+        packages.append("iproute2")
+    euid = os.geteuid() if geteuid is None else geteuid()
+    prefix = [] if euid == 0 else ["sudo", "-n"]
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    for argv in (prefix + ["apt-get", "update", "-qq"],
+                 prefix + ["apt-get", "install", "-y", "-qq"]
+                 + packages):
+        try:
+            done = runner(argv, capture_output=True, text=True,
+                          timeout=600, env=env)
+        except Exception as error:  # noqa: BLE001
+            raise RuntimeError(
+                "tools-missing:" + ",".join(missing)
+                + f" install-{type(error).__name__.lower()}")
+        if done.returncode != 0:
+            raise RuntimeError(
+                "tools-missing:" + ",".join(missing)
+                + " apt-failed")
+
+
 def run_proof(*, interface, allow, probe_allow=None,
               probe_deny=None, confirm_attach=False, dry_run=False,
               runner=subprocess.run, prober=_default_prober,
               which=shutil.which, geteuid=None, env=None,
-              setup_veth=False, popen=subprocess.Popen) -> int:
+              setup_veth=False, popen=subprocess.Popen,
+              installer=_install_tools) -> int:
     from branchbox.systems import (compile_ebpf_egress,
                                    ebpf_load_evidence,
                                    verify_ebpf_source)
@@ -288,8 +346,12 @@ def run_proof(*, interface, allow, probe_allow=None,
         stage = "preflight"
         tool_names = ("clang", "tc", "ip") if setup_veth \
             else ("clang", "tc")
-        tools = {name: bool(which(name)) for name in tool_names}
+        clang = find_clang(which)
+        tools = {name: bool(clang if name == "clang"
+                            else which(name))
+                 for name in tool_names}
         result["tools"] = tools
+        result["clang"] = clang or ""
         if dry_run:
             # Local legs only: source shape + operator plan.
             # Loading is explicitly not claimed.
@@ -313,9 +375,27 @@ def run_proof(*, interface, allow, probe_allow=None,
         euid = (os.geteuid() if geteuid is None else geteuid())
         result["euid_root"] = euid == 0
         if not all(tools.values()):
-            raise RuntimeError(
-                "missing tools: " + ",".join(
-                    name for name, ok in tools.items() if not ok))
+            missing = [name for name, ok in tools.items()
+                       if not ok]
+            env_map = os.environ if env is None else env
+            if env_map.get(
+                    "BRANCHBOX_EBPF_INSTALL_TOOLS") == "0" \
+                    or not which("apt-get"):
+                raise RuntimeError(
+                    "tools-missing:" + ",".join(missing))
+            installer(missing, runner, geteuid)
+            clang = find_clang(which)
+            tools = {name: bool(clang if name == "clang"
+                                else which(name))
+                     for name in tool_names}
+            result["tools"] = tools
+            result["clang"] = clang or ""
+            result["tools_installed"] = missing
+            if not all(tools.values()):
+                raise RuntimeError(
+                    "tools-missing:" + ",".join(
+                        name for name, ok in tools.items()
+                        if not ok) + " after-install")
         if not setup_veth:
             code, out, err = _run(
                 ["tc", "qdisc", "show", "dev", interface], runner)
@@ -347,7 +427,8 @@ def run_proof(*, interface, allow, probe_allow=None,
         with open(src_path, "w", encoding="utf-8") as handle:
             handle.write(src)
         code, out, err = _run(
-            ["clang", "-O2", "-target", "bpf", "-c", src_path,
+            [clang or "clang", "-O2", "-target", "bpf",
+             "-c", src_path,
              "-o", obj_path], runner)
         if code != 0:
             raise RuntimeError(f"clang failed: {err}")
