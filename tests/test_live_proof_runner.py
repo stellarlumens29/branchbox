@@ -333,6 +333,14 @@ class RunAllTests(unittest.TestCase):
                 guest_env["BRANCHBOX_PROOF_IMAGE"],
                 "10.0.2.15:5000/branchbox-proof:8")
             self.assertNotIn("PROOF_REGISTRY_PASSWORD", guest_env)
+            # HTTP registry: push script gets the persistent
+            # crane for `crane push --insecure`.
+            push_env = [env for argv, env in seen
+                        if any("push_proof_image" in str(p)
+                               for p in argv)][0]
+            self.assertEqual(
+                push_env["PROOF_CRANE"],
+                str(cfg.state / "bin" / "crane"))
 
     def test_ebpf_dry_run_never_counts_as_live_pass(self):
         with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:

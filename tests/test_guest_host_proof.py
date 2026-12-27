@@ -851,7 +851,9 @@ class PushProofImageTests(unittest.TestCase):
     """Registry tag manifest missing: the push must verify the
     registry serves the exact tag's manifest, fail-closed."""
 
-    def _run_script(self, tmp, image, manifest_code="200", extra=(), blob_code="200"):
+    def _run_script(self, tmp, image, manifest_code="200", extra=(),
+                    blob_code="200", crane=True, docker_fail="",
+                    env_extra=None):
         import os
         import subprocess
         import tempfile  # noqa: F401  (tmp is a TemporaryDirectory)
@@ -862,7 +864,34 @@ class PushProofImageTests(unittest.TestCase):
         docker.write_text(
             "#!/bin/sh\n"
             'echo "docker $*" >>"$FAKE_LOG"\n'
+            'if [ -n "$FAKE_DOCKER_FAIL" ]; then\n'
+            '  case "$*" in *push=true*)\n'
+            '    echo "$FAKE_DOCKER_FAIL" >&2; exit 1 ;;\n'
+            "  esac\n"
+            "fi\n"
+            # buildx type=oci dest=<tar>: create a real empty
+            # tar so the script can unpack the layout dir.
+            'for arg in "$@"; do\n'
+            '  case "$arg" in *type=oci,dest=*)\n'
+            '    dest="${arg#*dest=}"; dest="${dest%%,*}"\n'
+            '    tar -cf "$dest" -T /dev/null ;;\n'
+            "  esac\n"
+            "done\n"
             "exit 0\n")
+        if crane:
+            crane_bin = bindir / "crane"
+            crane_bin.write_text(
+                "#!/bin/sh\n"
+                'echo "crane $*" >>"$FAKE_LOG"\n'
+                "exit 0\n")
+            crane_bin.chmod(0o755)
+        for tool in ("systemctl", "service"):
+            fake = bindir / tool
+            fake.write_text(
+                "#!/bin/sh\n"
+                f'echo "{tool} $*" >>"$FAKE_LOG"\n'
+                "exit 0\n")
+            fake.chmod(0o755)
         curl = bindir / "curl"
         curl.write_text(
             "#!/bin/sh\n"
@@ -910,8 +939,18 @@ class PushProofImageTests(unittest.TestCase):
         env["FAKE_LOG"] = str(log)
         env["FAKE_MANIFEST_CODE"] = manifest_code
         env["FAKE_BLOB_CODE"] = blob_code
+        env["FAKE_DOCKER_FAIL"] = docker_fail
         env["PROOF_MANIFEST_ATTEMPTS"] = "1"
         env["PROOF_PUSH_LOG"] = str(pathlib.Path(tmp) / "push.log")
+        # Never touch the real daemon.json from tests, and
+        # make crane presence deterministic.
+        env["PROOF_DOCKER_DAEMON_JSON"] = str(
+            pathlib.Path(tmp) / "daemon.json")
+        if crane:
+            env["PROOF_CRANE"] = str(bindir / "crane")
+        else:
+            env["PROOF_CRANE"] = str(bindir / "no-crane-here")
+        env.update(env_extra or {})
         root = pathlib.Path(__file__).parent.parent
         run = subprocess.run(
             ["sh", str(root / "examples" / "push_proof_image.sh"),
@@ -934,7 +973,14 @@ class PushProofImageTests(unittest.TestCase):
             self.assertIn("--provenance=false", log)
             self.assertIn("--sbom=false", log)
             self.assertIn("oci-mediatypes=true", log)
-            self.assertIn("push=true", log)
+            # HTTP registry: docker must not push (it speaks
+            # HTTPS and dies); crane pushes the OCI layout
+            # over plain HTTP instead.
+            self.assertIn("type=oci,dest=", log)
+            self.assertIn("crane push --insecure", log)
+            self.assertIn("10.0.2.15:5000/branchbox-proof:7", log)
+            self.assertNotIn("push=true", log)
+            self.assertNotIn("registry.insecure", log)
             self.assertIn("/v2/branchbox-proof/blobs/sha256:" + "b" * 64,
                           log)
             self.assertIn("/v2/branchbox-proof/blobs/sha256:" + "c" * 64,
@@ -1022,6 +1068,61 @@ class PushProofImageTests(unittest.TestCase):
                 manifest_code="404", extra=("--verify-only",))
             self.assertEqual(run.returncode, 1)
             self.assertIn("manifest=missing stage=manifest reason=manifest-failed http=404",
+                          run.stdout)
+
+    def test_https_registry_pushes_via_buildx_no_insecure(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            run, log = self._run_script(
+                tmp, "registry.example.com/branchbox-proof:7")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("push=true", log)
+            self.assertNotIn("crane push", log)
+            self.assertNotIn("registry.insecure", log)
+            self.assertIn(
+                "https://registry.example.com/v2/branchbox-proof"
+                "/manifests/7", log)
+
+    def test_http_without_crane_merges_daemon_insecure(self):
+        # No crane: fallback merges the exact registry into
+        # daemon.json insecure-registries (other keys kept,
+        # backup written) and restarts docker before push.
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = pathlib.Path(tmp) / "daemon.json"
+            daemon.write_text(json.dumps(
+                {"log-driver": "json-file",
+                 "insecure-registries": ["other.example:5000"]}))
+            run, log = self._run_script(
+                tmp, "10.0.2.15:5000/branchbox-proof:7",
+                crane=False)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            cfg = json.loads(daemon.read_text())
+            self.assertEqual(cfg["log-driver"], "json-file")
+            self.assertEqual(
+                cfg["insecure-registries"],
+                ["other.example:5000", "10.0.2.15:5000"])
+            self.assertTrue(
+                (pathlib.Path(tmp) / "daemon.json.branchbox.bak")
+                .exists())
+            self.assertIn("systemctl restart docker", log)
+            self.assertIn("push=true", log)
+            self.assertIn("registry.insecure=true", log)
+            self.assertNotIn("crane push", log)
+
+    def test_https_to_http_failure_classified(self):
+        # The exact live failure must name itself in the
+        # short line, not hide behind stage=build-push.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            run, _ = self._run_script(
+                tmp, "10.0.2.15:5000/branchbox-proof:7",
+                crane=False,
+                docker_fail="http: server gave HTTP response "
+                            "to HTTPS client")
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("reason=https-to-http-registry",
                           run.stdout)
 
     def test_tag_eight_consistent_everywhere(self):

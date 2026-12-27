@@ -70,7 +70,15 @@ never counts as host loading.
    daemon is auto-started (`PROOF_DOCKER_AUTOSTART=0`
    disables); failures carry a classified `reason=` in the
    short line (a bare `stage=build` once hid a broken
-   Dockerfile quote for a whole live run).
+   Dockerfile quote for a whole live run). The registry is
+   plain HTTP and docker/buildx speak HTTPS to non-loopback
+   hosts (`server gave HTTP response to HTTPS client`), so
+   the runner hands the script its persistent crane
+   (`PROOF_CRANE`) and the image is built to an OCI layout
+   and pushed with `crane push --insecure`; without crane
+   the script merges the registry into docker's
+   `insecure-registries` daemon config and restarts docker
+   (`PROOF_DOCKER_CONFIG_INSECURE=0` disables that fallback).
 5. **cluster.toml**: only after the image verifies. The two
    Branchbox service blocks are rewritten to the exact image
    reference (other blocks byte-preserved, original backed up

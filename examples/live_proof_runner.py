@@ -501,6 +501,7 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
     os.write(fd, str(os.getpid()).encode())
     os.close(fd)
     lines, exits, verdicts = [], {}, {}
+    crane = None
     try:
         # --- persistent registry -------------------------------
         try:
@@ -523,6 +524,12 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         push_env = dict(env)
         push_env["PROOF_PUSH_LOG"] = str(
             cfg.state / "logs" / "proof-image-push.log")
+        # The registry is plain HTTP; docker/buildx would
+        # speak HTTPS to it and die. Hand the push script
+        # the persistent crane so it can `crane push
+        # --insecure` the OCI layout instead.
+        if verdicts.get("registry") and crane is not None:
+            push_env["PROOF_CRANE"] = str(crane)
         line, code, ok = run_leg(
             "proof-image",
             ["sh", str(ROOT / "examples" / "push_proof_image.sh"),

@@ -49,11 +49,28 @@
 # registry must bind 0.0.0.0:5000 there, not 127.0.0.1), or push
 # however you like and then --verify-only the cluster-facing
 # reference from inside the guest before touching cluster.toml.
+# HTTP registry trap: the local crane registry serves plain
+# HTTP, but docker/buildx default to HTTPS for any non-loopback
+# host (10.0.2.15:5000 included) and die with "http: server
+# gave HTTP response to HTTPS client". registry.insecure=true
+# on the buildx output alone does not fix the docker driver.
+# So for http registries the image is built to an OCI layout
+# tar (no registry contact), unpacked, and pushed with
+# `crane push --insecure <layout-dir> <image>` -- crane speaks
+# plain HTTP when told to. If crane is unavailable or its push
+# fails, the fallback merges the exact registry into the
+# docker daemon's insecure-registries (daemon.json, other keys
+# preserved, one-time backup) and restarts docker, then pushes
+# via buildx. PROOF_DOCKER_CONFIG_INSECURE=0 disables the
+# daemon-config fallback.
 # Optional env: PROOF_REGISTRY_SCHEME=http|https (default: http
 # for loopback/private registry hosts, https otherwise),
 # PROOF_REGISTRY_USERNAME / PROOF_REGISTRY_PASSWORD (only if the
 # registry requires auth for reads; never echoed),
-# PROOF_IMAGE_PLATFORM (default linux/amd64).
+# PROOF_IMAGE_PLATFORM (default linux/amd64),
+# PROOF_CRANE (crane binary path; default: PATH, then the live
+# runner's persistent state bin),
+# PROOF_DOCKER_DAEMON_JSON (default /etc/docker/daemon.json).
 # Terminal sees one short PROOF-IMAGE-RESULT line; build/push
 # output goes to a log file next to it in the message.
 set +x
@@ -76,6 +93,8 @@ fail() {
   if [ -f "$LOG" ]; then
     TAIL="$(tail -n 60 "$LOG" 2>/dev/null)"
     case "$TAIL" in
+      *"server gave HTTP response to HTTPS client"*|*"first record does not look like a TLS handshake"*)
+        REASON=https-to-http-registry ;;
       *"Cannot connect to the Docker daemon"*|*"Is the docker daemon running"*)
         REASON=docker-daemon-down ;;
       *"docker: command not found"*|*"docker: not found"*|*"exec: \"docker\""*)
@@ -172,25 +191,140 @@ if [ -z "$SCHEME" ]; then
 fi
 case "$SCHEME" in http|https) ;; *) fail scheme - ;; esac
 
-if [ "$VERIFY_ONLY" -eq 0 ]; then
-# --- build: one platform, one plain manifest, no attestations ---
-PLATFORM="${PROOF_IMAGE_PLATFORM:-linux/amd64}"
-ensure_docker || fail build -
-if docker buildx version >>"$LOG" 2>&1; then
-  # Push straight from buildx with OCI media types pinned: a
-  # --load + docker push round trip can re-emit Docker media
-  # types, which the OCI puller then refuses before blobs.
+find_crane() {
+  if [ -n "${PROOF_CRANE:-}" ]; then
+    [ -x "$PROOF_CRANE" ] && { printf '%s' "$PROOF_CRANE"; return 0; }
+    return 1
+  fi
+  command -v crane 2>/dev/null && return 0
+  STATE_CRANE="$HOME/.local/share/branchbox-live-proof/bin/crane"
+  [ -x "$STATE_CRANE" ] && { printf '%s' "$STATE_CRANE"; return 0; }
+  return 1
+}
+
+# Fallback for http registries without crane: merge the exact
+# registry into docker's insecure-registries and restart the
+# daemon so docker/buildx speak plain HTTP to it. Other
+# daemon.json keys are preserved; a one-time backup is kept;
+# already-configured registries need no restart. Returns 0
+# only when the daemon is back up with the entry in place.
+ensure_insecure_registry() {
+  [ "${PROOF_DOCKER_CONFIG_INSECURE:-1}" = "0" ] && return 1
+  DAEMON_JSON="${PROOF_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+  MERGER="$(mktemp)" || return 1
+  cat >"$MERGER" <<'PYEOF'
+import json, os, sys
+path, registry = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as fh:
+        cfg = json.load(fh)
+    if not isinstance(cfg, dict):
+        sys.exit(3)
+except FileNotFoundError:
+    cfg = {}
+except Exception:
+    sys.exit(3)
+entries = cfg.get("insecure-registries") or []
+if not isinstance(entries, list):
+    sys.exit(3)
+if registry in entries:
+    print("already")
+    sys.exit(0)
+backup = path + ".branchbox.bak"
+if os.path.exists(path) and not os.path.exists(backup):
+    with open(path, "rb") as src, open(backup, "wb") as dst:
+        dst.write(src.read())
+entries.append(registry)
+cfg["insecure-registries"] = entries
+os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+tmp = path + ".branchbox.tmp"
+with open(tmp, "w") as fh:
+    json.dump(cfg, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp, path)
+print("changed")
+PYEOF
+  RESULT="$(python3 "$MERGER" "$DAEMON_JSON" "$REGISTRY" 2>>"$LOG")" \
+    || RESULT="$(sudo -n python3 "$MERGER" "$DAEMON_JSON" \
+      "$REGISTRY" 2>>"$LOG")" || { rm -f "$MERGER"; return 1; }
+  rm -f "$MERGER"
+  echo "docker daemon insecure-registries $REGISTRY: $RESULT" >>"$LOG"
+  [ "$RESULT" = "already" ] && return 0
+  [ "$RESULT" = "changed" ] || return 1
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl restart docker >>"$LOG" 2>&1 \
+      || sudo -n systemctl restart docker >>"$LOG" 2>&1 || true
+  fi
+  if ! docker info >>"$LOG" 2>&1 \
+      && command -v service >/dev/null 2>&1; then
+    service docker restart >>"$LOG" 2>&1 \
+      || sudo -n service docker restart >>"$LOG" 2>&1 || true
+  fi
+  attempt=1
+  while [ "$attempt" -le 30 ]; do
+    docker info >>"$LOG" 2>&1 && return 0
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
+buildx_push() {
   INSECURE=""
   [ "$SCHEME" = "http" ] && INSECURE=",registry.insecure=true"
   docker buildx build --platform "$PLATFORM" \
     --provenance=false --sbom=false \
     --output "type=image,name=$IMAGE,push=true,oci-mediatypes=true$INSECURE" \
     -f examples/Dockerfile.guest-host-proof . \
-    >>"$LOG" 2>&1 || fail build-push -
+    >>"$LOG" 2>&1
+}
+
+if [ "$VERIFY_ONLY" -eq 0 ]; then
+# --- build: one platform, one plain manifest, no attestations ---
+PLATFORM="${PROOF_IMAGE_PLATFORM:-linux/amd64}"
+ensure_docker || fail build -
+if docker buildx version >>"$LOG" 2>&1; then
+  PUSHED=0
+  if [ "$SCHEME" = "http" ] && CRANE="$(find_crane)"; then
+    # Primary http route: build OCI layout locally (docker
+    # never talks to the registry), crane pushes over plain
+    # HTTP. crane wants an unpacked layout directory, not
+    # the tar. OCI media types stay pinned end to end.
+    OCI_TAR="$(mktemp -u).oci.tar"
+    LAYOUT="$(mktemp -d)"
+    if docker buildx build --platform "$PLATFORM" \
+        --provenance=false --sbom=false \
+        --output "type=oci,dest=$OCI_TAR,oci-mediatypes=true" \
+        -f examples/Dockerfile.guest-host-proof . \
+        >>"$LOG" 2>&1 \
+        && tar -xf "$OCI_TAR" -C "$LAYOUT" >>"$LOG" 2>&1; then
+      if "$CRANE" push --insecure "$LAYOUT" "$IMAGE" \
+          >>"$LOG" 2>&1; then
+        PUSHED=1
+        echo "pushed via crane --insecure (http registry)" >>"$LOG"
+      else
+        echo "crane push --insecure failed; daemon-config fallback" >>"$LOG"
+      fi
+    else
+      echo "oci layout build failed; daemon-config fallback" >>"$LOG"
+    fi
+    rm -rf "$LAYOUT" "$OCI_TAR"
+  fi
+  if [ "$PUSHED" -eq 0 ]; then
+    # https registry, or http without a working crane: make
+    # docker itself speak HTTP to this exact registry first.
+    if [ "$SCHEME" = "http" ]; then
+      ensure_insecure_registry || fail insecure-registry -
+    fi
+    buildx_push || fail build-push -
+  fi
 else
   docker build -f examples/Dockerfile.guest-host-proof \
     -t "$IMAGE" . >>"$LOG" 2>&1 || fail build -
   docker image inspect "$IMAGE" >>"$LOG" 2>&1 || fail inspect -
+  if [ "$SCHEME" = "http" ]; then
+    ensure_insecure_registry || fail insecure-registry -
+  fi
   docker push "$IMAGE" >>"$LOG" 2>&1 || fail push -
 fi
 fi
