@@ -399,7 +399,7 @@ class ClientVerifierTests(unittest.TestCase):
         create = client.called("machine.create")[0][1]
         self.assertTrue(create["name"].startswith(
             mod.MACHINE_NAME + "-"))
-        self.assertTrue(create["wait"])
+        self.assertFalse(create["wait"])  # poll phase: id/log/cleanup survive a stopped boot
         self.assertEqual(
             client.called("machine.add_service")[0][3],
             {"proof": True})
@@ -564,6 +564,40 @@ class ClientVerifierTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MachineCreateExactReasonTests(unittest.TestCase):
+    def test_structured_virtaxerror_code_not_redacted_slug(self):
+        import sys
+        sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "src"))
+        from virtax.errors import fail
+        err = fail("exhausted", "no-room",
+                   "no worker has room " + "x" * 80,
+                   phase="stopped", ended={"code": 1},
+                   machine="mch_secretish")
+        reason = mod.startup_reason("machine-create", err)
+        self.assertEqual(
+            reason,
+            "machine-create:exhausted:no-room:phase-stopped:"
+            "ended-code-1")
+        self.assertNotIn("redacted", reason)
+        self.assertNotIn("mch_secretish", reason)
+
+    def test_stopped_boot_named_and_cleaned(self):
+        client = FakeClient()
+        orig_get = client.machine.get
+        def get(machine):
+            if client.removed:
+                return orig_get(machine)
+            return SimpleNamespace(
+                id=machine, phase="stopped", ended={"code": 7})
+        client.machine.get = get
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIn("phase-stopped", result["guest_reason"])
+        self.assertIn("ended-code-7", result["guest_reason"])
+        self.assertIs(result["cleanup"], True)
+        self.assertTrue(client.called("machine.remove"))
 
 
 class BoxdRegressionTests(unittest.TestCase):

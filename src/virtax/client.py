@@ -642,7 +642,10 @@ class Machines:
             if deadline is not None and time.monotonic() >= deadline:
                 raise fail("unavailable", "timed-out",
                            f"machine {ref(machine)} did not reach {phase} "
-                           f"(phase={current.phase} wanted={current.wanted})")
+                           f"(phase={current.phase} wanted={current.wanted})",
+                           machine=ref(machine), phase=current.phase,
+                           wanted=current.wanted, on=current.on,
+                           ended=current.ended)
             time.sleep(poll_interval)
 
     def _wait_arrival(self, machine, *, phase=None, moved_to=None,
@@ -682,7 +685,11 @@ class Machines:
             raise fail("unavailable", "timed-out",
                        f"machine {ref(machine)} did not arrive "
                        f"(phase={current.phase} wanted={current.wanted} "
-                       f"on={current.on})")
+                       f"on={current.on})",
+                       machine=ref(machine), phase=current.phase,
+                       wanted=current.wanted, on=current.on,
+                       ended=current.ended,
+                       called_off=current.called_off)
 
         # events first: watch yields current state, then each change
         try:

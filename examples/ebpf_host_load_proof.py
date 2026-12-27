@@ -168,9 +168,12 @@ def short_result(result):
              f"passed={str(result.get('passed') is True).lower()}",
              f"dry_run={str(result.get('dry_run') is True).lower()}",
              "failed=" + (",".join(failed) if failed else "none")]
-    if result.get("reason"):
+    reason = result.get("reason") or (
+        result.get("detach_reason")
+        if result.get("detached") is False else None)
+    if reason:
         parts.append("reason=" + re.sub(
-            r"[^a-z0-9:._-]+", "-", str(result["reason"]).lower()))
+            r"[^a-z0-9:._-]+", "-", str(reason).lower()))
     if result.get("source_sha256"):
         parts.append("sha256=" + result["source_sha256"][:16])
     parts.append(
@@ -600,8 +603,19 @@ def _detach(interface, attached, runner, result, sleep=None,
             if gone:
                 errors = []
                 break
-            errors = [f"filter del: {del_error}"] if del_error \
-                else []
+            # Exact detach reason: del error, show error, or
+            # still-visible are different failures; a bare
+            # cleanup=false named none of them.
+            errors = []
+            if del_error:
+                errors.append(
+                    "detach:" + classify("del", del_error))
+            if code != 0:
+                errors.append(
+                    "detach:" + classify(
+                        "show", err or f"tc show exit {code}"))
+            elif _filter_present(out):
+                errors.append("detach:still-visible")
         except Exception as error:  # noqa: BLE001 - cleanup leg
             errors = [f"detach: {_sanitize(error)}"]
             gone = False
@@ -609,7 +623,9 @@ def _detach(interface, attached, runner, result, sleep=None,
             sleep(1.0 * (attempt + 1))
     if errors or not gone:
         result["errors"]["cleanup"] = "; ".join(errors)[:400] \
-            or "filter still visible after detach"
+            or "detach:still-visible"
+        result["detach_reason"] = (errors[0] if errors
+                                   else "detach:still-visible")
     return gone, gone and not errors
 
 

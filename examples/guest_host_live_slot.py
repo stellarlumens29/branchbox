@@ -146,6 +146,30 @@ def classify_startup_error(error) -> str:
     """
     text = str(error or "")
     low = text.lower()
+    # Structured VirtaxError first: its stable cls/code/phase are
+    # the exact reason. Message-only classification lost it when
+    # the message carried a long digest/id that sanitization
+    # redacted ("virtaxerror:-:redacted" named nothing).
+    code_attr = getattr(error, "code", None)
+    cls_attr = getattr(error, "cls", None)
+    if isinstance(code_attr, str) and code_attr:
+        fields = getattr(error, "fields", None) or {}
+        parts = [cls_attr, code_attr] if cls_attr else [code_attr]
+        if isinstance(fields, dict):
+            phase = fields.get("phase")
+            if phase:
+                parts.append(f"phase-{phase}")
+            ended = fields.get("ended")
+            if isinstance(ended, dict) and ended:
+                key = next(iter(ended))
+                parts.append(f"ended-{key}-{ended[key]}")
+            lacks = fields.get("lacks")
+            if isinstance(lacks, list) and lacks:
+                keys = [str(x.get("key")) for x in lacks
+                        if isinstance(x, dict) and x.get("key")]
+                if keys:
+                    parts.append("lacks-" + "-".join(keys[:3]))
+        return sanitize_token(":".join(str(p) for p in parts))
     for code in _KNOWN_CODES:
         if code in low:
             return code
@@ -598,8 +622,11 @@ def parse_diag_reply(text: str):
 
 
 def _err(error: BaseException) -> str:
-    return sanitize_message(f"{type(error).__name__}: {error}",
-                            limit=400)
+    prefix = type(error).__name__
+    if getattr(error, "code", None):
+        prefix += (f"[{getattr(error, 'cls', '')}/"
+                   f"{error.code}]")
+    return sanitize_message(f"{prefix}: {error}", limit=400)
 
 
 class EchoContract:
@@ -1015,6 +1042,49 @@ def run_client(client=None, *, env=None, now=time.monotonic,
     return 0 if result["passed"] else 1
 
 
+def _wait_machine_running(client, machine_id, deadline, *,
+                          now, sleep):
+    """Poll phase after a wait=False create. wait=True hid the
+    machine id on failure, so a stopped boot could neither be
+    log-diagnosed nor cleaned up and the reason collapsed to a
+    redacted slug. Returns (ok, detail-token)."""
+    while True:
+        try:
+            got = client.machine.get(machine_id)
+        except Exception as error:  # noqa: BLE001 - leg failure
+            return False, startup_reason("machine-get", error)
+        phase = getattr(got, "phase", None)
+        if phase in (None, "running", "started"):
+            return True, "running"
+        if phase in ("stopped", "failed"):
+            ended = getattr(got, "ended", None) or {}
+            detail = f"phase-{phase}"
+            if isinstance(ended, dict) and ended:
+                key = next(iter(ended))
+                detail += f":ended-{key}-{ended[key]}"
+            try:
+                for line in client.machine.logs(machine_id,
+                                                tail=50):
+                    text = getattr(line, "text", line)
+                    if isinstance(text, (bytes, bytearray)):
+                        text = bytes(text).decode(
+                            errors="replace")
+                    low = str(text).lower()
+                    if any(w in low for w in (
+                            "error", "fatal", "denied",
+                            "not found", "cannot", "exited")):
+                        detail += ":boot-" + \
+                            classify_startup_error(str(text))
+                        break
+            except Exception:  # noqa: BLE001 - diagnostics
+                pass
+            return False, sanitize_token(detail)
+        if now() >= deadline:
+            return False, sanitize_token(
+                f"timed-out:phase-{phase or 'unknown'}")
+        sleep(min(2.0, max(0.0, deadline - now())))
+
+
 def _run_machine_legs(client, settings, result, deadline, *,
                       now, sleep):
     """Create the proof machine and run the echo + host-probe legs
@@ -1051,18 +1121,36 @@ def _run_machine_legs(client, settings, result, deadline, *,
             command=[PYTHON],
             args=["-c", "import time; time.sleep(86400)"],
             devices=[client.machine.net(network)],
-            wait=True, timeout=max(1, int(min(180, remaining))))
+            wait=False)
     except Exception as error:  # noqa: BLE001 - leg failure
         result["errors"]["machine_create"] = _err(error)
         result.setdefault("guest_reason", startup_reason(
             "machine-create", error))
         result.setdefault("host_reason", startup_reason(
             "machine-create", error))
-        # No machine id was handed back; the network (if created)
-        # still goes through cleanup so it cannot leak either.
-        return None, network_id
+        # A wait/arrival failure can still have created the
+        # machine; its id rides in the structured fields and
+        # must go through cleanup, not leak.
+        fields = getattr(error, "fields", None) or {}
+        leaked = fields.get("machine") \
+            if isinstance(fields, dict) else None
+        if leaked:
+            result["ids"]["machine"] = leaked
+        return leaked, network_id
     machine_id = machine.id
     result["ids"]["machine"] = machine_id
+    ok, detail = _wait_machine_running(
+        client, machine_id,
+        min(deadline, now() + settings["ready_timeout"]),
+        now=now, sleep=sleep)
+    result["machine_phase"] = detail
+    if not ok:
+        result["errors"]["machine_create"] = (
+            f"machine did not run: {detail}")
+        result["guest_reason"] = sanitize_token(
+            f"machine-create:{detail}")
+        result["host_reason"] = result["guest_reason"]
+        return machine_id, network_id
 
     try:
         client.machine.add_service(machine_id, GUEST_NAME,

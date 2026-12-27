@@ -587,7 +587,10 @@ class AsyncMachines:
                 return current
             if deadline is not None and time.monotonic() >= deadline:
                 raise fail("unavailable", "timed-out",
-                           f"machine {ref(machine)} did not reach {phase}")
+                           f"machine {ref(machine)} did not reach {phase}",
+                           machine=ref(machine), phase=current.phase,
+                           wanted=current.wanted, on=current.on,
+                           ended=current.ended)
             await asyncio.sleep(poll_interval)
 
     async def _wait_arrival(self, machine, *, phase=None, moved_to=None,
@@ -623,7 +626,11 @@ class AsyncMachines:
             raise fail("unavailable", "timed-out",
                        f"machine {ref(machine)} did not arrive "
                        f"(phase={current.phase} wanted={current.wanted} "
-                       f"on={current.on})")
+                       f"on={current.on})",
+                       machine=ref(machine), phase=current.phase,
+                       wanted=current.wanted, on=current.on,
+                       ended=current.ended,
+                       called_off=current.called_off)
 
         try:
             async for current in self.watch(machine, refollow=False):

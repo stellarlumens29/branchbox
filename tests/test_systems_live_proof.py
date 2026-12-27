@@ -731,3 +731,49 @@ class CleanupRetryRegressionTests(unittest.TestCase):
                                  sleep=lambda s: None)
         self.assertTrue(gone)
         self.assertTrue(clean)
+
+
+class MachineCreateExactReasonRegressionTests(unittest.TestCase):
+    def test_pg_structured_code_and_create_retry(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "src"))
+        from virtax.errors import fail
+        err = fail("exhausted", "no-room", "x" * 80,
+                   phase="stopped", ended={"code": 1})
+        self.assertEqual(
+            pg.classify("source-create", err),
+            "source-create:exhausted:no-room:phase-stopped:"
+            "ended-code-1")
+        box = FakePgBox()
+        calls = {"n": 0}
+        orig = box.sandbox
+        def sandbox(image, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise fail("exhausted", "no-room", "no room")
+            return orig(image, **kw)
+        box.sandbox = sandbox
+        code, lines = run_pg(box)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(calls["n"], 2)
+
+    def test_ebpf_detach_show_failure_exact_reason(self):
+        eb = load("ebpf_host_load_proof")
+        def runner(argv, **kw):
+            if "del" in argv:
+                return SimpleNamespace(returncode=0, stdout="",
+                                       stderr="")
+            return SimpleNamespace(
+                returncode=1, stdout="",
+                stderr="Operation not permitted")
+        result = {"errors": {}, "detached": False}
+        gone, clean = eb._detach("bbveth0", True, runner, result,
+                                 sleep=lambda s: None)
+        self.assertFalse(gone)
+        self.assertFalse(clean)
+        self.assertIn("detach:show:permission-denied",
+                      result["detach_reason"])
+        line = eb.short_result({**result, "passed": False,
+                                "failed_legs": ["detached"]})
+        self.assertIn("reason=detach:show:permission-denied",
+                      line)

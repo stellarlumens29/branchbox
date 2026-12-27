@@ -857,7 +857,8 @@ class Branchbox(_Base):
     def sandbox(self, image_ref, *, name: str = "sandbox",
                 cpus: int = 2, memory: int = GiB(2), egress="off",
                 allow=None, command=None, args=None, isolate: bool = True,
-                create_timeout: float = CREATE_TIMEOUT) -> Machine:
+                create_timeout: float = CREATE_TIMEOUT,
+                wait: bool = True) -> Machine:
         """Fresh OCI sandbox on its own network, egress off by default.
         image_ref may be a ready Image from a pre-pull."""
         _validate_sandbox(image_ref, cpus, memory, command, args)
@@ -872,8 +873,15 @@ class Branchbox(_Base):
                 from_=image, name=name, cpus=cpus, memory=memory,
                 command=command, args=args,
                 devices=[self.client.machine.net(network, egress=value)],
-                wait=True, timeout=create_timeout)
-        except BaseException:
+                wait=wait, timeout=create_timeout)
+        except BaseException as error:
+            # Arrival/wait failure may still have created the
+            # machine; id in structured fields must not leak.
+            fields = getattr(error, "fields", None) or {}
+            leaked = fields.get("machine") if isinstance(fields, dict) else None
+            if leaked:
+                try: self.client.machine.remove(leaked, disks="boot")
+                except Exception: pass
             if isolate:
                 try: self.client.network.remove(network)
                 except Exception: pass
@@ -1392,7 +1400,8 @@ class AsyncBranchbox(_Base):
     async def sandbox(self, image_ref, *, name: str = "sandbox",
                       cpus: int = 2, memory: int = GiB(2), egress="off",
                       allow=None, command=None, args=None, isolate: bool = True,
-                      create_timeout: float = CREATE_TIMEOUT) -> Machine:
+                      create_timeout: float = CREATE_TIMEOUT,
+                      wait: bool = True) -> Machine:
         _validate_sandbox(image_ref, cpus, memory, command, args)
         create_timeout = _validate_create_timeout(create_timeout)
         label, value = normalize_egress(egress, allow)
@@ -1406,8 +1415,13 @@ class AsyncBranchbox(_Base):
                 from_=image, name=name, cpus=cpus, memory=memory,
                 command=command, args=args,
                 devices=[self.client.machine.net(network, egress=value)],
-                wait=True, timeout=create_timeout)
-        except BaseException:
+                wait=wait, timeout=create_timeout)
+        except BaseException as error:
+            fields = getattr(error, "fields", None) or {}
+            leaked = fields.get("machine") if isinstance(fields, dict) else None
+            if leaked:
+                try: await self.client.machine.remove(leaked, disks="boot")
+                except Exception: pass
             if isolate:
                 try: await self.client.network.remove(network)
                 except Exception: pass

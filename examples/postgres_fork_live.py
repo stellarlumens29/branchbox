@@ -91,6 +91,22 @@ def _sanitize(text, limit=300):
 
 
 def classify(stage, error):
+    # Structured VirtaxError cls/code/phase is the exact reason;
+    # message slugs lose it behind redacted ids/digests.
+    code_attr = getattr(error, "code", None)
+    if isinstance(code_attr, str) and code_attr:
+        fields = getattr(error, "fields", None) or {}
+        parts = [getattr(error, "cls", None), code_attr]
+        if isinstance(fields, dict):
+            if fields.get("phase"):
+                parts.append(f"phase-{fields['phase']}")
+            ended = fields.get("ended")
+            if isinstance(ended, dict) and ended:
+                key = next(iter(ended))
+                parts.append(f"ended-{key}-{ended[key]}")
+        token = ":".join(str(p) for p in parts if p)
+        return f"{stage}:" + re.sub(
+            r"[^a-z0-9:._-]+", "-", token.lower())[:96]
     text = str(error or "").lower()
     for needle, code in (
             ("no such image", "no-such-image"),
@@ -238,19 +254,21 @@ def _wait_ready(box, machine, deadline, now, sleep):
     last = ""
     while True:
         attempts += 1
-        # Phase check from the second attempt on: exec against
-        # a stopped machine can block up to its 30s timeout, so
-        # checking only at attempts 3/10/20 burned minutes of
-        # ready budget before naming a boot that already died.
-        if attempts >= 2:
-            phase, code = _machine_phase(box, machine)
-            if phase in ("stopped", "failed"):
-                reasons = _boot_log_reasons(box, machine)
-                suffix = (" boot=" + ",".join(reasons)
-                          if reasons else "")
-                return False, attempts, (
-                    f"machine stopped phase={phase} "
-                    f"ended-code={code}{suffix}")
+        # Phase check every attempt incl. first: wait=False create
+        # may already be stopped; exec against it blocks 30s.
+        phase, code = _machine_phase(box, machine)
+        if phase in ("stopped", "failed"):
+            reasons = _boot_log_reasons(box, machine)
+            suffix = (" boot=" + ",".join(reasons) if reasons else "")
+            return False, attempts, (
+                f"machine stopped phase={phase} "
+                f"ended-code={code}{suffix}")
+        if phase not in (None, "running", "started"):
+            remaining = deadline - now()
+            if remaining <= 0:
+                return False, attempts, f"timed out phase={phase}"
+            sleep(min(2.0, remaining))
+            continue
         try:
             remaining = deadline - now()
             if remaining <= 0:
@@ -317,11 +335,37 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         # shape that stopped live; guest/host proof uses 4GiB.
         for attempt in (1, 2):
             _check_deadline(deadline, now, "source-create")
-            source = box.sandbox(
-                cfg["image"],
-                name=f"branchbox-pg-source-{suffix}-{attempt}",
-                command=["/bin/sh"], args=["-c", BOOT],
-                egress="off", cpus=2, memory=4 * 1024 ** 3)
+            try:
+                # wait=False: a stopped boot keeps its id, so
+                # _wait_ready can name phase/ended + boot-log
+                # reason and cleanup removes exactly it. wait=True
+                # raised did-not-arrive and hid all three.
+                import inspect as _inspect
+                _kw = {}
+                try:
+                    if "wait" in _inspect.signature(
+                            box.sandbox).parameters:
+                        _kw["wait"] = False
+                except (TypeError, ValueError):
+                    pass
+                source = box.sandbox(
+                    cfg["image"],
+                    name=f"branchbox-pg-source-{suffix}-{attempt}",
+                    command=["/bin/sh"], args=["-c", BOOT],
+                    egress="off", cpus=2, memory=4 * 1024 ** 3,
+                    **_kw)
+            except Exception as error:  # noqa: BLE001
+                # Structured transient create failure gets the
+                # same one fresh-machine retry as a stopped boot;
+                # exact code is recorded either way.
+                result["errors"][f"source-create-{attempt}"] = \
+                    classify("source-create", error)
+                if attempt == 2 or getattr(error, "code", None) not in (
+                        "no-room", "cannot-start", "unreachable",
+                        "timed-out", "called-off", "overtaken"):
+                    raise
+                source = None
+                continue
             result["ids"]["source"] = source.id
             result["source_boot_attempts"] = attempt
             ready_by = min(deadline,
