@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Supply chain: `scripts/check_supply_chain.py` offline checker
+  (SHA pins, least-privilege permissions, persist-credentials,
+  bounded pip/pyproject deps, dependabot cooldown/limits,
+  publish test gate, no tracked secret/state files or
+  secret-shaped content) + `docs/SUPPLY_CHAIN.md` with exact
+  activation steps and honest gaps; prepared workflows now run
+  the checker and `verify_dist.py`, publish job permissions made
+  explicitly least-privilege; operator diag state file untracked;
+  .gitignore/CODEOWNERS widened. CI still prepared, NOT active
+  on the remote. 570 tests.
+
 - `branchbox doctor [--json]`: offline judge self-check (python,
   package version, bundled virtax descriptor parse/pool, egress
   fail-closed incl. deny catch-alls v4+v6, attestation tamper

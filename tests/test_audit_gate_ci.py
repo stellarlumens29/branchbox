@@ -152,9 +152,12 @@ class CiSupplyChainTest(unittest.TestCase):
                    / "publish-pypi.yml").read_text()
         local = ROOT / ".github" / "workflows" / "publish-pypi.yml"
         if local.exists() and "needs: test" in local.read_text():
-            # Maintainer checkout with the hardened copy staged:
-            # it must not drift from the prepared contract.
-            self.assertEqual(local.read_text(), publish)
+            # Prepared copy is the source of truth and may be
+            # ahead of local; local-only lines must not be lost.
+            missing = [ln for ln in local.read_text().splitlines()
+                       if ln.strip()
+                       and ln not in publish.splitlines()]
+            self.assertEqual(missing, [])
         self.assertIn("needs: test", publish)
         self.assertIn("python -m unittest discover", publish)
         self.assertIn("use-canonical-image: true", publish)

@@ -13,6 +13,8 @@ check) is prepared and test-validated in `docs/workflows/`, but is
 **not active on the remote yet** (pending a workflow-scope
 credential; see `docs/workflows/README.md`) — run the suite locally
 and `python3 scripts/verify_dist.py` after building distributions.
+`python3 scripts/check_supply_chain.py` checks the supply-chain
+contract offline (see `docs/SUPPLY_CHAIN.md`).
 
 ## House rules that tests enforce
 

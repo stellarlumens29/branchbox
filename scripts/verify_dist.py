@@ -43,6 +43,7 @@ SDIST_REQUIRED_SUFFIXES = (
     "src/virtax/descriptor.bin", "src/branchbox/py.typed",
     "src/virtax/py.typed", "docs/TESTING.md",
     "examples/branchbox-service.sh", "scripts/verify_dist.py",
+    "scripts/check_supply_chain.py", "docs/SUPPLY_CHAIN.md",
 )
 
 

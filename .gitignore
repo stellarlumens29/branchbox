@@ -16,3 +16,10 @@ cluster.toml
 .branchbox-host-diag.json
 proof-image-push.log
 *.log
+*.pem
+*.key
+*.p12
+*.pfx
+.pypirc
+id_rsa*
+credentials*.json

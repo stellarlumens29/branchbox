@@ -1,7 +1,11 @@
 # Prepared workflows — NOT active yet
 
-`ci.yml` and `publish-pypi.yml` in this directory are exact copies
-of the hardened workflow files prepared locally. They are **not**
+`ci.yml` and `publish-pypi.yml` in this directory are the hardened
+workflow files, and are the source of truth for activation: they
+are ahead of the maintainer's local `.github/workflows/` copies
+(they add the supply-chain checker and `verify_dist.py` steps and
+explicit least-privilege publish permissions). Full contract,
+activation steps and known gaps: `docs/SUPPLY_CHAIN.md`. They are **not**
 the workflows GitHub is running: the push token available to the
 maintainer's automation has no `workflow` scope, so
 `.github/workflows/` on the remote still holds the older files

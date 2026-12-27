@@ -31,6 +31,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install bounded runtime deps
         run: python -m pip install "grpcio>=1.60,<2" "protobuf>=4.25,<7"
+      - name: Supply-chain contract (pins, permissions, bounds, secrets)
+        run: python scripts/check_supply_chain.py
       - name: Byte-compile everything shipped
         run: python -m compileall -q src examples tests
       - name: Run full test suite (no cluster, no network, no credentials)
@@ -66,3 +68,5 @@ jobs:
           assert not [n for n in names if any(b in n for b in banned)], names
           print("wheel ok:", len(names), "files")
           EOF
+      - name: Full distribution contract (RECORD hashes, sdist contents)
+        run: python scripts/verify_dist.py
