@@ -84,6 +84,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import io
 import platform
 import tarfile
@@ -677,60 +678,165 @@ _SERVICE_BLOCKS = (
 )
 
 
-def render_cluster_toml(original: str, image: str) -> str:
-    """Replace the two Branchbox service blocks, keep the rest.
-
-    Text-level block surgery (comments and unrelated blocks are
-    preserved byte-for-byte), then tomllib validation of both
-    the input and the result. A malformed input raises and the
-    caller leaves the file untouched -- the hand-edit that lost
-    an opening quote must fail here, not at cluster-up time.
-    """
-    if tomllib is None:
-        raise RuntimeError(
-            "tomllib unavailable; use Python >= 3.11 for the "
-            "runner so cluster.toml edits are validated")
-    tomllib.loads(original)
-    lines = original.splitlines(keepends=True)
+def _sections(lines):
+    """(kind, name, start, end) per TOML header, text-level."""
     header_re = re.compile(r"^\s*(\[\[?)([^\]]+)\]\]?\s*(?:#.*)?$")
-    name_re = re.compile(
-        r"^\s*name\s*=\s*[\"']([^\"']+)[\"']\s*(?:#.*)?$")
-    sections = []  # (header_kind, header_name, start, end)
+    sections = []
     start, kind, name = 0, "", ""
     for index, line in enumerate(lines):
         match = header_re.match(line)
         if match:
             sections.append((kind, name, start, index))
             kind = "array" if match.group(1) == "[[" else "table"
-            name, start = match.group(2).strip(), index
+            name, start = match.group(2).strip().strip("\"'"), index
     sections.append((kind, name, start, len(lines)))
+    return sections
+
+
+def _drop_managed(lines):
+    """Line indexes of the managed Branchbox service blocks.
+
+    Covers every shape the blocks can already be in on the
+    guest: [[cluster.guest_services]] array entries named
+    branchbox-*, a [cluster.guest_services] table, subtables
+    under either, and single-line inline
+    guest_services = [...] keys inside [cluster]. Leaving any
+    of those behind makes the appended blocks a duplicate
+    definition -- cluster.toml invalid at cluster-up time,
+    which is exactly how a hand-edited guest file wedged
+    every later run. Other services (metrics etc.) stay.
+    """
+    name_re = re.compile(
+        r"^\s*name\s*=\s*[\"']([^\"']+)[\"']\s*(?:#.*)?$")
+    inline_re = re.compile(
+        r"^\s*(guest_services|host_services)\s*=")
     drop = set()
-    for kind, name, begin, end in sections:
-        if kind != "array" or name not in (
-                "cluster.guest_services",
-                "cluster.host_services"):
+    managed = dict(_SERVICE_BLOCKS)
+    prev_dropped = False
+    for kind, name, begin, end in _sections(lines):
+        before = len(drop)
+        if name in managed:
+            if kind == "array":
+                for line in lines[begin:end]:
+                    found = name_re.match(line)
+                    if found and found.group(1) == managed[name]:
+                        drop.update(range(begin, end))
+            else:
+                # [cluster.guest_services] table form: the
+                # whole table is the managed slot.
+                drop.update(range(begin, end))
+        elif any(name.startswith(key + ".") for key in managed):
+            # Subtable of a service entry: orphaned only when
+            # its parent entry was dropped. A subtable after a
+            # kept entry (metrics variables) stays with it.
+            if prev_dropped:
+                drop.update(range(begin, end))
+        elif name == "cluster" and kind == "table":
+            for index in range(begin, end):
+                if inline_re.match(lines[index]):
+                    drop.add(index)
+        prev_dropped = len(drop) > before
+    return drop
+
+
+def _toml_value(value) -> str:
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(
+            f"{key} = {_toml_value(val)}"
+            for key, val in value.items()) + " }"
+    raise RuntimeError(f"toml-invalid: cannot re-render {value!r}")
+
+
+def _inline_kept_services(lines):
+    """Non-Branchbox entries from inline service keys.
+
+    guest_services = [{name = "metrics", ...}] inside
+    [cluster] cannot coexist with the appended array blocks,
+    but dropping the line would silently delete the operator's
+    other services. Parse the single-line value and re-render
+    the entries that are not ours as array blocks."""
+    inline_re = re.compile(
+        r"^\s*(guest_services|host_services)\s*=\s*(.+?)\s*(?:#.*)?$")
+    managed = {"guest_services": "branchbox-echo",
+               "host_services": "branchbox-whois"}
+    blocks = []
+    for kind, name, begin, end in _sections(lines):
+        if name != "cluster" or kind != "table":
             continue
         for line in lines[begin:end]:
-            found = name_re.match(line)
-            if found and (name, found.group(1)) in _SERVICE_BLOCKS:
-                drop.update(range(begin, end))
+            found = inline_re.match(line)
+            if not found:
+                continue
+            key, raw = found.group(1), found.group(2)
+            try:
+                entries = tomllib.loads(f"x = {raw}")["x"]
+            except Exception:
+                continue  # multiline/damaged: render() classifies
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict) \
+                        or entry.get("name") == managed[key]:
+                    continue
+                body = "\n".join(
+                    f"{k} = {_toml_value(v)}"
+                    for k, v in entry.items())
+                blocks.append(f"[[cluster.{key}]]\n{body}\n")
+    return blocks
+
+
+def render_cluster_toml(original: str, image: str) -> str:
+    """Replace the two Branchbox service blocks, keep the rest.
+
+    Text-level block surgery (comments and unrelated blocks are
+    preserved byte-for-byte), then tomllib validation of the
+    result. A malformed input whose damage is inside the
+    managed Branchbox blocks (the hand-edit that lost an
+    opening quote) is repaired by dropping those blocks and
+    re-rendering -- refusing forever wedged every run on a
+    file only this runner manages. Damage outside the
+    managed blocks still raises toml-invalid and the caller
+    leaves the file untouched.
+    """
+    if tomllib is None:
+        raise RuntimeError(
+            "tomllib unavailable; use Python >= 3.11 for the "
+            "runner so cluster.toml edits are validated")
+    lines = original.splitlines(keepends=True)
+    drop = _drop_managed(lines)
     kept = "".join(line for index, line in enumerate(lines)
                    if index not in drop).rstrip("\n")
-    rendered = kept + f"""
+    try:
+        tomllib.loads(kept)
+    except Exception as error:  # noqa: BLE001 - classified
+        raise RuntimeError(
+            f"toml-invalid: cluster.toml outside the managed "
+            f"Branchbox blocks does not parse: {error}") from None
+    extra = "".join("\n" + block
+                    for block in _inline_kept_services(lines))
+    rendered = kept + extra + f"""
 
 # Branchbox live proof services (managed by
 # examples/live_proof_runner.py; image must match the verified
 # proof image reference byte-for-byte).
 [[cluster.guest_services]]
 name = "branchbox-echo"
-image = "{image}"
+image = {json.dumps(image)}
 command = ["/branchbox-service", "guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 
 [[cluster.host_services]]
 name = "branchbox-whois"
 at = "10.64.0.10"
-image = "{image}"
+image = {json.dumps(image)}
 command = ["/branchbox-service", "host"]
 """
     parsed = tomllib.loads(rendered)
@@ -738,7 +844,8 @@ command = ["/branchbox-service", "host"]
     for key, service in (("guest_services", "branchbox-echo"),
                          ("host_services", "branchbox-whois")):
         entries = [entry for entry in cluster.get(key, [])
-                   if entry.get("name") == service]
+                   if isinstance(entry, dict)
+                   and entry.get("name") == service]
         if len(entries) != 1 or entries[0].get("image") != image:
             raise RuntimeError(
                 f"cluster.toml render lost {service}; refusing")
@@ -752,11 +859,30 @@ def apply_cluster_toml(cfg: Config, cwd=None, home=None) -> Path:
             "cluster-toml-not-found: set "
             "BRANCHBOX_CLUSTER_TOML")
     original = path.read_text()
-    rendered = render_cluster_toml(original, cfg.image)
+    try:
+        rendered = render_cluster_toml(original, cfg.image)
+    except RuntimeError as error:
+        # Last resort: the state backup from a previous good
+        # apply. A guest file damaged outside the managed
+        # blocks must not wedge the cluster leg forever when
+        # a known-good copy is already in persistent state.
+        backup = cfg.state / "cluster.toml.bak"
+        if "toml-invalid" not in str(error) \
+                or not backup.is_file():
+            raise
+        rendered = render_cluster_toml(
+            backup.read_text(), cfg.image)
     if rendered != original:
         backup = cfg.state / "cluster.toml.bak"
-        backup.write_text(original)
-        os.chmod(backup, 0o600)
+        # Only a parseable original becomes the backup; a
+        # repaired-from-backup write must not overwrite the
+        # good copy with the damaged file it replaced.
+        try:
+            tomllib.loads(original)
+            backup.write_text(original)
+            os.chmod(backup, 0o600)
+        except Exception:  # noqa: BLE001 - keep good backup
+            pass
         tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
         tmp.write_text(rendered)
         os.chmod(tmp, 0o600)

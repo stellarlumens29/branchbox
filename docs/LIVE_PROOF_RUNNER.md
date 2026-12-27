@@ -106,8 +106,13 @@ decision: live attach there still needs explicit
    Branchbox service blocks are rewritten to the exact image
    reference (other blocks byte-preserved, original backed up
    to `$STATE/cluster.toml.bak`, result tomllib-validated
-   before an atomic replace; malformed input is left
-   untouched). Path: `BRANCHBOX_CLUSTER_TOML` /
+   before an atomic replace). Damage inside the managed
+   Branchbox blocks (lost quote), inline
+   `guest_services = [...]` keys, and `[cluster.guest_services]`
+   table form are repaired/replaced instead of wedging every
+   run as `toml-invalid`; damage outside the managed blocks
+   restores the last good state backup, else fails classified
+   and leaves the file untouched. Path: `BRANCHBOX_CLUSTER_TOML` /
    `--cluster-toml`, else the discovery order above. Then
    `virtax-install up <cluster.toml>`
    converges the cluster (binary resolved/migrated to

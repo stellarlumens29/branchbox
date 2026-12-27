@@ -42,6 +42,12 @@ itself (sudo -n when not root; opt out
 ``BRANCHBOX_EBPF_INSTALL_TOOLS=0``) instead of dying at
 preflight on a fresh nested guest; install failure is a
 classified ``tools-missing:<names>`` reason, never a hang.
+The classifier source is self-contained (no libbpf headers);
+clang still needs the multiarch include dir for asm/types.h
+on Ubuntu (``-I/usr/include/x86_64-linux-gnu``) and the
+linux/*.h UAPI headers -- a missing header triggers one
+``linux-libc-dev`` install + compile retry, classified
+``compile:missing-header:<name>`` if it still fails.
 
 Honesty: until a live run exits 0 on a real host this is a proof
 package, not proven host loading. See docs/EBPF_HOST_PROOF.md.
@@ -78,6 +84,9 @@ def _sanitize(text, limit=300):
 
 def classify(stage, error):
     text = str(error or "").lower()
+    header = re.search(r"'([a-z0-9_./-]+\.h)' file not found", text)
+    if header:
+        return f"{stage}:missing-header:{header.group(1)}"
     for needle, code in (
             ("operation not permitted", "permission-denied"),
             ("permission denied", "permission-denied"),
@@ -281,6 +290,23 @@ def find_clang(which=shutil.which):
     return None
 
 
+def _multiarch_includes(exists=os.path.isdir):
+    """-I flags for the multiarch asm/ headers.
+
+    clang -target bpf does not search
+    /usr/include/<triplet> by default, so linux/types.h dies
+    on 'asm/types.h' file not found on Ubuntu even with
+    linux-libc-dev installed. Only dirs that exist are
+    passed, so other distros are unaffected."""
+    flags = []
+    for triplet in ("x86_64-linux-gnu", "aarch64-linux-gnu",
+                    "arm-linux-gnueabihf", "riscv64-linux-gnu"):
+        path = f"/usr/include/{triplet}"
+        if exists(path):
+            flags.append(f"-I{path}")
+    return flags
+
+
 def _install_tools(missing, runner, geteuid=None):
     """apt-install clang/iproute2 on a fresh guest, or raise
     classified. Disposable nested guest only by construction:
@@ -289,6 +315,10 @@ def _install_tools(missing, runner, geteuid=None):
     packages = []
     if "clang" in missing:
         packages.append("clang")
+    if "headers" in missing:
+        # linux/*.h UAPI + asm/types.h for clang -target bpf;
+        # apt clang alone does not pull these on a slim guest.
+        packages.append("linux-libc-dev")
     if {"tc", "ip"} & set(missing):
         packages.append("iproute2")
     euid = os.geteuid() if geteuid is None else geteuid()
@@ -426,10 +456,26 @@ def run_proof(*, interface, allow, probe_allow=None,
         obj_path = os.path.join(tmp, "branchbox_egress.o")
         with open(src_path, "w", encoding="utf-8") as handle:
             handle.write(src)
-        code, out, err = _run(
-            [clang or "clang", "-O2", "-target", "bpf",
-             "-c", src_path,
-             "-o", obj_path], runner)
+        def _compile():
+            return _run(
+                [clang or "clang", "-O2", "-target", "bpf"]
+                + _multiarch_includes()
+                + ["-c", src_path, "-o", obj_path], runner)
+
+        code, out, err = _compile()
+        if code != 0 and "file not found" in err:
+            # Missing UAPI headers on a slim guest: install
+            # linux-libc-dev once and retry, instead of
+            # failing the compiled leg on a packaging gap.
+            env_map = os.environ if env is None else env
+            if env_map.get(
+                    "BRANCHBOX_EBPF_INSTALL_TOOLS") != "0" \
+                    and which("apt-get"):
+                installer(["headers"], runner, geteuid)
+                result["tools_installed"] = sorted(
+                    set(result.get("tools_installed") or [])
+                    | {"headers"})
+                code, out, err = _compile()
         if code != 0:
             raise RuntimeError(f"clang failed: {err}")
         result["compiled"] = os.path.isfile(obj_path) \

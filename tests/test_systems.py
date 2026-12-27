@@ -56,7 +56,7 @@ class SystemsMax(unittest.TestCase):
         from branchbox.systems import verify_ebpf_source, ebpf_loader_plan
         src=compile_ebpf_egress([("1.1.1.1/32",53,"udp")])
         self.assertTrue(verify_ebpf_source(src)["passed"])
-        self.assertIn("__u8 proto",src); self.assertIn("bpf_endian.h",src)
+        self.assertIn("__u8 proto",src); self.assertNotIn("bpf/bpf_endian.h",src); self.assertIn("__builtin_bswap16",src)
         self.assertTrue(ebpf_loader_plan("eth0"))
         with self.assertRaises(ValueError): ebpf_loader_plan("eth0;id")
     def test_postgres_evidence_all_legs_required(self):

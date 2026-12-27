@@ -20,7 +20,7 @@ true on a live run:
 |---|---|
 | `preflight` | plain ifname, `clang`/`clang-NN` + `tc` present (missing tools apt-installed on live runs, `BRANCHBOX_EBPF_INSTALL_TOOLS=0` opts out), interface answers `tc qdisc show` |
 | `source_verified` | static verifier: declared proto, endian helpers, bounds/IHL checks, default deny, license, no catch-all |
-| `compiled` | `clang -O2 -target bpf` produces a non-empty object |
+| `compiled` | `clang -O2 -target bpf` produces a non-empty object; source is self-contained (no libbpf headers), multiarch `-I/usr/include/<triplet>` passed for `asm/types.h`, a missing header installs `linux-libc-dev` and retries once, else classified `compile:missing-header:<name>` |
 | `attached` | `clsact` qdisc + `tc filter add ... egress bpf da` succeed |
 | `filter_visible` | `tc filter show` lists the bpf filter |
 | `allowed_probe` | TCP connect to the allowed destination succeeds after attach |

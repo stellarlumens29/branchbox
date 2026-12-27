@@ -15,7 +15,7 @@ requires every leg exactly true:
 
 | Leg | Requirement |
 |---|---|
-| `source_ready` | `pg_isready` accepting + `SELECT 1` on the source |
+| `source_ready` | `pg_isready` accepting + `SELECT 1` on the source (4GiB shape; a source that stops before ready is detected via machine phase/ended code, retried once on a fresh machine, else classified `source-ready:machine-stopped`) |
 | `seed_written` | marker row `(1, 'pre-fork')` written and read back |
 | `checkpoint` | virtax point captured from the running source |
 | `fork_created` | branch machine forked from that point, egress off |

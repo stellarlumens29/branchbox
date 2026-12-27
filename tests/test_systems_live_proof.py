@@ -518,6 +518,96 @@ class ToolchainAndShortLineTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("reason=preflight:tools-missing", lines[0])
 
+    def test_postgres_source_stopped_retries_fresh(self):
+        box = FakePgBox(ready=False)
+        boots = {"n": 0}
+        real_sandbox = box.sandbox
+
+        def sandbox(image, **kw):
+            boots["n"] += 1
+            assert kw["memory"] == 4 * 1024 ** 3
+            box.ready = boots["n"] > 1
+            return real_sandbox(image, **kw)
+
+        box.sandbox = sandbox
+
+        class Phase:
+            phase = "stopped"
+            ended = {"code": 1}
+
+        def get(machine):
+            # First source stopped at boot; retry runs.
+            if boots["n"] == 1:
+                return Phase()
+            raise RuntimeError("no phase probe needed")
+
+        box.client.machine.get = get
+        code, lines = run_pg(box)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(boots["n"], 2)
+        result = json.loads(lines[1].split(" ", 1)[1])
+        self.assertEqual(result["source_boot_attempts"], 2)
+
+    def test_postgres_source_stopped_twice_classified(self):
+        box = FakePgBox(ready=False)
+
+        class Phase:
+            phase = "stopped"
+            ended = {"code": 137}
+
+        box.client.machine.get = lambda machine: Phase()
+        code, lines = run_pg(
+            box, env={"BRANCHBOX_PG_READY_TIMEOUT": "30",
+                      "BRANCHBOX_PG_TIMEOUT": "60"})
+        self.assertEqual(code, 1)
+        self.assertIn("reason=source-ready:machine-stopped",
+                      lines[0])
+        self.assertIn("cleanup=true", lines[0])
+
+    def test_ebpf_compile_missing_header_installs_retries(self):
+        calls = {"clang": 0, "install": []}
+
+        class HeaderRunner(FakeRunner):
+            def __call__(self, argv, **kw):
+                if "clang" in argv[0]:
+                    calls["clang"] += 1
+                    calls.setdefault("argv", []).append(argv)
+                    if calls["clang"] == 1:
+                        return FakeDone(
+                            1, "", "fatal error: "
+                            "'asm/types.h' file not found")
+                return super().__call__(argv, **kw)
+
+        def installer(missing, runner, geteuid=None):
+            calls["install"].append(list(missing))
+
+        code, lines, _ = run_ebpf(runner=HeaderRunner(),
+                                  installer=installer)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(calls["install"], [["headers"]])
+        self.assertEqual(calls["clang"], 2)
+        if pathlib.Path("/usr/include/x86_64-linux-gnu").is_dir():
+            for argv in calls["argv"]:
+                self.assertIn("-I/usr/include/x86_64-linux-gnu",
+                              argv)
+
+    def test_ebpf_missing_header_classified(self):
+        self.assertEqual(
+            ebpf.classify(
+                "compile",
+                "clang failed: 'bpf/bpf_helpers.h' "
+                "file not found"),
+            "compile:missing-header:bpf/bpf_helpers.h")
+        # Source itself no longer needs libbpf headers.
+        import sys
+        sys.path.insert(0, str(ROOT / "src"))
+        from branchbox.systems import (compile_ebpf_egress,
+                                       verify_ebpf_source)
+        src = compile_ebpf_egress([("10.99.0.2/32", 18080)])
+        self.assertNotIn("bpf/bpf_helpers.h", src)
+        self.assertNotIn("bpf/bpf_endian.h", src)
+        self.assertTrue(verify_ebpf_source(src)["passed"])
+
     def test_postgres_main_crash_still_short_line(self):
         out = io.StringIO()
         original = pg.run_proof

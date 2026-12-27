@@ -72,8 +72,11 @@ BOOT = (
     "$RUNAS initdb -U postgres --auth=trust "
     ">/tmp/initdb.log 2>&1 || "
     "{ tail -n 5 /tmp/initdb.log; exit 1; }; fi; "
+    "chmod 0700 \"$PGDATA\" 2>/dev/null || true; "
+    "echo branchbox-pg-boot-ok; "
     "exec $RUNAS postgres -c listen_addresses= "
-    "-c unix_socket_directories=/tmp -c fsync=on")
+    "-c unix_socket_directories=/tmp -c fsync=on "
+    "-c logging_collector=off")
 PSQL = ("psql -h /tmp -U postgres -d postgres "
         "-v ON_ERROR_STOP=1 -Atc ")
 
@@ -99,7 +102,9 @@ def classify(stage, error):
             ("already exists", "already-exists"),
             ("cannot be run as root", "root-initdb"),
             ("no gosu", "no-privilege-drop"),
-            ("cannot do this in the", "machine-not-running")):
+            ("cannot do this in the", "machine-not-running"),
+            ("machine stopped", "machine-stopped"),
+            ("source stopped", "machine-stopped")):
         if needle in text:
             return f"{stage}:{code}"
     kind = type(error).__name__.lower() \
@@ -175,11 +180,36 @@ def _check_deadline(deadline, now, stage):
             f"overall deadline timed out before {stage}")
 
 
+def _machine_phase(box, machine):
+    """(phase, ended-code) or (None, None) if unreadable.
+
+    A source whose boot command exited sits in phase=stopped
+    with ended={code}; exec against it only ever errors, so
+    polling pg_isready for the full ready timeout burned the
+    leg budget and reported a bare not-ready. Naming the
+    stopped phase + exit code is the difference between
+    "postgres died at boot, code N" and a mystery timeout."""
+    try:
+        got = box.client.machine.get(machine)
+    except Exception:  # noqa: BLE001 - best effort probe
+        return None, None
+    phase = getattr(got, "phase", None)
+    ended = getattr(got, "ended", None) or {}
+    code = ended.get("code") if isinstance(ended, dict) else None
+    return phase, code
+
+
 def _wait_ready(box, machine, deadline, now, sleep):
     attempts = 0
     last = ""
     while True:
         attempts += 1
+        if attempts == 3 or attempts % 10 == 0:
+            phase, code = _machine_phase(box, machine)
+            if phase in ("stopped", "failed"):
+                return False, attempts, (
+                    f"machine stopped phase={phase} "
+                    f"ended-code={code}")
         try:
             remaining = deadline - now()
             if remaining <= 0:
@@ -237,19 +267,41 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         # failed run must not collide with (or be mistaken for)
         # this run's source.
         suffix = f"{os.getpid()}-{int(now()) % 100000}"
-        source = box.sandbox(
-            cfg["image"], name=f"branchbox-pg-source-{suffix}",
-            command=["/bin/sh"], args=["-c", BOOT],
-            egress="off", cpus=2, memory=2 * 1024 ** 3)
-        result["ids"]["source"] = source.id
         stage = "source-ready"
-        ready_by = min(deadline, now() + cfg["ready_timeout"])
-        ok, attempts, detail = _wait_ready(
-            box, source, ready_by, now, sleep)
-        result["source_ready"] = ok
-        result["source_attempts"] = attempts
-        if not ok:
-            raise RuntimeError(f"source not ready: {detail}")
+        # One fresh-machine retry when the source stops before
+        # ready (boot command exited / OOM on a small shape):
+        # a single stopped source must not fail the whole leg
+        # when a second boot on a fresh disk can prove it.
+        # 4GiB: initdb + CHECKPOINT + capture on 2GiB is the
+        # shape that stopped live; guest/host proof uses 4GiB.
+        for attempt in (1, 2):
+            _check_deadline(deadline, now, "source-create")
+            source = box.sandbox(
+                cfg["image"],
+                name=f"branchbox-pg-source-{suffix}-{attempt}",
+                command=["/bin/sh"], args=["-c", BOOT],
+                egress="off", cpus=2, memory=4 * 1024 ** 3)
+            result["ids"]["source"] = source.id
+            result["source_boot_attempts"] = attempt
+            ready_by = min(deadline,
+                           now() + cfg["ready_timeout"])
+            ok, attempts, detail = _wait_ready(
+                box, source, ready_by, now, sleep)
+            result["source_ready"] = ok
+            result["source_attempts"] = attempts
+            if ok:
+                break
+            if "machine stopped" not in detail or attempt == 2:
+                raise RuntimeError(
+                    f"source not ready: {detail}")
+            try:
+                box.discard_sandbox(source)
+            except Exception as error:  # noqa: BLE001
+                # Retry anyway, but a leaked stopped source is
+                # recorded, never silently forgotten.
+                result["errors"]["source-retry-discard"] = \
+                    _sanitize(error)
+            source = None
         stage = "seed"
         _check_deadline(deadline, now, "seed")
         code, out, err = _exec(box, source, PSQL + (

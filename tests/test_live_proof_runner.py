@@ -224,13 +224,62 @@ class ClusterTomlTests(unittest.TestCase):
         self.assertEqual(
             rendered.count('name = "branchbox-whois"'), 1)
 
-    def test_malformed_toml_refused(self):
+    def test_malformed_managed_block_repaired(self):
+        # Lost opening quote inside the managed branchbox-echo
+        # block (the live hand-edit): dropping the managed
+        # blocks repairs it instead of wedging every run.
         broken = CLUSTER.replace(
             'image = "10.0.2.15:5000/branchbox-proof:7"',
             'image = 10.0.2.15:5000/branchbox-proof:7"', 1)
-        with self.assertRaises(Exception):
+        rendered = runner_mod.render_cluster_toml(
+            broken, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn('name = "metrics"', rendered)
+        self.assertEqual(rendered.count("branchbox-proof:8"), 2)
+        self.assertNotIn("branchbox-proof:7", rendered)
+
+    def test_malformed_outside_managed_refused(self):
+        broken = CLUSTER.replace(
+            'name = "nested"', 'name = nested"', 1)
+        with self.assertRaisesRegex(RuntimeError, "toml-invalid"):
             runner_mod.render_cluster_toml(
                 broken, "10.0.2.15:5000/branchbox-proof:8")
+
+    def test_inline_and_table_service_forms_replaced(self):
+        inline = (
+            "[cluster]\nname = \"nested\"\n"
+            "guest_services = [{name = \"metrics\", "
+            "image = \"example.com/metrics:1\"}, "
+            "{name = \"branchbox-echo\", image = \"old:7\"}]\n")
+        rendered = runner_mod.render_cluster_toml(
+            inline, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn('name = "metrics"', rendered)
+        self.assertEqual(
+            rendered.count('name = "branchbox-echo"'), 1)
+        self.assertNotIn("old:7", rendered)
+        table = (
+            "[cluster]\nname = \"nested\"\n"
+            "[cluster.guest_services]\n"
+            "name = \"branchbox-echo\"\nimage = \"old:7\"\n")
+        rendered = runner_mod.render_cluster_toml(
+            table, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertEqual(
+            rendered.count('name = "branchbox-echo"'), 1)
+        self.assertNotIn("old:7", rendered)
+
+    def test_apply_restores_good_backup_when_damaged(self):
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            toml = pathlib.Path(tmp) / "cluster.toml"
+            toml.write_text('[cluster]\nname = nested"\n')
+            cfg.cluster_toml = toml
+            cfg.state.mkdir(parents=True, exist_ok=True)
+            backup = cfg.state / "cluster.toml.bak"
+            backup.write_text(CLUSTER)
+            runner_mod.apply_cluster_toml(cfg)
+            self.assertIn("branchbox-proof:8", toml.read_text())
+            # Damaged file must not overwrite the good backup.
+            self.assertEqual(backup.read_text(), CLUSTER)
 
     def test_apply_backs_up_and_replaces_atomically(self):
         with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
