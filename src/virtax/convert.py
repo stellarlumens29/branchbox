@@ -344,6 +344,22 @@ def address_blocks_in(blocks) -> dict:
     return {"from": {"blocks": out}}
 
 
+def publish_from_in(to, from_) -> dict:
+    """Ingress publish gate for allocate/create.
+
+    ``allow()`` already refuses an absent ``from_`` (everyone on
+    the wire), but allocate/create with a target and no ``from_``
+    published to everyone silently -- the same fail-open through
+    the front door. Publishing (``to`` given) therefore requires
+    explicit blocks here too; everyone is stated out loud as
+    ``["0.0.0.0/0", "::/0"]``. Reserving without a target may
+    still omit ``from_`` (nothing is reachable yet), and a
+    supplied ``from_`` is always validated."""
+    if to is not None or from_ is not None:
+        return address_blocks_in(from_)
+    return {}
+
+
 def _target_fields(to, keys, what) -> dict:
     """Exact-key dict / attribute object -> {key: value}.
 

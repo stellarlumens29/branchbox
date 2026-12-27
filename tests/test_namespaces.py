@@ -61,6 +61,7 @@ class NamespaceTest(unittest.TestCase):
     def test_gateway_lifecycle(self):
         gw = self.c.gateway.create(
             range="ports", to=self.machine,
+            from_=["0.0.0.0/0", "::/0"],  # everyone, stated out loud
             keys=[{"key": "ssh-ed25519 AAAA", "users": ["root"], "name": "laptop"}])
         self.assertEqual(gw.to, self.machine.id)
         self.assertEqual(gw.keys[0].users, ["root"])
@@ -79,6 +80,7 @@ class NamespaceTest(unittest.TestCase):
     def test_host_lifecycle_and_wire(self):
         host = self.c.host.create(
             hostname="app.example.com", mode="tls",
+            from_=["0.0.0.0/0", "::/0"],  # public host, stated
             to={"machine": self.machine, "port": 443},
             certificate={"issuer": "lets-encrypt"}, wakes=True,
             proxy_protocol=True)

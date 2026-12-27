@@ -104,16 +104,43 @@ def sweep(client, passes=3) -> dict:
         if counts["reason"] == "none":
             counts["reason"] = _reason(error)
 
+    def collect(kind, list_fn):
+        # Bounded, deduped, id-validated listing: a hostile/buggy
+        # list answer (100k rows, duplicate ids, id=None) must not
+        # turn the sweep into an unbounded remove loop or a
+        # remove(None) against an unnamed asset.
+        try:
+            listed = list_fn()
+        except Exception as error:  # noqa: BLE001 - classified
+            note_failure(error)
+            remaining.add(f"{kind}-unknown")
+            return []
+        assets, seen = [], set()
+        for asset in listed or []:
+            if not _ours(getattr(asset, "name", None)):
+                continue
+            asset_id = getattr(asset, "id", None)
+            if not isinstance(asset_id, str) or not asset_id \
+                    or len(asset_id) > 256 \
+                    or any(c.isspace() or ord(c) < 32
+                           for c in asset_id):
+                note_failure(ValueError("bad asset id"))
+                remaining.add(f"{kind}-unknown")
+                continue
+            if asset_id in seen:
+                continue
+            seen.add(asset_id)
+            assets.append(asset)
+            if len(assets) > 10000:
+                note_failure(ValueError("too many listed assets"))
+                remaining.add(f"{kind}-unknown")
+                break
+        return assets
+
     for _ in range(passes):
         remaining = set()
         # Machines first: they hold the worker room.
-        try:
-            machines = [m for m in client.machine.list()
-                        if _ours(getattr(m, "name", None))]
-        except Exception as error:  # noqa: BLE001 - classified
-            note_failure(error)
-            machines = []
-            remaining.add("machines-unknown")
+        machines = collect("machines", client.machine.list)
         for machine in machines:
             try:
                 client.machine.remove(machine.id, disks="all")
@@ -136,13 +163,7 @@ def sweep(client, passes=3) -> dict:
                         note_failure(error)
                         remaining.add(machine.id)
         # Points (Postgres fork points hold pool room).
-        try:
-            points = [p for p in client.point.list()
-                      if _ours(getattr(p, "name", None))]
-        except Exception as error:  # noqa: BLE001
-            note_failure(error)
-            points = []
-            remaining.add("points-unknown")
+        points = collect("points", client.point.list)
         for point in points:
             try:
                 try:
@@ -159,14 +180,8 @@ def sweep(client, passes=3) -> dict:
                     remaining.add(point.id)
         # Unused named disks only: a disk still attached to a
         # machine that survived must not be yanked under it.
-        try:
-            disks = [d for d in client.disk.list(unused=True)
-                     if _ours(getattr(d, "name", None),
-                              NETWORK_PREFIXES)]
-        except Exception as error:  # noqa: BLE001
-            note_failure(error)
-            disks = []
-            remaining.add("disks-unknown")
+        disks = collect(
+            "disks", lambda: client.disk.list(unused=True))
         for disk in disks:
             try:
                 try:
@@ -182,14 +197,7 @@ def sweep(client, passes=3) -> dict:
                     note_failure(error)
                     remaining.add(disk.id)
         # Networks last: removable once members are gone.
-        try:
-            networks = [n for n in client.network.list()
-                        if _ours(getattr(n, "name", None),
-                                 NETWORK_PREFIXES)]
-        except Exception as error:  # noqa: BLE001
-            note_failure(error)
-            networks = []
-            remaining.add("networks-unknown")
+        networks = collect("networks", client.network.list)
         for network in networks:
             try:
                 client.network.remove(network.id)
@@ -217,14 +225,23 @@ def sweep(client, passes=3) -> dict:
 
 
 def short_line(counts) -> str:
+    counts = counts if isinstance(counts, dict) else {}
+    def _n(key):
+        value = counts.get(key, 0)
+        return value if isinstance(value, int) \
+            and not isinstance(value, bool) and value >= 0 else 0
+    reason = counts.get("reason", "none")
+    if not isinstance(reason, str) or not re.fullmatch(
+            r"[a-z0-9-]{1,32}", reason):
+        reason = "remove-failed"
     return ("ASSETS-RESULT "
-            f"passed={str(bool(counts.get('passed'))).lower()} "
-            f"removed_machines={counts.get('machines', 0)} "
-            f"removed_points={counts.get('points', 0)} "
-            f"removed_disks={counts.get('disks', 0)} "
-            f"removed_networks={counts.get('networks', 0)} "
-            f"failed={counts.get('failed', 0)} "
-            f"reason={counts.get('reason', 'none')}")
+            f"passed={str(counts.get('passed') is True).lower()} "
+            f"removed_machines={_n('machines')} "
+            f"removed_points={_n('points')} "
+            f"removed_disks={_n('disks')} "
+            f"removed_networks={_n('networks')} "
+            f"failed={_n('failed')} "
+            f"reason={reason}")
 
 
 def main(argv=None) -> int:

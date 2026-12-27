@@ -111,9 +111,12 @@ The raw `virtax` SDK is fail-closed the same way: a net device with no
 egress stated is sent as `egress=False` (never the wire's
 everything-out omission), raw allow rule lists are validated as CIDRs,
 canonicalised, and closed with appended deny catch-alls for both
-families, and ingress `port/gateway/host.allow(..., from_=[...])`
-requires explicit CIDR blocks — absent/empty means everyone on the
-wire and is refused; everyone is stated as `["0.0.0.0/0", "::/0"]`.
+families, and ingress publishing requires explicit CIDR blocks:
+`port/gateway/host.allow(..., from_=[...])`, and likewise
+`allocate`/`create`/`point` with a target (`to=...`) — absent/empty
+`from_` means everyone on the wire and is refused; everyone is
+stated as `["0.0.0.0/0", "::/0"]`. Reserving a port/gateway/host
+without a target may still omit `from_` (nothing is reachable).
 Leader following likewise never redirects to an unknown address:
 plaintext endpoints follow `Cluster.Nodes` only to an address the
 configured endpoint already resolved to, and `https://` endpoints

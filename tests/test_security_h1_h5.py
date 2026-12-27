@@ -194,9 +194,11 @@ class IngressAllowTest(unittest.TestCase):
         image = c.image.oci("docker.io/library/alpine:3.20")
         machine = c.machine.create(from_=image, wait=True, timeout=5)
         port = c.port.allocate(range="ports", protocol="tcp",
+                               from_=["192.0.2.0/24"],
                                to={"machine": machine, "net": "main",
                                    "port": 80})
-        gw = c.gateway.create(range="ports", to=machine)
+        gw = c.gateway.create(range="ports", to=machine,
+                              from_=["192.0.2.0/24"])
         host = c.host.create(hostname="app.example.com")
         for allow, target in ((c.port.allow, port),
                               (c.gateway.allow, gw),
@@ -216,6 +218,7 @@ class IngressAllowTest(unittest.TestCase):
                                              timeout=5)
             port = await c.port.allocate(
                 range="ports", protocol="tcp",
+                from_=["192.0.2.0/24"],
                 to={"machine": machine, "net": "main", "port": 80})
             for bad in (None, [], "10.0.0.0/8"):
                 with self.assertRaises(ValueError):

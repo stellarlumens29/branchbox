@@ -13,6 +13,7 @@ from __future__ import annotations
 import time
 
 from .convert import (address_blocks_in, certificate_choice_in, describing,
+                      publish_from_in,
                       enum_value, host_target_in, matching, password_in,
                       port_or_range_in, secret_ref_in, secret_value_in,
                       secrets_in, target_in, timestamp_in)
@@ -51,8 +52,7 @@ class Ports:
             req["port"] = port_or_range_in(port)
         if to is not None:
             req["to"] = target_in(to)
-        if from_ is not None:
-            req.update(address_blocks_in(from_))
+        req.update(publish_from_in(to, from_))
         return PublicPort.from_wire(self._t.unary("Port", "Allocate", req))
 
     def get(self, port):
@@ -72,7 +72,20 @@ class Ports:
         return PublicPort.from_wire(self._t.unary("Port", "Update", {
             "port": ref(port), **describing(name, labels, tags)}))
 
-    def point(self, port, to=None):
+    def point(self, port, to=None, from_=None):
+        # Publishing via point() is the same fail-open as
+        # allocate(to=...) with no from_: require explicit blocks
+        # (applied first, so a failure leaves it unpublished), or
+        # an existing restriction read back from the cluster.
+        if to is not None:
+            if from_ is not None:
+                self.allow(port, from_)
+            elif not self.get(port).from_:
+                raise ValueError(
+                    "point(to=...) publishes ingress: pass "
+                    "from_=[cidr, ...] (everyone is "
+                    "['0.0.0.0/0', '::/0'] stated out loud) or "
+                    "allow() first")
         req = {"port": ref(port)}
         if to is not None:
             req["to"] = target_in(to)
@@ -106,8 +119,7 @@ class Gateways:
             req["port"] = port_or_range_in(port)
         if to is not None:
             req["to"] = ref(to)
-        if from_ is not None:
-            req.update(address_blocks_in(from_))
+        req.update(publish_from_in(to, from_))
         return SshGateway.from_wire(self._t.unary("Gateway", "Create", req))
 
     def get(self, gateway):
@@ -127,7 +139,16 @@ class Gateways:
         return SshGateway.from_wire(self._t.unary("Gateway", "Update", {
             "gateway": ref(gateway), **describing(name, labels, tags)}))
 
-    def point(self, gateway, to=None):
+    def point(self, gateway, to=None, from_=None):
+        if to is not None:
+            if from_ is not None:
+                self.allow(gateway, from_)
+            elif not self.get(gateway).from_:
+                raise ValueError(
+                    "point(to=...) publishes ingress: pass "
+                    "from_=[cidr, ...] (everyone is "
+                    "['0.0.0.0/0', '::/0'] stated out loud) or "
+                    "allow() first")
         req = {"gateway": ref(gateway)}
         if to is not None:
             req["to"] = ref(to)
@@ -169,8 +190,7 @@ class Hosts:
             req["to"] = host_target_in(to)
         if certificate is not None:
             req["certificate"] = certificate_choice_in(certificate)
-        if from_ is not None:
-            req.update(address_blocks_in(from_))
+        req.update(publish_from_in(to, from_))
         if proxy_protocol is not None:
             req["proxy_protocol"] = proxy_protocol
         if wakes is not None:
@@ -195,7 +215,16 @@ class Hosts:
         return Host.from_wire(self._t.unary("Host", "Update", {
             "host": ref(host), **describing(name, labels, tags)}))
 
-    def point(self, host, to=None):
+    def point(self, host, to=None, from_=None):
+        if to is not None:
+            if from_ is not None:
+                self.allow(host, from_)
+            elif not self.get(host).from_:
+                raise ValueError(
+                    "point(to=...) publishes ingress: pass "
+                    "from_=[cidr, ...] (everyone is "
+                    "['0.0.0.0/0', '::/0'] stated out loud) or "
+                    "allow() first")
         req = {"host": ref(host)}
         if to is not None:
             req["to"] = host_target_in(to)

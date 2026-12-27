@@ -60,6 +60,12 @@ def _canonical_ports(ports):
         raise ValueError(f"bad ports: {ports!r}")
     out=[]
     for port in ports:
+        # Bounded like the wire layer (1024): an unbounded ports
+        # iterable must not hang/OOM canonicalisation, and a rule
+        # the wire would refuse must fail here, before any network
+        # or machine is created.
+        if len(out) >= 1024:
+            raise ValueError("too many egress port ranges (max 1024)")
         if isinstance(port,dict):
             if set(port)-{'from','to'} or not port: raise ValueError(f"bad port range: {port!r}")
             lo=_port_int(port.get('from',port.get('to'))); hi=_port_int(port.get('to',port.get('from')))
@@ -70,6 +76,30 @@ def _canonical_ports(ports):
         if not (1<=lo<=hi<=65535): raise ValueError(f"bad port range: {port!r}")
         out.append(lo if lo==hi else {"from":lo,"to":hi})
     if not out: raise ValueError("egress rule needs at least one port")
+    return out
+
+def _parse_cidr(value, what):
+    """Strict CIDR parse, mirroring virtax.convert._cidr: a string
+    only, no surrounding whitespace, no IPv6 scope id (``%eth0`` --
+    ipaddress keeps it in the canonical string and the wire layer
+    then refuses it, but only after a network was created). The
+    range validated here is exactly the range sent on the wire."""
+    if not isinstance(value, str) or not value \
+            or value != value.strip() or "%" in value:
+        raise ValueError(f"{what} is not a CIDR range: {value!r}")
+    try:
+        return ipaddress.ip_network(value, strict=False)
+    except ValueError as exc:
+        raise ValueError(f"{what} is not a CIDR range: {value!r}") from exc
+
+def _bounded_list(iterable, cap, what):
+    """Materialise at most cap+1 items: caps must bite during
+    iteration, not after an unbounded generator is exhausted."""
+    out = []
+    for item in iterable:
+        out.append(item)
+        if len(out) > cap:
+            raise ValueError(f"too many {what} (max {cap})")
     return out
 
 def _port_intervals(ports):
@@ -146,8 +176,7 @@ def _canonical_rule(rule, *, allow_only=False):
     if 'ports' in rule and rule['ports'] is None: raise ValueError("egress rule ports must not be None")
     action=_canonical_word(rule['action'],'action',('allow','deny'))
     if allow_only and action!='allow': raise ValueError("allowlist preset only takes allow rules")
-    try: network=ipaddress.ip_network(str(rule.get('to','')),strict=False)
-    except ValueError as exc: raise ValueError(f"egress rule is not a CIDR range: {rule.get('to')!r}") from exc
+    network=_parse_cidr(rule.get('to'), "egress rule")
     _reject_mapped_v4(network, action)
     protocol=rule.get('protocol')
     if protocol is not None: protocol=_canonical_word(protocol,'protocol',('tcp','udp'))
@@ -176,10 +205,7 @@ def _validate_allow_entry(entry) -> dict:
         _canonical_word(entry.get("action", "allow"), "action", ("allow",))
     else:
         raise ValueError(f"bad allowlist entry: {entry!r}")
-    try:
-        network = ipaddress.ip_network(str(to), strict=False)
-    except ValueError as exc:
-        raise ValueError(f"allowlist entry is not a CIDR range: {to!r}") from exc
+    network = _parse_cidr(to, "allowlist entry")
     if network.prefixlen == 0:
         # 0.0.0.0/0 or ::/0 in an "allowlist" is open egress wearing a
         # costume -- exactly the bypass a poisoned agent needs. Refuse
@@ -234,8 +260,7 @@ def normalize_egress(egress="off", allow: Iterable | None = None):
     if egress == "allowlist":
         if isinstance(allow, (str, bytes)):
             raise ValueError("allow= takes a list of CIDR entries, not one string")
-        entries = list(allow or [])
-        if len(entries) > 1024: raise ValueError("too many allowlist entries (max 1024)")
+        entries = _bounded_list(allow or [], 1024, "allowlist entries")
         if not entries:
             raise ValueError("egress='allowlist' needs allow=[cidr, ...]")
         # Measured on a real virtax cluster (boxd nested VM, 24 Dec
@@ -440,6 +465,33 @@ def _entry_path(root: str, entry) -> str:
     return posixpath.normpath(path)
 
 
+_SNAPSHOT_KW = ("max_files", "max_dirs", "max_depth",
+                "max_total_bytes", "max_file_bytes", "max_hash_bytes")
+
+def _validate_snapshot_args(root, bounds):
+    """Validate snapshot root/bounds WITHOUT touching the branch:
+    snapshot() used to wake a hibernated candidate first and only
+    then refuse bad bounds, resuming exactly the agent the review
+    gate had frozen."""
+    for _v in bounds:
+        if isinstance(_v, bool) or not isinstance(_v, int) or _v < 0:
+            raise ValueError("snapshot bounds must be ints >= 0")
+    if not isinstance(root, str) or "\x00" in root:
+        raise ValueError(f"bad snapshot root: {root!r}")
+    root = posixpath.normpath(root)
+    if not root.startswith('/'):
+        raise ValueError(f"snapshot root must be absolute: {root!r}")
+    return root
+
+def _validate_snapshot_kw(snapshot_kw):
+    unknown = set(snapshot_kw) - set(_SNAPSHOT_KW)
+    if unknown:
+        raise ValueError(
+            f"unknown snapshot options: {sorted(unknown)}")
+    _validate_snapshot_args(
+        "/workspace",
+        tuple(snapshot_kw.get(k, 0) for k in _SNAPSHOT_KW))
+
 def _validate_ttl(ttl):
     if ttl is not None and (isinstance(ttl,bool) or not isinstance(ttl,(int,float))
             or ttl!=ttl or ttl in (float('inf'),float('-inf')) or ttl<0):
@@ -498,7 +550,17 @@ def _validate_env(env):
                 raise ValueError(f"bad env value for {key}")
             out[key] = value
         elif isinstance(value, dict) and set(value) == {"store", "name"} \
-                and isinstance(value["name"], str) and value["name"]:
+                and isinstance(value["name"], str) and value["name"] \
+                and len(value["name"]) <= 256 \
+                and not any(ord(c) < 32 or ord(c) == 127
+                            for c in value["name"]) \
+                and (isinstance(value["store"], str)
+                     and value["store"] and len(value["store"]) <= 256
+                     and not any(c.isspace() or ord(c) < 32
+                                 for c in value["store"])
+                     or isinstance(getattr(value["store"], "id", None),
+                                   str)
+                     and bool(value["store"].id)):
             out[key] = {"store": value["store"], "name": value["name"]}
         else:
             raise ValueError(
@@ -565,6 +627,22 @@ class _Base:
     default_ttl: float | None
 
     @property
+    def _reg_lock(self):
+        # Guards branches/reserved/discarding short critical
+        # sections only (never held across a client call, so no
+        # deadlock with slow RPCs). Eager field on both boxes;
+        # this fallback covers __new__-built test doubles.
+        lock = getattr(self, "_registry_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._registry_lock = lock
+        return lock
+    @property
+    def _reserved(self):
+        if not hasattr(self, "_reserved_names"):
+            self._reserved_names = set()
+        return self._reserved_names
+    @property
     def _discarding(self):
         if not hasattr(self, "_discarding_set"): self._discarding_set=set()
         return self._discarding_set
@@ -616,12 +694,36 @@ class _Base:
         return [dict(e,detail=dict(e["detail"]))
                 for e in snapshot if e["seq"]>since][:limit]
     def _unique_name(self, wanted: str) -> str:
-        if wanted not in self.branches:
-            return wanted
-        n = 2
-        while f"{wanted}-{n}" in self.branches:
-            n += 1
-        return f"{wanted}-{n}"
+        with self._reg_lock:
+            if wanted not in self.branches \
+                    and wanted not in self._reserved:
+                return wanted
+            n = 2
+            while f"{wanted}-{n}" in self.branches \
+                    or f"{wanted}-{n}" in self._reserved:
+                n += 1
+            return f"{wanted}-{n}"
+    def _reserve_names(self, prefix, count):
+        """Atomically reserve fork branch names. Two concurrent
+        forks (threads or coroutines) with the same prefix used to
+        pick identical names, then the second _register overwrote
+        the first branch in the registry -- its machine leaked and
+        discard(name) removed the wrong machine."""
+        with self._reg_lock:
+            names = []
+            for i in range(count):
+                wanted = f"{prefix}-{i}"
+                name, n = wanted, 2
+                while name in self.branches or name in self._reserved \
+                        or name in names:
+                    name = f"{wanted}-{n}"
+                    n += 1
+                names.append(name)
+            self._reserved.update(names)
+            return names
+    def _release_names(self, names):
+        with self._reg_lock:
+            self._reserved.difference_update(names)
 
     def _register(self, name, machine, point, egress_label, ttl,
                   parent=None, egress_value=None, network=None,
@@ -636,11 +738,53 @@ class _Base:
                         network_id=getattr(network,"id",None),
                         own_network=bool(own_network and network is not None),
                         egress_value=egress_value)
-        self.branches[name] = branch
-        self._emit("branch.registered", name, egress=egress_label,
-                   parent=parent, machine=machine.id, point=point.id)
+        with self._reg_lock:
+            # Never overwrite a live registry entry: the overwritten
+            # branch's machine becomes unreachable and leaks, and
+            # discard(name) would then remove the wrong machine.
+            if name in self.branches:
+                raise ValueError(
+                    f"branch name {name!r} is already registered")
+            self.branches[name] = branch
+        try:
+            self._emit("branch.registered", name, egress=egress_label,
+                       parent=parent, machine=machine.id, point=point.id)
+        except BaseException:
+            # Atomic register: a half-registered branch must not
+            # stay in the registry when the caller cleans the
+            # machine up (and fork cleanup must never pop a
+            # pre-existing entry of the same name).
+            with self._reg_lock:
+                if self.branches.get(name) is branch:
+                    del self.branches[name]
+            raise
         return branch
 
+    def _claim_discard(self, branch, force) -> bool:
+        """Atomically claim a branch for discard. Two concurrent
+        discards used to both pass the check-then-add and both
+        remove the machine (second del raised KeyError, or removed
+        a same-name successor). Returns False when already gone /
+        already being discarded."""
+        with self._reg_lock:
+            if self.branches.get(branch.name) is not branch:
+                return False
+            if branch.name in self._discarding:
+                return False
+            if not branch.verified and not force:
+                raise RuntimeError(
+                    f"refusing to discard unverified branch "
+                    f"{branch.name}; verify fork first or pass force=True")
+            self._discarding.add(branch.name)
+            return True
+    def _pop_half_registered(self, name, existing) -> None:
+        """Fork register-failure cleanup: drop the entry this fork
+        half-registered, never a pre-existing live branch of the
+        same name (duplicate-name failure)."""
+        with self._reg_lock:
+            current = self.branches.get(name)
+            if current is not None and current is not existing:
+                del self.branches[name]
     def _check_registered(self, branch: Branch) -> None:
         if self.branches.get(branch.name) is not branch:
             raise ValueError(f"branch {branch.name!r} is not a live branch of this Branchbox")
@@ -846,14 +990,26 @@ class _Base:
                       "error":bool(raw.get("error"))}
                 steps.append(step); total_steps+=1
                 committed+=step["committed"]; rolled+=step["rolled_back"]
-            bundle=self.attestation(b)
+            # Bounded render: totals count every step, the page
+            # shows the latest 1000. Attestation verify is capped
+            # at 10000 steps by design; past that the dashboard
+            # must say unverified, not burn unbounded CPU per poll
+            # re-chaining a giant timeline.
+            if len(steps) <= 10000:
+                bundle=self.attestation(b)
+                attest={"timeline_digest":bundle["timeline_digest"],
+                        "chain_verified":
+                            self.verify_attestation(bundle),
+                        "steps":len(steps)}
+            else:
+                attest={"timeline_digest":"0"*64,
+                        "chain_verified":False,
+                        "steps":len(steps)}
             branches[name]={**per[name],
                 "age_seconds":round(max(0.0,now-b.created_at),3),
                 "idle_seconds":round(max(0.0,now-b.last_activity),3),
-                "network":b.network_name,"timeline":steps,
-                "attestation":{"timeline_digest":bundle["timeline_digest"],
-                               "chain_verified":self.verify_attestation(bundle),
-                               "steps":len(steps)}}
+                "network":b.network_name,"timeline":steps[-1000:],
+                "attestation":attest}
         summary=self.meter_summary()
         return {"generated_at":round(time.time(),3),
                 "branch_count":summary["branch_count"],
@@ -923,6 +1079,10 @@ class Branchbox(_Base):
                               repr=False, compare=False)
     _sandbox_net_map: dict = field(default_factory=dict,
                                    repr=False, compare=False)
+    _registry_lock: object = field(default_factory=threading.RLock,
+                                   repr=False, compare=False)
+    _reserved_names: set = field(default_factory=set,
+                                 repr=False, compare=False)
 
     # -- setup -----------------------------------------------------------
     def ensure_network(self, name: str = "branchbox"):
@@ -1028,11 +1188,15 @@ class Branchbox(_Base):
         _validate_fork(count, ttl, prefix)
         create_timeout = _validate_create_timeout(create_timeout)
         if egresses is not None:
-            egresses=list(egresses)
+            # Bounded: count<=256, so a longer/infinite iterable
+            # is refused during iteration, never exhausted.
+            egresses=_bounded_list(egresses, count, "egresses")
             if len(egresses) != count:
                 raise ValueError("egresses must have one preset per branch")
         if allow is not None and not isinstance(allow,(str,bytes)):
-            allow=list(allow)   # materialise once for every preset
+            # Materialise once for every preset, bounded at the
+            # allowlist cap so a generator cannot hang fork.
+            allow=_bounded_list(allow, 1024, "allowlist entries")
         self._check_fork_point(point, acknowledge_data_disks)
         chosen = egresses or [egress] * count
         if allow is not None and "allowlist" not in chosen:
@@ -1047,17 +1211,10 @@ class Branchbox(_Base):
             self.client.point.pin(point)
             pinned = True
         made: list[Branch] = []
+        names: list[str] = []
         try:
             shared = None if isolate else self.ensure_network()
-            names = []
-            for i in range(count):
-                wanted = f"{prefix}-{i}"
-                name = wanted
-                n = 2
-                while name in self.branches or name in names:
-                    name = f"{wanted}-{n}"
-                    n += 1
-                names.append(name)
+            names = self._reserve_names(prefix, count)
             for name, (label, value) in zip(names, presets):
                 image = self.client.image.point(point)
                 # Same-network traffic is not egress-filtered (measured
@@ -1075,18 +1232,19 @@ class Branchbox(_Base):
                         try: self.client.network.remove(network)
                         except Exception: pass
                     raise
+                existing=self.branches.get(name)
                 try:
                     branch=self._register(name, machine, point, label, ttl,
                                           parent=parent, egress_value=value,
                                           network=network,
                                           own_network=shared is None)
                 except BaseException:
+                    self._pop_half_registered(name, existing)
                     # Register failed after the machine exists: it is
                     # in no registry (or half-registered if _emit
                     # raised after insertion), so discard() can never
                     # reach it. Remove machine + own network here or
                     # both leak on the cluster.
-                    self.branches.pop(name, None)
                     try:
                         self.client.machine.stop(machine, force=True,
                                                  wait=True)
@@ -1111,6 +1269,8 @@ class Branchbox(_Base):
                 try: self.client.point.unpin(point)
                 except Exception: pass
             raise
+        finally:
+            self._release_names(names)
         return made
 
     def pin_point(self, point, *, on=None):
@@ -1271,12 +1431,8 @@ class Branchbox(_Base):
         wake=False fingerprints a hibernated branch without resuming
         its agent -- the review gate depends on that."""
         self._check_registered(branch)
+        root=_validate_snapshot_args(root,(max_files,max_dirs,max_depth,max_total_bytes,max_file_bytes,max_hash_bytes))
         if wake: self.wake(branch)
-        for _v in (max_files,max_dirs,max_depth,max_total_bytes,max_file_bytes,max_hash_bytes):
-            if isinstance(_v,bool) or not isinstance(_v,int) or _v<0: raise ValueError("snapshot bounds must be ints >= 0")
-        if not isinstance(root,str) or "\x00" in root: raise ValueError(f"bad snapshot root: {root!r}")
-        root=posixpath.normpath(root)
-        if not root.startswith('/'): raise ValueError(f"snapshot root must be absolute: {root!r}")
         out={}; seen_dirs=set(); queued_dirs={root}; total=0; files=0; stack=[(root,0)]; listed={}; visited=[]
         while stack:
             current,depth=stack.pop()
@@ -1353,6 +1509,8 @@ class Branchbox(_Base):
         cannot gate a keep. A hibernated branch is fingerprinted
         without waking its agent."""
         snapshot_kw.pop("wake", None)
+        _validate_snapshot_kw(snapshot_kw)
+        _validate_snapshot_args(root, ())
         left_snap = self.snapshot(left, root,
                                   wake=left.state != "hibernated",
                                   **snapshot_kw)
@@ -1402,13 +1560,8 @@ class Branchbox(_Base):
     def discard(self, branch: Branch, *, force: bool = False) -> bool:
         """Remove a branch machine + boot disk. Idempotent: discarding an
         already-discarded branch is a no-op returning False."""
-        if self.branches.get(branch.name) is not branch:
+        if not self._claim_discard(branch, force):
             return False
-        if branch.name in self._discarding:
-            return False
-        if not branch.verified and not force:
-            raise RuntimeError(f"refusing to discard unverified branch {branch.name}; verify fork first or pass force=True")
-        self._discarding.add(branch.name)
         try:
             try:
                 self.wake(branch)
@@ -1419,14 +1572,17 @@ class Branchbox(_Base):
             except Exception:
                 pass  # already stopped; remove below is the real test
             self.client.machine.remove(branch.machine, disks="boot")
-            del self.branches[branch.name]
+            with self._reg_lock:
+                if self.branches.get(branch.name) is branch:
+                    del self.branches[branch.name]
             if branch.own_network and branch.network_id:
                 try: self.client.network.remove(branch.network_id)
                 except Exception: pass  # machine gone; network is orphan
             self._emit("branch.discarded", branch.name, egress=branch.egress)
             return True
         finally:
-            self._discarding.discard(branch.name)
+            with self._reg_lock:
+                self._discarding.discard(branch.name)
 
     def reap_expired(self, now: float | None = None) -> list[str]:
         """Discard every branch whose TTL elapsed; returns their names."""
@@ -1472,9 +1628,16 @@ class Branchbox(_Base):
             self.discard(replace, force=True)
             _adopt_replaced(fresh, replace, name, ttl)
             if name == replace.name and fresh.name != name:
-                del self.branches[fresh.name]
-                fresh.name = name
-                self.branches[name] = fresh
+                with self._reg_lock:
+                    # A concurrent fork may have taken the freed
+                    # name; never overwrite its registry entry
+                    # (that leaks its machine). Keep the unique
+                    # fork name instead.
+                    if name not in self.branches \
+                            and self.branches.get(fresh.name) is fresh:
+                        del self.branches[fresh.name]
+                        fresh.name = name
+                        self.branches[name] = fresh
         return fresh
 
 
@@ -1508,6 +1671,10 @@ class AsyncBranchbox(_Base):
                               repr=False, compare=False)
     _sandbox_net_map: dict = field(default_factory=dict,
                                    repr=False, compare=False)
+    _registry_lock: object = field(default_factory=threading.RLock,
+                                   repr=False, compare=False)
+    _reserved_names: set = field(default_factory=set,
+                                 repr=False, compare=False)
 
     async def ensure_network(self, name: str = "branchbox"):
         loop = asyncio.get_running_loop()
@@ -1611,11 +1778,15 @@ class AsyncBranchbox(_Base):
         _validate_fork(count, ttl, prefix)
         create_timeout = _validate_create_timeout(create_timeout)
         if egresses is not None:
-            egresses=list(egresses)
+            # Bounded: count<=256, so a longer/infinite iterable
+            # is refused during iteration, never exhausted.
+            egresses=_bounded_list(egresses, count, "egresses")
             if len(egresses) != count:
                 raise ValueError("egresses must have one preset per branch")
         if allow is not None and not isinstance(allow,(str,bytes)):
-            allow=list(allow)   # materialise once for every preset
+            # Materialise once for every preset, bounded at the
+            # allowlist cap so a generator cannot hang fork.
+            allow=_bounded_list(allow, 1024, "allowlist entries")
         self._check_fork_point(point, acknowledge_data_disks)
         chosen = egresses or [egress] * count
         if allow is not None and "allowlist" not in chosen:
@@ -1630,16 +1801,10 @@ class AsyncBranchbox(_Base):
             await self.client.point.pin(point)
             pinned = True
         created: list[Branch] = []
+        names: list[str] = []
         try:
             shared = None if isolate else await self.ensure_network()
-            names = []
-            for i in range(count):
-                wanted = f"{prefix}-{i}"
-                name, n = wanted, 2
-                while name in self.branches or name in names:
-                    name = f"{wanted}-{n}"
-                    n += 1
-                names.append(name)
+            names = self._reserve_names(prefix, count)
 
             async def make(name, label, value):
                 image = await self.client.image.point(point)
@@ -1655,16 +1820,17 @@ class AsyncBranchbox(_Base):
                         try: await self.client.network.remove(network)
                         except Exception: pass
                     raise
+                existing=self.branches.get(name)
                 try:
                     branch=self._register(name, machine, point, label, ttl,
                                           parent=parent, egress_value=value,
                                           network=network,
                                           own_network=shared is None)
                 except BaseException:
+                    self._pop_half_registered(name, existing)
                     # Register failed after the machine exists: no
                     # registry entry reaches it, so remove machine +
                     # own network here or both leak (sync mirror).
-                    self.branches.pop(name, None)
                     try:
                         await self.client.machine.stop(
                             machine, force=True, wait=True)
@@ -1701,6 +1867,10 @@ class AsyncBranchbox(_Base):
                         self.client.point.unpin(point))
                 except Exception: pass
             raise
+        finally:
+            # Every created branch is registered by now (or being
+            # discarded by identity), so releasing names is safe.
+            self._release_names(names)
         made = [r for r in results if isinstance(r, Branch)]
         errors = [r for r in results if isinstance(r, BaseException)]
         if errors:
@@ -1847,12 +2017,8 @@ class AsyncBranchbox(_Base):
                        max_hash_bytes: int = 64*1024*1024,
                        wake: bool = True) -> dict[str, FileFingerprint]:
         self._check_registered(branch)
+        root=_validate_snapshot_args(root,(max_files,max_dirs,max_depth,max_total_bytes,max_file_bytes,max_hash_bytes))
         if wake: await self.wake(branch)
-        for _v in (max_files,max_dirs,max_depth,max_total_bytes,max_file_bytes,max_hash_bytes):
-            if isinstance(_v,bool) or not isinstance(_v,int) or _v<0: raise ValueError("snapshot bounds must be ints >= 0")
-        if not isinstance(root,str) or "\x00" in root: raise ValueError(f"bad snapshot root: {root!r}")
-        root=posixpath.normpath(root)
-        if not root.startswith('/'): raise ValueError(f"snapshot root must be absolute: {root!r}")
         out={}; seen_dirs=set(); queued_dirs={root}; total=0; files=0; stack=[(root,0)]; listed={}; visited=[]
         while stack:
             current,depth=stack.pop()
@@ -1921,6 +2087,8 @@ class AsyncBranchbox(_Base):
     async def review(self, left: Branch, right: Branch,
                      root: str = "/workspace", **snapshot_kw) -> Review:
         snapshot_kw.pop("wake", None)
+        _validate_snapshot_kw(snapshot_kw)
+        _validate_snapshot_args(root, ())
         left_snap, right_snap = await asyncio.gather(
             self.snapshot(left, root,
                           wake=left.state != "hibernated", **snapshot_kw),
@@ -1955,13 +2123,8 @@ class AsyncBranchbox(_Base):
         return await self.keep_winner(winner)
 
     async def discard(self, branch: Branch, *, force: bool = False) -> bool:
-        if self.branches.get(branch.name) is not branch:
+        if not self._claim_discard(branch, force):
             return False
-        if branch.name in self._discarding:
-            return False
-        if not branch.verified and not force:
-            raise RuntimeError(f"refusing to discard unverified branch {branch.name}; verify fork first or pass force=True")
-        self._discarding.add(branch.name)
         try:
             try:
                 await self.wake(branch)
@@ -1973,14 +2136,17 @@ class AsyncBranchbox(_Base):
             except Exception:
                 pass
             await self.client.machine.remove(branch.machine, disks="boot")
-            del self.branches[branch.name]
+            with self._reg_lock:
+                if self.branches.get(branch.name) is branch:
+                    del self.branches[branch.name]
             if branch.own_network and branch.network_id:
                 try: await self.client.network.remove(branch.network_id)
                 except Exception: pass
             self._emit("branch.discarded", branch.name, egress=branch.egress)
             return True
         finally:
-            self._discarding.discard(branch.name)
+            with self._reg_lock:
+                self._discarding.discard(branch.name)
 
     async def reap_expired(self, now: float | None = None) -> list[str]:
         now = self.clock() if now is None else now
@@ -2015,7 +2181,14 @@ class AsyncBranchbox(_Base):
             await self.discard(replace, force=True)
             _adopt_replaced(fresh, replace, name, ttl)
             if name == replace.name and fresh.name != name:
-                del self.branches[fresh.name]
-                fresh.name = name
-                self.branches[name] = fresh
+                with self._reg_lock:
+                    # A concurrent fork may have taken the freed
+                    # name; never overwrite its registry entry
+                    # (that leaks its machine). Keep the unique
+                    # fork name instead.
+                    if name not in self.branches \
+                            and self.branches.get(fresh.name) is fresh:
+                        del self.branches[fresh.name]
+                        fresh.name = name
+                        self.branches[name] = fresh
         return fresh

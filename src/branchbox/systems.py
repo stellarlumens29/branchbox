@@ -32,9 +32,13 @@ class WarmPool:
     _lock: object = field(default_factory=threading.RLock,
                           repr=False, compare=False)
     def __post_init__(self):
-        if isinstance(self.target_warm,bool) or not isinstance(self.target_warm,int) or self.target_warm<0: raise ValueError("target_warm")
-        if isinstance(self.max_branches,bool) or not isinstance(self.max_branches,int) or self.max_branches<self.target_warm: raise ValueError("max_branches")
+        if isinstance(self.target_warm,bool) or not isinstance(self.target_warm,int) or not 0<=self.target_warm<=10000: raise ValueError("target_warm")
+        if isinstance(self.max_branches,bool) or not isinstance(self.max_branches,int) or not self.target_warm<=self.max_branches<=10000: raise ValueError("max_branches")
         if isinstance(self.slo_p95_ms,bool) or not isinstance(self.slo_p95_ms,(int,float)) or not math.isfinite(self.slo_p95_ms) or self.slo_p95_ms<=0: raise ValueError("slo_p95_ms")
+        if not isinstance(self.warm,list) or not isinstance(self.active,list): raise ValueError("warm/active must be lists")
+        # A pool seeded over its own ceiling would hand out branches
+        # past max_branches while plan() reported drain: refuse it.
+        if len(self.warm)+len(self.active)>self.max_branches: raise ValueError("warm+active exceeds max_branches")
         if len(set(map(id,self.warm+self.active))) != len(self.warm+self.active): raise ValueError("duplicate branch object")
     def plan(self, queue_depth: int, p95_ms: float) -> dict:
         if isinstance(queue_depth,bool) or not isinstance(queue_depth,int) or queue_depth < 0: raise ValueError("queue_depth")
@@ -76,12 +80,14 @@ class IngressRouter:
         self._lock = threading.RLock()
     def add(self, name, weight=100):
         with self._lock:
-            if not isinstance(name,str) or not name or len(name)>128: raise ValueError("name")
+            if not isinstance(name,str) or not name or len(name)>128 \
+                    or any(ord(c)<32 or ord(c)==127 for c in name): raise ValueError("name")
+            if len(self.endpoints)>=10000: raise ValueError("too many endpoints (max 10000)")
             if name in self.endpoints: raise ValueError("duplicate endpoint")
             if isinstance(weight,bool) or not isinstance(weight,int) or not 1<=weight<=1000000: raise ValueError("weight must be positive int")
             self.endpoints[name] = Endpoint(name, weight)
     def route(self, key: str):
-        if not isinstance(key,str): raise ValueError("key must be str")
+        if not isinstance(key,str) or len(key)>4096: raise ValueError("key must be a string <= 4096 chars")
         with self._lock:
             live = [e for e in self.endpoints.values() if e.state == "serving"]
             if not live: return None
@@ -164,7 +170,8 @@ class PostgresBranchPlan:
               "wal_replayed":ready["wal_replayed"],"lsn_valid":self.valid_lsn(lsn),
               "select_one":select_one is True}
         return {"passed":all(legs.values()),"legs":legs,"lsn":lsn if legs["lsn_valid"] else None,
-                "branch":self.branch,"point_id":self.point_id,
+                "branch":self.branch if isinstance(self.branch,str) else None,
+                "point_id":self.point_id if isinstance(self.point_id,str) else None,
                 "connection_published":all(legs.values())}
     def readiness(self, pg_isready_out: str, wal_replayed: bool) -> dict:
         """Fail-closed branch readiness: only an accepting server with
@@ -196,8 +203,17 @@ def compile_ebpf_egress(allow: list) -> str:
     documented default-allow footgun below the virtax rule layer."""
     if isinstance(allow, (str, bytes)) or not hasattr(allow, "__iter__"):
         raise ValueError("allow must be a list of (cidr, port[, proto])")
-    rules = []
+    # Bounded materialisation: an unbounded generator must not hang
+    # or OOM the compiler before any cap is checked (dedupe below
+    # is O(n^2) on top of that).
+    items = []
     for item in allow:
+        items.append(item)
+        if len(items) > 1024:
+            raise ValueError("too many allow rules (max 1024)")
+    rules = []
+    networks = []
+    for item in items:
         if isinstance(item, (str, bytes)) or not hasattr(item, "__len__") \
                 or not 2 <= len(item) <= 3:
             raise ValueError(f"bad allow rule {item!r}: want (cidr, port[, proto])")
@@ -220,7 +236,16 @@ def compile_ebpf_egress(allow: list) -> str:
                 or not 1 <= port <= 65535:
             raise ValueError("port must be an int in 1..65535")
         rule=(str(net.network_address), net.prefixlen, port, proto)
-        if rule not in rules: rules.append(rule)
+        if rule not in rules:
+            rules.append(rule)
+            networks.append(net)
+    # Split catch-all: 0.0.0.0/1 + 128.0.0.0/1 (any ports/protos)
+    # is allow-everywhere in two pieces; refusing only a literal
+    # /0 let the costume through, unlike normalize_egress.
+    if networks and any(n.prefixlen == 0 for n in
+                        ipaddress.collapse_addresses(networks)):
+        raise ValueError("allow rules together cover every IPv4 "
+                         "address (split catch-all refused)")
     body = "\n".join(
         f'    if (proto == {6 if proto == "tcp" else 17} && (iph->daddr & htonl(0x{(0xffffffff << (32-p)) & 0xffffffff:08x}u)) '
         f'== htonl(0x{int(ipaddress.IPv4Address(a)):08x}u) && dport == htons({port})) return TC_ACT_OK;'
@@ -281,6 +306,26 @@ def verify_ebpf_source(src: str) -> dict:
     host loading proof; it catches the exact compile-shape defects
     (undeclared proto, missing endian helpers, missing default deny)
     before an operator ever reaches CAP_BPF."""
+    if not isinstance(src, str):
+        # A verifier answers False on malformed input, never raises
+        # (same rule as verify_attestation).
+        return {"passed": False,
+                "checks": {"source_is_str": False},
+                "sha256": hashlib.sha256(b"").hexdigest()}
+    # Every TC_ACT_OK return must be a generated allow-rule line.
+    # Substring checks alone passed a forged source with an
+    # unconditional `return TC_ACT_OK;` spliced before the rules:
+    # the sha-bound evidence then vouched for allow-all.
+    rule_line = re.compile(
+        r"^    if \(proto == (?:6|17) && \(iph->daddr & "
+        r"htonl\(0x[0-9a-f]{8}u\)\) == htonl\(0x[0-9a-f]{8}u\) "
+        r"&& dport == htons\(\d{1,5}\)\) return TC_ACT_OK;$")
+    ok_lines = [line for line in src.splitlines()
+                if "TC_ACT_OK" in line
+                and "#define TC_ACT_OK" not in line]
+    allow_lines_ok = all(rule_line.match(line) for line in ok_lines) \
+        and src.count("return TC_ACT_OK;") == len(ok_lines)
+    deny_at = src.rfind("return TC_ACT_SHOT; /* default deny */")
     checks={
       "declared_proto":"__u8 proto = iph->protocol;" in src,
       "endian_helpers":"__builtin_bswap16" in src and "htons(" in src,
@@ -288,9 +333,12 @@ def verify_ebpf_source(src: str) -> dict:
       "bounds_checks":src.count("return TC_ACT_SHOT;")>=4,
       "ihl_validated":"iph->ihl < 5" in src,
       "fragment_guard":"frag_off & htons(0x1fff)" in src,
-      "default_deny":"return TC_ACT_SHOT; /* default deny */" in src,
+      "default_deny":deny_at >= 0
+        and src.count("return TC_ACT_SHOT; /* default deny */") == 1
+        and all(src.rfind(line) < deny_at for line in ok_lines),
       "license":'SEC("license")' in src,
       "no_catchall_allow":"0x00000000u" not in src,
+      "allow_lines_generated_shape":allow_lines_ok,
     }
     return {"passed":all(checks.values()),"checks":checks,
             "sha256":hashlib.sha256(src.encode()).hexdigest()}
@@ -298,7 +346,8 @@ def verify_ebpf_source(src: str) -> dict:
 def ebpf_loader_plan(interface: str) -> list[str]:
     """Operator steps for host loading; deliberately not executed
     here because loading needs CAP_BPF/root on the virtax host."""
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", interface or ""):
+    if not isinstance(interface, str) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,15}", interface):
         raise ValueError("interface must be a plain Linux ifname")
     # Targeted pref+handle (keep in sync with
     # examples/ebpf_host_load_proof.py): detach deletes only our
@@ -328,6 +377,9 @@ EBPF_LOAD_LEGS = ("preflight", "source_verified", "compiled",
 
 
 def evaluate_legs(result: dict, legs) -> dict:
+    if not isinstance(legs, (list, tuple)) or not legs \
+            or not all(isinstance(leg, str) and leg for leg in legs):
+        return {"passed": False, "failed_legs": ["malformed_legs"]}
     if not isinstance(result, dict):
         return {"passed": False, "failed_legs": list(legs)}
     failed = [leg for leg in legs if result.get(leg) is not True]
@@ -339,6 +391,9 @@ def postgres_fork_evidence(result: dict) -> dict:
     validated legs + LSN survive; connection strings and machine
     ids are the caller's to publish behind the review gate."""
     verdict = evaluate_legs(result, POSTGRES_FORK_LEGS)
+    # Non-dict results fail closed above; they must not crash here
+    # (a half-filled runner result is tamper-shaped input).
+    result = result if isinstance(result, dict) else {}
     lsn = result.get("lsn")
     return {**verdict,
             "legs": {leg: result.get(leg) is True
@@ -353,6 +408,7 @@ def ebpf_load_evidence(result: dict, src: str) -> dict:
     the exact classifier source by sha256 so the loaded program
     cannot silently differ from the verified one."""
     verdict = evaluate_legs(result, EBPF_LOAD_LEGS)
+    result = result if isinstance(result, dict) else {}
     verified = verify_ebpf_source(src)
     passed = verdict["passed"] and verified["passed"] and \
         result.get("source_sha256") == verified["sha256"]

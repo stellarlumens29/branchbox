@@ -1,6 +1,6 @@
 # Testing
 
-581 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
+598 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
 (`virtax.testing.InMemoryControl`) — no cluster, no network, no
 credentials. The suite runs in a few seconds.
 
@@ -27,6 +27,7 @@ anywhere Python ≥3.10 runs. (pytest discovers it too if you have it.)
 | `tests/test_audit_gate_ci.py`, `tests/test_security_h1_h5.py` | Gate/CI audit regressions: attestation identity binding, truncated-review refusal, keep TOCTOU freeze, snapshot re-list guard, SHA-pinned actions + publish test gate + dependency bounds, eBPF targeted detach, dashboard connection cap/TLS warning, CLI state validation, boot-disk-by-name, bounded stream queues; SDK fail-closed egress/ingress/leader guards. |
 | `tests/test_prompt_injection.py` | Prompt-injection containment harness (`examples/prompt_injection_harness.py`): 8 poisoned fixtures (README/email/tool-output/webpage/calendar/code-comment/PDF/chat) fully obeyed inside egress-off and allowlist branches, 4 exfiltration channels each — nothing leaves the branch, diff exposes the attempt, rollback is byte-exact, canary stays only in its original file; legitimate control kept through the review gate; stale-review control rejected; negative controls (open egress leaks, allowlisted attacker is the documented limitation). See docs/PROMPT_INJECTION.md. |
 | `tests/test_bug_hunt.py` | Bug-hunt classifier (19 cases: closed egress/CoW/lateral/direct-DNS/HTTPS/NTP vs point-semantics memory/rollback/fork-identity/point-immutable vs reachability controls; missing probe is inconclusive, never clean) plus fake-box helper tests for memory-state continuity/reset and CoW leak/no-leak. Real-cluster suite in `examples/bug_hunt_real.py`, docs/BUG_HUNT.md. |
+| `tests/test_audit_highs_round4.py` | Round-4 high audit: ingress publish gate (allocate/create/point require explicit `from_`), eBPF split catch-all + forged-source verifier, evidence non-dict fail-closed, egress scoped/bounded inputs, fork name-reservation + discard race, snapshot validate-before-wake, CLI duplicate machine/network state ids, sweep dedupe/id/short-line hardening. |
 | `tests/test_transactional.py` | Transactional commit/rewind, egress preserved on rewind, attestation hash-chain tamper/reorder detection, async parity. |
 | `tests/test_dashboard_deep.py`, `tests/test_dashboard_containment.py` | Dashboard KPI/SVG/timeline/attestation/SSE/Prometheus, token/header-only auth, anti-DNS-rebinding, XSS escaping, mutation 405, slow-client drop. |
 | `tests/test_live_proof_runner.py` | One-command live proof runner (`examples/live_proof_runner.py`): tmp state/loopback/latest refused, crane migrated to persistent state and version-verified, registry started with persistent `--disk` and reused, cluster.toml block surgery tomllib-validated with backup, all legs short-line-only, API env auto-discovery (env file / cluster.toml / .virtax-state key, sources only), classified registry failure reasons, eBPF veth confirm-by-default with dry-run never counting as live. |

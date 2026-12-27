@@ -376,6 +376,33 @@ def _load_state(path: str, fake: bool) -> dict:
                         step[field_name], bool):
                     _bad_state(
                         path, f"{where} has a bad timeline {field_name}")
+    # Duplicate machine ids: two branch names pointing at one
+    # machine means keep/discard of one removes the other's (the
+    # winner's) machine. Same for a per-branch (own) network id
+    # shared with another branch or the shared box network, and
+    # for the sandbox id aliasing a branch machine. Shared point
+    # ids are normal (forks of one point) and stay legal.
+    machine_ids = [saved["machine_id"] for saved in branches.values()
+                   if isinstance(saved, dict)]
+    if len(set(machine_ids)) != len(machine_ids):
+        _bad_state(path, "has duplicate branch machine_id values")
+    if state.get("sandbox_id") in machine_ids:
+        _bad_state(path, "sandbox_id aliases a branch machine_id")
+    own_networks = [saved.get("network_id")
+                    for saved in branches.values()
+                    if isinstance(saved, dict)
+                    and saved.get("own_network")
+                    and saved.get("network_id")]
+    all_networks = [saved.get("network_id")
+                    for saved in branches.values()
+                    if isinstance(saved, dict)
+                    and saved.get("network_id")]
+    if len(set(own_networks)) != len(own_networks) or \
+            any(all_networks.count(n) > 1 for n in own_networks) or \
+            (state.get("network_id")
+             and state["network_id"] in own_networks):
+        _bad_state(path, "has a shared own_network network_id")
+    for name, saved in branches.items():
         # Egress label <-> wire value consistency, canonicalised by
         # the same validator fork/rollback use.
         from branchbox.core import normalize_egress
@@ -411,6 +438,7 @@ def _seed_workspace(client, machine, root: str) -> None:
 def cmd_demo(args) -> int:
     print(FAKE_BANNER if args.fake else REAL_BANNER)
     client, box, _control = _open_box(args.fake)
+    sandbox = None
     try:
         sandbox = box.sandbox(args.image, command=["sleep", "infinity"],
                               egress=args.egress, allow=args.allow)
@@ -450,6 +478,20 @@ def cmd_demo(args) -> int:
         print(f"winner {winner.name} kept; "
               f"remaining={sorted(box.branches)}")
         return 0
+    except BaseException:
+        # A failed demo must not leak its sandbox/branches on a
+        # real cluster (cmd_branch already cleans up this way).
+        for branch in list(box.branches.values()):
+            try:
+                box.discard(branch, force=True)
+            except Exception:
+                pass
+        if sandbox is not None:
+            try:
+                box.discard_sandbox(sandbox)
+            except Exception:
+                pass
+        raise
     finally:
         client.close()
 
