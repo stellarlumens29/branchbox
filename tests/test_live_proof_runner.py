@@ -12,10 +12,12 @@ import os
 import pathlib
 import hashlib
 import io
+import signal
 import subprocess
 import tarfile
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).parent.parent
@@ -126,7 +128,9 @@ class RegistryTests(unittest.TestCase):
             crane.parent.mkdir(parents=True, exist_ok=True)
             crane.write_text("#!/bin/sh\n")
             crane.chmod(0o755)
-            health = iter([False, False, True])
+            # Initial probe fails; after start, /v2/ and the
+            # catalog probe both answer.
+            health = iter([False, True, True])
             started = {}
 
             class FakeProc:
@@ -179,6 +183,191 @@ class RegistryTests(unittest.TestCase):
                     cfg, cfg.state / "bin" / "crane",
                     opener=lambda url, timeout: _Healthy(),
                     popen=lambda *a, **kw: self.fail("started"))
+
+    def test_catalog_must_answer_not_just_v2(self):
+        # A wedged listener can answer /v2/ while pushes hang;
+        # health requires the catalog (walks --disk storage).
+        def opener(url, timeout):
+            if "_catalog" in url:
+                raise OSError("wedged")
+            return _Healthy()
+
+        self.assertFalse(runner_mod.registry_healthy(
+            "10.0.2.15:5000", opener))
+        self.assertTrue(runner_mod.registry_healthy(
+            "10.0.2.15:5000", lambda url, timeout: _Healthy()))
+
+    def _crane(self, cfg):
+        crane = cfg.state / "bin" / "crane"
+        crane.parent.mkdir(parents=True, exist_ok=True)
+        crane.write_text("#!/bin/sh\n")
+        crane.chmod(0o755)
+        return crane
+
+    def test_stale_ours_silent_daemon_restarted(self):
+        # Live failure: pidfile daemon wedged/silent still owned
+        # the port, fresh start died address-in-use every run.
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            (cfg.state / "registry.pid").write_text("1111")
+            alive = {1111: True}
+            killed = []
+            started = {}
+
+            class FakeProc:
+                pid = 4242
+
+                def poll(self):
+                    return None
+
+            def fake_popen(argv, **kw):
+                started["argv"] = argv
+                return FakeProc()
+
+            def opener(url, timeout):
+                if "argv" not in started:
+                    raise OSError("silent")
+                return _Healthy()
+
+            state = runner_mod.ensure_registry(
+                cfg, self._crane(cfg), opener=opener,
+                popen=fake_popen, sleep=lambda s: None,
+                pid_checker=lambda pid, cfg: pid == 1111,
+                killer=lambda pid, sig: (
+                    killed.append((pid, sig)),
+                    alive.__setitem__(pid, False)),
+                pid_alive=lambda pid: alive.get(pid, False))
+            self.assertEqual(state, "restarted")
+            self.assertEqual(killed, [(1111, signal.SIGTERM)])
+            self.assertEqual(
+                (cfg.state / "registry.pid").read_text(), "4242")
+            disk = started["argv"][
+                started["argv"].index("--disk") + 1]
+            self.assertEqual(disk, str(cfg.state / "registry-data"))
+
+    def test_slow_daemon_answering_on_reprobe_reused(self):
+        # One failed probe can be a slow catalog walk; a daemon
+        # answering on re-probe is reused, never killed.
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            (cfg.state / "registry.pid").write_text("1111")
+            calls = {"n": 0}
+
+            def opener(url, timeout):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError("slow")
+                return _Healthy()
+
+            state = runner_mod.ensure_registry(
+                cfg, self._crane(cfg), opener=opener,
+                popen=lambda *a, **kw: self.fail("restarted"),
+                sleep=lambda s: None,
+                pid_checker=lambda pid, cfg: True,
+                killer=lambda pid, sig: self.fail("killed"),
+                pid_alive=lambda pid: True)
+            self.assertEqual(state, "reused")
+
+    def test_stale_unstoppable_classified(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            (cfg.state / "registry.pid").write_text("1111")
+
+            def opener(url, timeout):
+                raise OSError("silent")
+
+            def killer(pid, sig):
+                raise PermissionError("not ours to kill")
+
+            with self.assertRaises(RuntimeError) as caught:
+                runner_mod.ensure_registry(
+                    cfg, self._crane(cfg), opener=opener,
+                    popen=lambda *a, **kw: self.fail("started"),
+                    sleep=lambda s: None,
+                    pid_checker=lambda pid, cfg: True,
+                    killer=killer, pid_alive=lambda pid: True)
+            self.assertIn("registry-stale-unstoppable",
+                          str(caught.exception))
+
+    def test_unidentified_pid_never_killed(self):
+        # A pid the checker cannot identify as our --disk daemon
+        # is never signalled, even when the registry is silent.
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            (cfg.state / "registry.pid").write_text("2222")
+            started = {}
+
+            class FakeProc:
+                pid = 4242
+
+                def poll(self):
+                    return None
+
+            def fake_popen(argv, **kw):
+                started["argv"] = argv
+                return FakeProc()
+
+            def opener(url, timeout):
+                if "argv" not in started:
+                    raise OSError("silent")
+                return _Healthy()
+
+            state = runner_mod.ensure_registry(
+                cfg, self._crane(cfg), opener=opener,
+                popen=fake_popen, sleep=lambda s: None,
+                pid_checker=lambda pid, cfg: False,
+                killer=lambda pid, sig: self.fail("killed"),
+                pid_alive=lambda pid: True)
+            self.assertEqual(state, "started")
+
+    def test_wedged_new_daemon_stopped_and_retried_once(self):
+        # A daemon started this run that never answers must not
+        # be left wedged on the port for the next run.
+        with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            procs = []
+
+            class FakeProc:
+                def __init__(self, pid):
+                    self.pid = pid
+                    self.dead = False
+
+                def poll(self):
+                    return 0 if self.dead else None
+
+                def wait(self, timeout=None):
+                    self.dead = True
+                    return 0
+
+            def fake_popen(argv, **kw):
+                proc = FakeProc(5000 + len(procs))
+                procs.append(proc)
+                return proc
+
+            def opener(url, timeout):
+                if len(procs) < 2:
+                    raise OSError("wedged")
+                return _Healthy()
+
+            def killer(pid, sig):
+                for proc in procs:
+                    if proc.pid == pid:
+                        proc.dead = True
+
+            state = runner_mod.ensure_registry(
+                cfg, self._crane(cfg), opener=opener,
+                popen=fake_popen,
+                sleep=lambda s: time.sleep(0.01),
+                wait_seconds=0.2,
+                pid_checker=lambda pid, cfg: False,
+                killer=killer,
+                pid_alive=lambda pid: any(
+                    p.pid == pid and not p.dead for p in procs))
+            self.assertEqual(state, "restarted")
+            self.assertEqual(len(procs), 2)
+            self.assertTrue(procs[0].dead)
+            self.assertEqual(
+                (cfg.state / "registry.pid").read_text(), "5001")
 
 
 class _Healthy:

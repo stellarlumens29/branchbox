@@ -66,10 +66,13 @@ decision: live attach there still needs explicit
    only the `crane` member is taken, version-checked like a
    migrated copy. `BRANCHBOX_CRANE_BOOTSTRAP=0` opts out and
    fails closed naming the exact persistent path instead.
-3. **Persistent registry**: if `GET http://<registry>/v2/` does
-   not answer 200 on the exact cluster-facing reference
-   (default `10.0.2.15:5000`, override
-   `BRANCHBOX_PROOF_REGISTRY` / `--registry`; loopback refused),
+3. **Persistent registry**: health means both
+   `GET http://<registry>/v2/` and `/v2/_catalog?n=1` answer
+   200 on the exact cluster-facing reference (default
+   `10.0.2.15:5000`, override `BRANCHBOX_PROOF_REGISTRY` /
+   `--registry`; loopback refused) — `/v2/` alone is just a
+   listener a wedged daemon can answer while pushes hang,
+   the catalog walks the `--disk` storage. If unhealthy,
    starts `crane registry serve --address 0.0.0.0:<port>
    --disk $STATE/registry-data`, waits for health, writes a
    pidfile in state, and leaves it running for reuse. Binary
@@ -79,8 +82,17 @@ decision: live attach there still needs explicit
    pidfile process is not this crane `--disk` daemon) is
    refused, not reused: the old hand-started in-memory
    registry answered `/v2/` exactly like a persistent one
-   until reboot ate every tag. Stop it and re-run. Failures
-   carry one classified `reason=` token
+   until reboot ate every tag. Stop it and re-run. A pidfile
+   daemon that is ours but confirmed silent (extra health
+   probes first, so a slow catalog walk is never killed) is
+   stale: it still owns the port, so it is stopped
+   (SIGTERM, grace, SIGKILL — never a pid that cannot be
+   identified as our `--disk` daemon) and restarted fresh on
+   the same disk data (`state=restarted`); unstoppable is
+   classified `registry-stale-unstoppable`. A daemon started
+   this run that never answers is stopped and the start
+   retried exactly once instead of being left wedged.
+   Failures carry one classified `reason=` token
    (`crane-not-found`, `external-registry`,
    `registry-address-in-use`, `registry-permission-denied`,
    `registry-not-answering`, ...) instead of a truncated

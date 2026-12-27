@@ -91,6 +91,7 @@ import tarfile
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -567,11 +568,22 @@ def resolve_binary(name: str, cfg: Config, env=None,
 
 def registry_healthy(registry: str, opener=None,
                      timeout=2.0) -> bool:
+    """Both /v2/ and the catalog must answer 200.
+
+    /v2/ alone is just a listener: a wedged daemon (or some
+    other HTTP service squatting the port) can answer it while
+    every push hangs. The catalog walks the --disk storage,
+    so it only answers when the registry can actually serve
+    the proof image. Any failure = not healthy.
+    """
     opener = opener or urllib.request.urlopen
     try:
-        with opener(f"http://{registry}/v2/",
-                    timeout=timeout) as response:
-            return getattr(response, "status", 200) == 200
+        for path in ("/v2/", "/v2/_catalog?n=1"):
+            with opener(f"http://{registry}{path}",
+                        timeout=timeout) as response:
+                if getattr(response, "status", 200) != 200:
+                    return False
+        return True
     except Exception:  # noqa: BLE001 - any failure = not healthy
         return False
 
@@ -597,79 +609,150 @@ def _pid_is_registry(pid: int, cfg: Config) -> bool:
         str(cfg.state / "registry-data") in cmdline
 
 
+def _stop_daemon(pid: int, killer, pid_alive, sleep) -> bool:
+    """SIGTERM, grace, SIGKILL. True once the pid is gone."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            killer(pid, sig)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        except OSError:
+            return not pid_alive(pid)
+        for _ in range(20):
+            if not pid_alive(pid):
+                return True
+            sleep(0.25)
+    return not pid_alive(pid)
+
+
 def ensure_registry(cfg: Config, crane: Path, opener=None,
                     popen=subprocess.Popen, sleep=time.sleep,
-                    wait_seconds=30.0, pid_checker=None) -> str:
-    """Start (or reuse) the persistent crane registry.
+                    wait_seconds=30.0, pid_checker=None,
+                    killer=None, pid_alive=None) -> str:
+    """Start (or reuse/restart) the persistent crane registry.
 
-    Returns "reused" or "started". A healthy registry this
-    runner did not start (no pidfile, or pidfile process is
-    not our crane --disk daemon) is refused: the old
-    hand-started in-memory registry answered /v2/ exactly like
-    a persistent one, right up until reboot ate every tag.
-    The daemon is deliberately left running with its pidfile
-    in state; the next run reuses it, and a reboot only costs
-    a restart because binary and --disk data persist.
+    Returns "reused", "started" or "restarted". A healthy
+    registry this runner did not start (no pidfile, or pidfile
+    process is not our crane --disk daemon) is refused: the
+    old hand-started in-memory registry answered /v2/ exactly
+    like a persistent one, right up until reboot ate every
+    tag. The daemon is deliberately left running with its
+    pidfile in state; the next run reuses it, and a reboot
+    only costs a restart because binary and --disk data
+    persist.
+
+    A pidfile daemon that is ours but not answering is stale
+    (wedged listener, dead disk path): it still owns the
+    port, so starting a fresh one only dies address-in-use
+    and every later run repeats that. Confirm the silence
+    with extra health probes, stop exactly that pid (never a
+    pid the checker cannot identify as our --disk daemon),
+    then start fresh on the same --disk data. A daemon this
+    run started that never answers gets the same treatment
+    once, instead of being left wedged for the next run.
     """
     pid_checker = pid_checker or _pid_is_registry
+    killer = killer or os.kill
+    pid_alive = pid_alive or _pid_alive
     pidfile = cfg.state / "registry.pid"
-    if registry_healthy(cfg.registry, opener):
+
+    def read_pid() -> int:
         try:
-            pid = int(pidfile.read_text().strip())
+            return int(pidfile.read_text().strip())
         except (OSError, ValueError):
-            pid = 0
+            return 0
+
+    if registry_healthy(cfg.registry, opener):
+        pid = read_pid()
         if pid and pid_checker(pid, cfg):
             return "reused"
         raise RuntimeError(
             "external-registry: already serving on the "
             "reference but not the persistent crane --disk "
             "daemon; stop it and re-run")
+    restarted = False
+    pid = read_pid()
+    if pid and pid_checker(pid, cfg):
+        # Ours but silent. One failed probe could be a slow
+        # catalog walk; only a confirmed-silent daemon dies.
+        for _ in range(2):
+            sleep(0.5)
+            if registry_healthy(cfg.registry, opener):
+                return "reused"
+        if not _stop_daemon(pid, killer, pid_alive, sleep):
+            raise RuntimeError(
+                "registry-stale-unstoppable: persistent "
+                f"registry pid {pid} is not answering and "
+                "could not be stopped; stop it and re-run")
+        pidfile.unlink(missing_ok=True)
+        restarted = True
+    elif pid and not pid_alive(pid):
+        pidfile.unlink(missing_ok=True)  # stale pidfile only
     port = cfg.registry.rsplit(":", 1)[1] \
         if ":" in cfg.registry else "5000"
-    log = open(cfg.state / "logs" / "registry.log", "ab")
-    os.chmod(cfg.state / "logs" / "registry.log", 0o600)
-    try:
-        proc = popen(
-            [str(crane), "registry", "serve",
-             "--address", f"0.0.0.0:{port}",
-             "--disk", str(cfg.state / "registry-data")],
-            stdout=log, stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, start_new_session=True,
-            close_fds=True)
-    finally:
-        log.close()  # child keeps its inherited fd
-    pidfile.write_text(str(proc.pid))
-    os.chmod(pidfile, 0o600)
-    deadline = time.monotonic() + wait_seconds
-    while time.monotonic() < deadline:
-        if registry_healthy(cfg.registry, opener):
-            return "started"
-        if proc.poll() is not None:
-            break
-        sleep(0.5)
-    if proc.poll() is not None:
-        # Name why the daemon died from its own log tail --
-        # address-in-use (a stale registry on the port) and
-        # permission-denied need different operator fixes and
-        # a bare "failed" once hid both for a whole run.
+    for attempt in (1, 2):
+        log = open(cfg.state / "logs" / "registry.log", "ab")
+        os.chmod(cfg.state / "logs" / "registry.log", 0o600)
         try:
-            tail = (cfg.state / "logs" / "registry.log") \
-                .read_bytes()[-4096:].decode(errors="replace") \
-                .lower()
-        except OSError:
-            tail = ""
-        kind = ("address-in-use"
-                if "address already in use" in tail else
-                "permission-denied"
-                if "permission denied" in tail else "exited")
-        raise RuntimeError(
-            f"registry-{kind}: crane registry exited "
-            f"{proc.poll()}; see "
-            f"{cfg.state}/logs/registry.log")
-    raise RuntimeError(
-        "registry-not-answering: no /v2/ 200 on the "
-        "cluster-facing reference; see "
-        f"{cfg.state}/logs/registry.log")
+            proc = popen(
+                [str(crane), "registry", "serve",
+                 "--address", f"0.0.0.0:{port}",
+                 "--disk", str(cfg.state / "registry-data")],
+                stdout=log, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, start_new_session=True,
+                close_fds=True)
+        finally:
+            log.close()  # child keeps its inherited fd
+        pidfile.write_text(str(proc.pid))
+        os.chmod(pidfile, 0o600)
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            if registry_healthy(cfg.registry, opener):
+                return "restarted" if restarted else "started"
+            if proc.poll() is not None:
+                break
+            sleep(0.5)
+        if proc.poll() is not None:
+            # Name why the daemon died from its own log tail --
+            # address-in-use (a stale registry on the port) and
+            # permission-denied need different operator fixes
+            # and a bare "failed" once hid both for a whole run.
+            try:
+                tail = (cfg.state / "logs" / "registry.log") \
+                    .read_bytes()[-4096:].decode(
+                        errors="replace").lower()
+            except OSError:
+                tail = ""
+            kind = ("address-in-use"
+                    if "address already in use" in tail else
+                    "permission-denied"
+                    if "permission denied" in tail else "exited")
+            raise RuntimeError(
+                f"registry-{kind}: crane registry exited "
+                f"{proc.poll()}; see "
+                f"{cfg.state}/logs/registry.log")
+        # Alive but never answered: do not leave it wedged on
+        # the port for the next run to trip over. Stop it
+        # (reaping our own child so the pid really clears)
+        # and retry the start exactly once.
+        stopped = _stop_daemon(proc.pid, killer,
+                               lambda p: proc.poll() is None
+                               if p == proc.pid
+                               else pid_alive(p), sleep)
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001 - already classified
+            pass
+        pidfile.unlink(missing_ok=True)
+        if not stopped or attempt == 2:
+            raise RuntimeError(
+                "registry-not-answering: no /v2/ + catalog "
+                "200 on the cluster-facing reference; see "
+                f"{cfg.state}/logs/registry.log")
+        restarted = True
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 _SERVICE_BLOCKS = (
