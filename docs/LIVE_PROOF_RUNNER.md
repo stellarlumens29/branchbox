@@ -26,8 +26,13 @@ echo "exit=$?"
 ```
 
 `BRANCHBOX_EBPF_CONFIRM=1` is the operator decision to attach
-the default-deny classifier live (disposable interface only;
-knobs below). Without it the eBPF leg runs `--dry-run`, is
+the default-deny classifier live. By default the eBPF leg is
+the self-contained veth proof (`--setup-veth`: disposable
+veth + peer netns listener, probes reachable by construction;
+external probes were unreachable inside the nested guest and
+the positive control failed, proving nothing). Setting
+`BRANCHBOX_EBPF_INTERFACE` switches to an operator interface
+with external probes (knobs below). Without it the eBPF leg runs `--dry-run`, is
 labelled `dry_run=true`, and the whole run exits 1 — a dry run
 never counts as host loading.
 
@@ -59,8 +64,13 @@ never counts as host loading.
    until reboot ate every tag. Stop it and re-run.
 4. **Proof image**: `examples/push_proof_image.sh
    <registry>/branchbox-proof:8` (tag override
-   `BRANCHBOX_PROOF_TAG` / `--tag`, never `latest`) — manifest
-   and blobs verified fail-closed before anything else moves.
+   `BRANCHBOX_PROOF_TAG` / `--tag`, never `latest`) — auto-
+   builds and pushes tag `:8`, manifest and blobs verified
+   fail-closed before anything else moves. A stopped docker
+   daemon is auto-started (`PROOF_DOCKER_AUTOSTART=0`
+   disables); failures carry a classified `reason=` in the
+   short line (a bare `stage=build` once hid a broken
+   Dockerfile quote for a whole live run).
 5. **cluster.toml**: only after the image verifies. The two
    Branchbox service blocks are rewritten to the exact image
    reference (other blocks byte-preserved, original backed up
@@ -113,9 +123,9 @@ reclaimed).
 | `BRANCHBOX_CLUSTER_TOML` | `./cluster.toml`, else `~/cluster.toml` | cluster file to converge |
 | `BRANCHBOX_CRANE_BIN` / `BRANCHBOX_VIRTAX_INSTALL_BIN` | resolved, then migrated | explicit binary paths |
 | `BRANCHBOX_EBPF_CONFIRM` | unset (dry-run) | `1` attaches live |
-| `BRANCHBOX_EBPF_INTERFACE` | `eth0` | disposable interface |
-| `BRANCHBOX_EBPF_ALLOW` | `93.184.216.0/24:443` | comma list of `cidr:port[:proto]` |
-| `BRANCHBOX_EBPF_PROBE_ALLOW` / `_DENY` | `93.184.216.34:443` / `1.1.1.1:53` | IP-literal probes, positive-controlled |
+| `BRANCHBOX_EBPF_INTERFACE` | unset = veth `bbveth0` | set = operator interface, external probes |
+| `BRANCHBOX_EBPF_ALLOW` | veth peer/32:18080 | comma list of `cidr:port[:proto]` |
+| `BRANCHBOX_EBPF_PROBE_ALLOW` / `_DENY` | veth peer 18080 / 18081 | IP-literal probes, positive-controlled |
 | `BRANCHBOX_EBPF_SUDO` | `1` | `0` disables `sudo -n` prefix when not root |
 
 Per-leg proof docs: [GUEST_HOST_PROOF.md](GUEST_HOST_PROOF.md),

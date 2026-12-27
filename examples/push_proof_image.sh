@@ -69,9 +69,56 @@ LOG="${PROOF_PUSH_LOG:-./proof-image-push.log}"
 case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
 
 fail() {
-  # $1 stage, $2 http code or -
-  echo "PROOF-IMAGE-RESULT image=${IMAGE:-none} manifest=missing stage=$1 http=$2 log=$LOG"
+  # $1 stage, $2 http code or -; reason classified from the log
+  # tail so the short line alone says WHY (a bare stage=build
+  # once hid a broken Dockerfile quote for a whole live run).
+  REASON="$1-failed"
+  if [ -f "$LOG" ]; then
+    TAIL="$(tail -n 60 "$LOG" 2>/dev/null)"
+    case "$TAIL" in
+      *"Cannot connect to the Docker daemon"*|*"Is the docker daemon running"*)
+        REASON=docker-daemon-down ;;
+      *"docker: command not found"*|*"docker: not found"*|*"exec: \"docker\""*)
+        REASON=no-docker ;;
+      *"permission denied"*|*"Permission denied"*)
+        REASON=permission-denied ;;
+      *"no space left"*|*"No space left"*)
+        REASON=no-space ;;
+      *"failed to resolve"*|*"Temporary failure in name resolution"*|*"network is unreachable"*)
+        REASON=network-unreachable ;;
+      *"SyntaxError"*|*"syntax error"*)
+        REASON=build-syntax-error ;;
+    esac
+  fi
+  echo "PROOF-IMAGE-RESULT image=${IMAGE:-none} manifest=missing stage=$1 reason=$REASON http=$2 log=$LOG"
   exit 1
+}
+
+# Auto-start the docker daemon when it is down (nested guest
+# reboot): buildx/build cannot work without it, and failing
+# stage=build for a stopped daemon wastes the live run.
+# PROOF_DOCKER_AUTOSTART=0 disables. Never installs anything.
+ensure_docker() {
+  command -v docker >/dev/null 2>&1 || return 1
+  docker info >>"$LOG" 2>&1 && return 0
+  [ "${PROOF_DOCKER_AUTOSTART:-1}" = "0" ] && return 1
+  echo "docker daemon down; attempting auto-start" >>"$LOG"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl start docker >>"$LOG" 2>&1 || true
+  fi
+  if ! docker info >>"$LOG" 2>&1 && command -v service >/dev/null 2>&1; then
+    service docker start >>"$LOG" 2>&1 || true
+  fi
+  if ! docker info >>"$LOG" 2>&1 && command -v dockerd >/dev/null 2>&1; then
+    nohup dockerd >>"$LOG" 2>&1 &
+  fi
+  attempt=1
+  while [ "$attempt" -le 30 ]; do
+    docker info >>"$LOG" 2>&1 && return 0
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+  return 1
 }
 
 # --- validate the reference: explicit registry + explicit tag ---
@@ -128,6 +175,7 @@ case "$SCHEME" in http|https) ;; *) fail scheme - ;; esac
 if [ "$VERIFY_ONLY" -eq 0 ]; then
 # --- build: one platform, one plain manifest, no attestations ---
 PLATFORM="${PROOF_IMAGE_PLATFORM:-linux/amd64}"
+ensure_docker || fail build -
 if docker buildx version >>"$LOG" 2>&1; then
   # Push straight from buildx with OCI media types pinned: a
   # --load + docker push round trip can re-emit Docker media

@@ -363,3 +363,24 @@ class RunAllTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveFailureRegressionTests(unittest.TestCase):
+    def test_dockerfile_build_check_quote_valid(self):
+        dockerfile = (ROOT / "examples" /
+                      "Dockerfile.guest-host-proof").read_text()
+        # Broken quote here failed stage=build live while the
+        # short line hid why.
+        self.assertIn(
+            "sanitize_message('token=" + "abc123')",
+            dockerfile)
+
+    def test_runner_ebpf_defaults_to_veth(self):
+        cfg = runner_mod.config_from_env(env={"HOME": "/home/x"},
+                                         argv=[])
+        self.assertTrue(cfg.ebpf_veth)
+        self.assertEqual(cfg.ebpf_interface, "bbveth0")
+        cfg2 = runner_mod.config_from_env(
+            env={"HOME": "/home/x",
+                 "BRANCHBOX_EBPF_INTERFACE": "eth0"}, argv=[])
+        self.assertFalse(cfg2.ebpf_veth)

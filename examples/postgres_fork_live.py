@@ -23,7 +23,7 @@ only when every leg is exactly true; 1 leg failure; 2 bad
 config. Knobs: BRANCHBOX_PG_IMAGE (default
 docker.io/library/postgres:17-alpine), BRANCHBOX_PG_TIMEOUT
 (overall seconds, default 600), BRANCHBOX_PG_READY_TIMEOUT
-(per-machine readiness seconds, default 180).
+(per-machine readiness seconds, default 300).
 
 Honesty: until a run exits 0 on a real cluster this is a proof
 package, not a proven live fork. See docs/POSTGRES_FORK_PROOF.md.
@@ -47,13 +47,29 @@ DEFAULT_IMAGE = "docker.io/library/postgres:17-alpine"
 # first boot. On a point fork the process + data dir carry on
 # from the captured instant; the initdb guard makes a cold
 # restart of the same disk safe too.
+# Overriding the image command bypasses the postgres entrypoint
+# that drops root -> postgres, and initdb/postgres refuse to run
+# as root: that is why source_ready never passed live. Drop
+# privileges explicitly (gosu ships in the official image,
+# su-exec in alpine variants); if neither exists and we are
+# root, fail loudly in the boot log instead of hanging ready.
 BOOT = (
     "export PGDATA=/var/lib/postgresql/data; "
-    "mkdir -p \"$PGDATA\" /tmp; "
+    "mkdir -p \"$PGDATA\" /tmp /var/run/postgresql; "
+    "RUNAS=; "
+    "if [ \"$(id -u)\" = 0 ]; then "
+    "chown -R postgres:postgres \"$PGDATA\" /var/run/postgresql "
+    "2>/dev/null || chown -R postgres \"$PGDATA\" "
+    "/var/run/postgresql; "
+    "if command -v gosu >/dev/null 2>&1; then RUNAS='gosu postgres'; "
+    "elif command -v su-exec >/dev/null 2>&1; then "
+    "RUNAS='su-exec postgres'; "
+    "else echo 'no gosu/su-exec to drop root' >&2; exit 1; fi; fi; "
     "if [ ! -s \"$PGDATA/PG_VERSION\" ]; then "
-    "initdb -U postgres --auth=trust >/tmp/initdb.log 2>&1 || "
+    "$RUNAS initdb -U postgres --auth=trust "
+    ">/tmp/initdb.log 2>&1 || "
     "{ tail -n 5 /tmp/initdb.log; exit 1; }; fi; "
-    "exec postgres -c listen_addresses= "
+    "exec $RUNAS postgres -c listen_addresses= "
     "-c unix_socket_directories=/tmp -c fsync=on")
 PSQL = ("psql -h /tmp -U postgres -d postgres "
         "-v ON_ERROR_STOP=1 -Atc ")
@@ -77,7 +93,10 @@ def classify(stage, error):
             ("deadline", "timed-out"),
             ("no space", "assets-no-room"),
             ("does not exist", "missing"),
-            ("already exists", "already-exists")):
+            ("already exists", "already-exists"),
+            ("cannot be run as root", "root-initdb"),
+            ("no gosu", "no-privilege-drop"),
+            ("cannot do this in the", "machine-not-running")):
         if needle in text:
             return f"{stage}:{code}"
     kind = type(error).__name__.lower() \
@@ -108,7 +127,7 @@ def settings(env=None):
     return {"image": image,
             "overall_timeout": seconds("BRANCHBOX_PG_TIMEOUT", 600),
             "ready_timeout": seconds(
-                "BRANCHBOX_PG_READY_TIMEOUT", 180)}
+                "BRANCHBOX_PG_READY_TIMEOUT", 300)}
 
 
 def evaluate(result):
@@ -191,8 +210,12 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
             from virtax import connect
             box = Branchbox(connect(timeout=180), default_ttl=900)
         stage = "source-create"
+        # Unique names per run: a leaked machine/point from a
+        # failed run must not collide with (or be mistaken for)
+        # this run's source.
+        suffix = f"{os.getpid()}-{int(now()) % 100000}"
         source = box.sandbox(
-            cfg["image"], name="branchbox-pg-source",
+            cfg["image"], name=f"branchbox-pg-source-{suffix}",
             command=["/bin/sh"], args=["-c", BOOT],
             egress="off", cpus=2, memory=2 * 1024 ** 3)
         result["ids"]["source"] = source.id
@@ -216,11 +239,11 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
         if not result["seed_written"]:
             raise RuntimeError(f"seed failed: {out} {err}")
         stage = "checkpoint"
-        point = box.checkpoint(source, name="branchbox-pg-point")
+        point = box.checkpoint(source, name=f"branchbox-pg-point-{suffix}")
         result["ids"]["point"] = point.id
         result["checkpoint"] = True
         stage = "fork"
-        branches = box.fork(point, 1, prefix="branchbox-pg-branch",
+        branches = box.fork(point, 1, prefix=f"branchbox-pg-branch-{suffix}",
                             egress="off")
         branch = branches[0]
         result["ids"]["branch"] = branch.machine.id

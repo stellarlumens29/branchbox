@@ -107,10 +107,16 @@ class Config:
                         ".local/share/branchbox-live-proof")
     cluster_toml: Path | None = None
     ebpf_confirm: bool = False
-    ebpf_interface: str = "eth0"
-    ebpf_allow: str = "93.184.216.0/24:443"
-    ebpf_probe_allow: str = "93.184.216.34:443"
-    ebpf_probe_deny: str = "1.1.1.1:53"
+    # Default eBPF lane is the self-contained veth proof:
+    # external probes were unreachable inside the nested guest
+    # (positive control failed, nothing proven). Setting
+    # BRANCHBOX_EBPF_INTERFACE switches to an operator iface
+    # with external probes.
+    ebpf_interface: str = "bbveth0"
+    ebpf_veth: bool = True
+    ebpf_allow: str = ""
+    ebpf_probe_allow: str = ""
+    ebpf_probe_deny: str = ""
 
     @property
     def image(self) -> str:
@@ -171,13 +177,14 @@ def config_from_env(env=None, argv=None) -> Config:
         cluster_toml=Path(cluster).expanduser() if cluster else None,
         ebpf_confirm=bool(args.confirm_ebpf or
                           env.get("BRANCHBOX_EBPF_CONFIRM") == "1"),
-        ebpf_interface=env.get("BRANCHBOX_EBPF_INTERFACE") or "eth0",
-        ebpf_allow=env.get("BRANCHBOX_EBPF_ALLOW")
-        or "93.184.216.0/24:443",
+        ebpf_interface=env.get("BRANCHBOX_EBPF_INTERFACE")
+        or "bbveth0",
+        ebpf_veth=not env.get("BRANCHBOX_EBPF_INTERFACE"),
+        ebpf_allow=env.get("BRANCHBOX_EBPF_ALLOW") or "",
         ebpf_probe_allow=env.get("BRANCHBOX_EBPF_PROBE_ALLOW")
-        or "93.184.216.34:443",
+        or "",
         ebpf_probe_deny=env.get("BRANCHBOX_EBPF_PROBE_DENY")
-        or "1.1.1.1:53",
+        or "",
     )
     validate_config(cfg)
     return cfg
@@ -574,13 +581,18 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
                      str(ROOT / "examples" /
                          "ebpf_host_load_proof.py"),
                      "--interface", cfg.ebpf_interface]
+        if cfg.ebpf_veth:
+            ebpf_argv.append("--setup-veth")
         for allow in cfg.ebpf_allow.split(","):
             if allow.strip():
                 ebpf_argv += ["--allow", allow.strip()]
         if cfg.ebpf_confirm:
-            ebpf_argv += ["--probe-allow", cfg.ebpf_probe_allow,
-                          "--probe-deny", cfg.ebpf_probe_deny,
-                          "--confirm-attach"]
+            if cfg.ebpf_probe_allow:
+                ebpf_argv += ["--probe-allow",
+                              cfg.ebpf_probe_allow]
+            if cfg.ebpf_probe_deny:
+                ebpf_argv += ["--probe-deny", cfg.ebpf_probe_deny]
+            ebpf_argv.append("--confirm-attach")
             if os.geteuid() != 0 and \
                     env.get("BRANCHBOX_EBPF_SUDO") != "0":
                 ebpf_argv = ["sudo", "-n"] + ebpf_argv

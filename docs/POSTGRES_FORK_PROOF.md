@@ -69,3 +69,10 @@ is the Branchbox hibernate/wake path, not measured by this
 proof. The local evidence shape is judge-runnable without a
 cluster via `examples/systems_proof.py`; that command does not
 claim a live fork.
+
+Boot drops root to the `postgres` user explicitly
+(`gosu`/`su-exec`): overriding the image command bypasses
+the entrypoint that normally does this, and initdb/postgres
+refuse to run as root — that is why `source_ready` never
+passed on the first live run. Machine/point names are unique
+per run so a leaked resource cannot collide with the next run.

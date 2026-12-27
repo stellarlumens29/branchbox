@@ -13,6 +13,13 @@ Cleanup is a leg: a leftover filter fails the run.
     python3 examples/ebpf_host_load_proof.py --dry-run \
         --interface eth0 --allow 93.184.216.0/24:443
 
+    # live host run, self-contained veth (recommended: probes
+    # hit a listener in a peer netns, so the positive control
+    # is reachable by construction -- external probes died
+    # unreachable inside the nested guest and proved nothing):
+    sudo python3 examples/ebpf_host_load_proof.py \
+        --setup-veth --confirm-attach
+
     # live host run (operator, CAP_BPF/root, disposable iface):
     sudo python3 examples/ebpf_host_load_proof.py \
         --interface <iface> --allow 93.184.216.0/24:443 \
@@ -157,10 +164,100 @@ def _default_prober(address, timeout=5.0):
         return True
 
 
+VETH_HOST = "bbveth0"
+VETH_PEER = "bbveth1"
+VETH_NETNS = "bbpeer"
+VETH_HOST_IP = "10.99.0.1"
+VETH_PEER_IP = "10.99.0.2"
+VETH_ALLOW_PORT = 18080
+VETH_DENY_PORT = 18081
+_LISTENER = (
+    "import socket,threading,sys\n"
+    "def serve(port):\n"
+    " s=socket.socket();s.setsockopt(socket.SOL_SOCKET,"
+    "socket.SO_REUSEADDR,1);s.bind(('0.0.0.0',port));s.listen(8)\n"
+    " while True:\n"
+    "  c,_=s.accept();c.close()\n"
+    "for p in sys.argv[1:]:\n"
+    " threading.Thread(target=serve,args=(int(p),),"
+    "daemon=True).start()\n"
+    "threading.Event().wait()\n")
+
+
+def _probe_retry(host, port, prober, attempts=20, sleep=None):
+    import time as _time
+    sleep = sleep or _time.sleep
+    for attempt in range(attempts):
+        if _probe(host, port, prober, timeout=2.0):
+            return True
+        if attempt + 1 < attempts:
+            sleep(0.5)
+    return False
+
+
+def _setup_veth(runner, popen):
+    """Disposable veth + peer netns + listeners. Returns proc.
+
+    Every step fail-closed; stale bbveth/bbpeer from a crashed
+    run is removed first (names are ours by construction)."""
+    def run(argv, ok_codes=(0,)):
+        code, out, err = _run(argv, runner)
+        if code not in ok_codes:
+            raise RuntimeError(
+                f"{' '.join(argv[:4])} failed: {err or out}")
+        return code
+    run(["ip", "netns", "del", VETH_NETNS], (0, 1))
+    run(["ip", "link", "del", VETH_HOST], (0, 1))
+    run(["ip", "netns", "add", VETH_NETNS])
+    run(["ip", "link", "add", VETH_HOST, "type", "veth",
+         "peer", "name", VETH_PEER])
+    run(["ip", "link", "set", VETH_PEER, "netns", VETH_NETNS])
+    run(["ip", "addr", "add", f"{VETH_HOST_IP}/30",
+         "dev", VETH_HOST])
+    run(["ip", "link", "set", VETH_HOST, "up"])
+    run(["ip", "netns", "exec", VETH_NETNS, "ip", "addr",
+         "add", f"{VETH_PEER_IP}/30", "dev", VETH_PEER])
+    run(["ip", "netns", "exec", VETH_NETNS, "ip", "link",
+         "set", VETH_PEER, "up"])
+    run(["ip", "netns", "exec", VETH_NETNS, "ip", "link",
+         "set", "lo", "up"])
+    proc = popen(
+        ["ip", "netns", "exec", VETH_NETNS, sys.executable,
+         "-c", _LISTENER, str(VETH_ALLOW_PORT),
+         str(VETH_DENY_PORT)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL, start_new_session=True)
+    return proc
+
+
+def _teardown_veth(runner, proc):
+    errors = []
+    if proc is not None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001 - best effort kill
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+    for argv in (["ip", "netns", "del", VETH_NETNS],
+                 ["ip", "link", "del", VETH_HOST]):
+        try:
+            code, out, err = _run(argv, runner)
+            if code != 0 and "No such" not in err and \
+                    "Cannot find" not in err:
+                errors.append(f"{' '.join(argv[:3])}: {err}")
+        except Exception as error:  # noqa: BLE001
+            errors.append(str(error))
+    return errors
+
+
 def run_proof(*, interface, allow, probe_allow=None,
               probe_deny=None, confirm_attach=False, dry_run=False,
               runner=subprocess.run, prober=_default_prober,
-              which=shutil.which, geteuid=None, env=None) -> int:
+              which=shutil.which, geteuid=None, env=None,
+              setup_veth=False, popen=subprocess.Popen) -> int:
     from branchbox.systems import (compile_ebpf_egress,
                                    ebpf_load_evidence,
                                    verify_ebpf_source)
@@ -171,6 +268,14 @@ def run_proof(*, interface, allow, probe_allow=None,
     stage = "config"
     attached = False
     tmp = None
+    veth_proc = None
+    if setup_veth:
+        interface = interface or VETH_HOST
+        allow = allow or [f"{VETH_PEER_IP}/32:{VETH_ALLOW_PORT}"]
+        probe_allow = probe_allow or \
+            f"{VETH_PEER_IP}:{VETH_ALLOW_PORT}"
+        probe_deny = probe_deny or \
+            f"{VETH_PEER_IP}:{VETH_DENY_PORT}"
     try:
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}",
                             interface or ""):
@@ -181,8 +286,9 @@ def run_proof(*, interface, allow, probe_allow=None,
         result["source_sha256"] = verified["sha256"]
         result["source_verified"] = verified["passed"]
         stage = "preflight"
-        tools = {name: bool(which(name))
-                 for name in ("clang", "tc")}
+        tool_names = ("clang", "tc", "ip") if setup_veth \
+            else ("clang", "tc")
+        tools = {name: bool(which(name)) for name in tool_names}
         result["tools"] = tools
         if dry_run:
             # Local legs only: source shape + operator plan.
@@ -210,16 +316,26 @@ def run_proof(*, interface, allow, probe_allow=None,
             raise RuntimeError(
                 "missing tools: " + ",".join(
                     name for name, ok in tools.items() if not ok))
-        code, out, err = _run(
-            ["tc", "qdisc", "show", "dev", interface], runner)
-        if code != 0:
-            raise RuntimeError(f"interface check failed: {err}")
+        if not setup_veth:
+            code, out, err = _run(
+                ["tc", "qdisc", "show", "dev", interface], runner)
+            if code != 0:
+                raise RuntimeError(
+                    f"interface check failed: {err}")
         result["preflight"] = True
+        if setup_veth:
+            stage = "veth-setup"
+            veth_proc = _setup_veth(runner, popen)
+            result["veth"] = True
         stage = "positive-control"
         # Both probes must connect BEFORE attach, or a denied
         # probe afterwards proves nothing about the classifier.
-        if not _probe(*allow_probe, prober) or \
-                not _probe(*deny_probe, prober):
+        # Retry: a just-started listener/netns needs a moment.
+        attempts = 20 if setup_veth else 3
+        if not _probe_retry(*allow_probe, prober,
+                            attempts=attempts) or \
+                not _probe_retry(*deny_probe, prober,
+                                 attempts=attempts):
             raise RuntimeError(
                 "positive control failed: probe unreachable "
                 "before attach")
@@ -275,6 +391,12 @@ def run_proof(*, interface, allow, probe_allow=None,
         if not dry_run:
             result["detached"], result["cleanup"] = _detach(
                 interface, attached, runner, result)
+            if setup_veth:
+                veth_errors = _teardown_veth(runner, veth_proc)
+                if veth_errors:
+                    result["cleanup"] = False
+                    result["errors"]["veth-cleanup"] = \
+                        "; ".join(veth_errors)[:400]
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
     result.update(evaluate(result))
@@ -319,8 +441,11 @@ def _print(result, env=None):
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--interface", required=True)
-    parser.add_argument("--allow", action="append", required=True,
+    parser.add_argument("--interface", default=None)
+    parser.add_argument("--setup-veth", action="store_true",
+                        help="disposable veth+netns listener; "
+                             "probes reachable by construction")
+    parser.add_argument("--allow", action="append", default=None,
                         help="cidr:port[:tcp|udp], repeatable")
     parser.add_argument("--probe-allow")
     parser.add_argument("--probe-deny")
@@ -331,7 +456,13 @@ def main(argv=None) -> int:
                         help="verify source + plan only; never "
                              "attaches, never claims loading")
     args = parser.parse_args(argv)
-    return run_proof(interface=args.interface, allow=args.allow,
+    if not args.setup_veth and (not args.interface
+                                or not args.allow):
+        parser.error("--interface and --allow required "
+                     "unless --setup-veth")
+    return run_proof(interface=args.interface or VETH_HOST,
+                     allow=args.allow,
+                     setup_veth=args.setup_veth,
                      probe_allow=args.probe_allow,
                      probe_deny=args.probe_deny,
                      confirm_attach=args.confirm_attach,

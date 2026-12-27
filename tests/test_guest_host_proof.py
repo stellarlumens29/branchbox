@@ -951,7 +951,7 @@ class PushProofImageTests(unittest.TestCase):
                 tmp, "10.0.2.15:5000/branchbox-proof:7",
                 manifest_code="404")
             self.assertEqual(run.returncode, 1)
-            self.assertIn("manifest=missing stage=manifest http=404",
+            self.assertIn("manifest=missing stage=manifest reason=manifest-failed http=404",
                           run.stdout)
 
     def test_manifest_401_is_auth_not_missing(self):
@@ -961,7 +961,7 @@ class PushProofImageTests(unittest.TestCase):
                 tmp, "10.0.2.15:5000/branchbox-proof:7",
                 manifest_code="401")
             self.assertEqual(run.returncode, 1)
-            self.assertIn("stage=manifest-auth http=401", run.stdout)
+            self.assertIn("stage=manifest-auth reason=manifest-auth-failed http=401", run.stdout)
 
     def test_blob_404_fails_closed(self):
         # Tag :6 manifest=ok while worker never fetched a blob:
@@ -973,7 +973,7 @@ class PushProofImageTests(unittest.TestCase):
                 tmp, "10.0.2.15:5000/branchbox-proof:7",
                 blob_code="404")
             self.assertEqual(run.returncode, 1)
-            self.assertIn("manifest=missing stage=blob http=404",
+            self.assertIn("manifest=missing stage=blob reason=blob-failed http=404",
                           run.stdout)
 
     def test_bad_references_rejected(self):
@@ -1021,7 +1021,7 @@ class PushProofImageTests(unittest.TestCase):
                 tmp, "10.0.2.15:5000/branchbox-proof:7",
                 manifest_code="404", extra=("--verify-only",))
             self.assertEqual(run.returncode, 1)
-            self.assertIn("manifest=missing stage=manifest http=404",
+            self.assertIn("manifest=missing stage=manifest reason=manifest-failed http=404",
                           run.stdout)
 
     def test_tag_eight_consistent_everywhere(self):

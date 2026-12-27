@@ -352,3 +352,65 @@ class EvidenceLegTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveFailureRegressionTests(unittest.TestCase):
+    """27 Dec live run: image stage=build, pg source_ready,
+    ebpf positive-control unreachable. Pin the fixes."""
+
+    def test_postgres_boot_drops_root(self):
+        # initdb/postgres refuse root; overriding the image
+        # command bypasses the entrypoint that drops privileges.
+        self.assertIn("gosu postgres", pg.BOOT)
+        self.assertIn("su-exec postgres", pg.BOOT)
+        self.assertIn("chown -R postgres", pg.BOOT)
+        self.assertIn("$RUNAS initdb", pg.BOOT)
+        self.assertIn("exec $RUNAS postgres", pg.BOOT)
+        self.assertEqual(
+            pg.classify("source-ready",
+                        RuntimeError("cannot be run as root")),
+            "source-ready:root-initdb")
+
+    def test_ebpf_veth_positive_control_self_contained(self):
+        runner = FakeRunner()
+        calls = runner.calls
+        orig = runner.__call__
+
+        def with_ip(argv, capture_output=True, text=True,
+                    timeout=60):
+            if argv[0] == "ip":
+                calls.append(argv)
+                return FakeDone(0)
+            return orig(argv, capture_output=capture_output,
+                        text=text, timeout=timeout)
+        prober = FakeProber(
+            runner, allowed=(ebpf.VETH_PEER_IP,
+                             ebpf.VETH_ALLOW_PORT))
+
+        class FakeProc:
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = ebpf.run_proof(
+                interface=ebpf.VETH_HOST, allow=None,
+                confirm_attach=True, setup_veth=True,
+                runner=with_ip, prober=prober,
+                which=lambda name: f"/usr/bin/{name}",
+                geteuid=lambda: 0, env={},
+                popen=lambda *a, **kw: FakeProc())
+        lines = [l for l in out.getvalue().splitlines() if l]
+        self.assertEqual(code, 0, lines)
+        self.assertIn("passed=true", lines[0])
+        joined = [" ".join(c) for c in calls]
+        self.assertTrue(any("netns add" in j for j in joined))
+        self.assertTrue(any("netns del" in j for j in joined))
+        result = json.loads(lines[1].split(" ", 1)[1])
+        self.assertTrue(result["positive_control"])
+        self.assertTrue(result["cleanup"])

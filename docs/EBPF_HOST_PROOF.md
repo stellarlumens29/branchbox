@@ -74,3 +74,9 @@ Loading needs CAP_BPF/root on the virtax host and a kernel with
 TC BPF; neither is available inside a proof machine, which is
 why this proof runs on the host and why it is labelled pending
 until measured there.
+
+`--setup-veth` creates a disposable veth pair + peer network
+namespace with listeners on 18080 (allowed) / 18081 (denied),
+so the positive control is reachable by construction —
+external probes were unreachable inside the nested guest.
+Cleanup (listener, netns, veth) is part of the cleanup leg.
