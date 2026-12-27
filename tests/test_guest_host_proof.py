@@ -119,6 +119,9 @@ class PureHelperTests(unittest.TestCase):
                          ("10.64.0.99", 9000))
         self.assertEqual(settings["overall_timeout"], 120.0)
         self.assertEqual(settings["image"], "10.0.2.15:5000/branchbox-proof@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        # Probe machine boots public python, never proof image.
+        self.assertEqual(settings["probe_image"],
+                         "docker.io/library/python:3.12-slim")
         for env in ({"BRANCHBOX_PROOF_TIMEOUT": "soon"},
                     {"BRANCHBOX_PROOF_TIMEOUT": "0"},
                     {"BRANCHBOX_PROOF_RPC_TIMEOUT": "-5"},
@@ -241,6 +244,8 @@ class FakeClient:
         self.knobs = knobs
         self.calls = []
         self.removed = False
+        self.removed_ids = set()
+        self.create_count = 0
         outer = self
 
         class GuestNS:
@@ -271,7 +276,10 @@ class FakeClient:
                 outer.calls.append(("machine.create", kwargs))
                 if outer.knobs.get("create_error"):
                     raise RuntimeError("no capacity")
-                return SimpleNamespace(id=MACHINE)
+                outer.create_count += 1
+                return SimpleNamespace(
+                    id=MACHINE if outer.create_count == 1
+                    else f"{MACHINE}-{outer.create_count}")
 
             def net(self, network, **kwargs):
                 outer.calls.append(("machine.net", network))
@@ -335,10 +343,11 @@ class FakeClient:
                 if outer.knobs.get("remove_error"):
                     raise RuntimeError("remove refused")
                 outer.removed = True
+                outer.removed_ids.add(machine)
 
             def get(self, machine):
                 outer.calls.append(("machine.get", machine))
-                if outer.removed and not outer.knobs.get("still_there"):
+                if machine in outer.removed_ids and not outer.knobs.get("still_there"):
                     raise RuntimeError("missing")
                 return SimpleNamespace(id=machine)
 
@@ -587,7 +596,7 @@ class MachineCreateExactReasonTests(unittest.TestCase):
         client = FakeClient()
         orig_get = client.machine.get
         def get(machine):
-            if client.removed:
+            if machine in client.removed_ids:
                 return orig_get(machine)
             return SimpleNamespace(
                 id=machine, phase="stopped", ended={"code": 7})
@@ -598,6 +607,7 @@ class MachineCreateExactReasonTests(unittest.TestCase):
         self.assertIn("ended-code-7", result["guest_reason"])
         self.assertIs(result["cleanup"], True)
         self.assertTrue(client.called("machine.remove"))
+        self.assertEqual(result["machine_boot_attempts"], 2)
 
 
 class BoxdRegressionTests(unittest.TestCase):

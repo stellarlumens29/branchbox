@@ -54,38 +54,17 @@ LEGS = ("source_ready", "seed_written", "checkpoint",
         "fork_created", "branch_ready", "marker_present",
         "divergence_isolated", "evidence", "cleanup")
 DEFAULT_IMAGE = "docker.io/library/postgres:17-alpine"
-# Unix-socket-only Postgres, trust auth, data dir initialised on
-# first boot. On a point fork the process + data dir carry on
-# from the captured instant; the initdb guard makes a cold
-# restart of the same disk safe too.
-# Overriding the image command bypasses the postgres entrypoint
-# that drops root -> postgres, and initdb/postgres refuse to run
-# as root: that is why source_ready never passed live. Drop
-# privileges explicitly (gosu ships in the official image,
-# su-exec in alpine variants); if neither exists and we are
-# root, fail loudly in the boot log instead of hanging ready.
-BOOT = (
-    "export PGDATA=/var/lib/postgresql/data; "
-    "echo branchbox-pg-boot-start; mkdir -p \"$PGDATA\" /tmp /var/run/postgresql; chmod 1777 /tmp 2>/dev/null || true; "
-    "RUNAS=; "
-    "if [ \"$(id -u)\" = 0 ]; then "
-    "chown -R postgres:postgres \"$PGDATA\" /var/run/postgresql "
-    "2>/dev/null || chown -R postgres \"$PGDATA\" "
-    "/var/run/postgresql; "
-    "if command -v gosu >/dev/null 2>&1; then RUNAS='gosu postgres'; "
-    "elif command -v su-exec >/dev/null 2>&1; then "
-    "RUNAS='su-exec postgres'; "
-    "else echo 'no gosu/su-exec to drop root' >&2; exit 1; fi; fi; "
-    "if [ -s \"$PGDATA/PG_VERSION\" ] && [ ! -s \"$PGDATA/postgresql.conf\" ]; then echo partial-initdb-clearing >&2; rm -rf \"$PGDATA\"/*; fi; "
-    "if [ ! -s \"$PGDATA/PG_VERSION\" ]; then "
-    "$RUNAS initdb -U postgres --auth=trust --locale=C --encoding=UTF8 "
-    ">/tmp/initdb.log 2>&1 || "
-    "{ tail -n 5 /tmp/initdb.log; exit 1; }; fi; "
-    "chmod 0700 \"$PGDATA\" 2>/dev/null || true; "
-    "echo branchbox-pg-boot-ok; "
-    "exec $RUNAS postgres -c listen_addresses= "
-    "-c unix_socket_directories=/tmp -c fsync=on "
-    "-c logging_collector=off")
+# Official entrypoint, no command override: overriding the image
+# command bypassed the entrypoint root->postgres drop and every
+# custom boot shell died source stopped live. Env trust auth +
+# args-only listen restriction keeps entrypoint in charge of
+# initdb and privilege drop; fork resumes captured process.
+PG_ENV = {"POSTGRES_HOST_AUTH_METHOD": "trust",
+          "POSTGRES_USER": "postgres",
+          "PGDATA": "/var/lib/postgresql/data"}
+PG_ARGS = ["-c", "listen_addresses=",
+           "-c", "unix_socket_directories=/tmp",
+           "-c", "fsync=on", "-c", "logging_collector=off"]
 PSQL = ("psql -h /tmp -U postgres -d postgres "
         "-v ON_ERROR_STOP=1 -Atc ")
 
@@ -447,7 +426,7 @@ def run_proof(box=None, *, env=None, now=time.monotonic,
                 source = box.sandbox(
                     cfg["image"],
                     name=f"branchbox-pg-source-{suffix}-{attempt}",
-                    command=["/bin/sh"], args=["-c", BOOT],
+                    args=PG_ARGS, env=PG_ENV,
                     egress="off", cpus=2, memory=4 * 1024 ** 3,
                     **_kw)
             except Exception as error:  # noqa: BLE001

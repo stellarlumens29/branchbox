@@ -451,7 +451,37 @@ def _validate_create_timeout(value):
         raise ValueError("create_timeout must be a finite number > 0")
     return float(value)
 
-def _validate_sandbox(image_ref, cpus, memory, command, args):
+def _validate_env(env):
+    """Sandbox environment: {NAME: value} or secret refs.
+
+    Plain values are strings (bounded, no NUL); a secret value is
+    {"store": <ref>, "name": <str>} exactly as the wire converter
+    accepts. Anything else fails here, before a network/machine
+    is created, instead of deep in create_machine_request."""
+    if env is None:
+        return None
+    if not isinstance(env, dict) or len(env) > 128:
+        raise ValueError("env must be a dict of at most 128 entries")
+    out = {}
+    for key, value in env.items():
+        if not isinstance(key, str) or not key or len(key) > 128 \
+                or not (key[0].isalpha() or key[0] == "_") \
+                or not all(c.isalnum() or c == "_" for c in key):
+            raise ValueError(f"bad env name: {key!r}")
+        if isinstance(value, str):
+            if len(value) > 32768 or "\0" in value:
+                raise ValueError(f"bad env value for {key}")
+            out[key] = value
+        elif isinstance(value, dict) and set(value) == {"store", "name"} \
+                and isinstance(value["name"], str) and value["name"]:
+            out[key] = {"store": value["store"], "name": value["name"]}
+        else:
+            raise ValueError(
+                f"env[{key!r}] must be a string or "
+                "{'store': ref, 'name': str} secret reference")
+    return out
+
+def _validate_sandbox(image_ref, cpus, memory, command, args, env=None):
     # str OCI ref, or a ready Image (pre-pulled: sandbox-create then
     # cannot die inside the pull, and no second disk is made).
     if not (isinstance(image_ref,str) and image_ref.strip()) \
@@ -466,6 +496,7 @@ def _validate_sandbox(image_ref, cpus, memory, command, args):
             or not isinstance(args,(list,tuple))
             or not all(isinstance(a,str) for a in args)):
         raise ValueError("args must be a list of strings")
+    return _validate_env(env)
 
 @dataclass
 class Transaction:
@@ -856,12 +887,13 @@ class Branchbox(_Base):
 
     def sandbox(self, image_ref, *, name: str = "sandbox",
                 cpus: int = 2, memory: int = GiB(2), egress="off",
-                allow=None, command=None, args=None, isolate: bool = True,
+                allow=None, command=None, args=None, env=None,
+                isolate: bool = True,
                 create_timeout: float = CREATE_TIMEOUT,
                 wait: bool = True) -> Machine:
         """Fresh OCI sandbox on its own network, egress off by default.
         image_ref may be a ready Image from a pre-pull."""
-        _validate_sandbox(image_ref, cpus, memory, command, args)
+        env = _validate_sandbox(image_ref, cpus, memory, command, args, env)
         create_timeout = _validate_create_timeout(create_timeout)
         label, value = normalize_egress(egress, allow)
         network = (self.client.network.create(name=f"branchbox-{name}-{secrets.token_hex(3)}")
@@ -871,7 +903,7 @@ class Branchbox(_Base):
                 else self.client.image.oci(image_ref)
             machine = self.client.machine.create(
                 from_=image, name=name, cpus=cpus, memory=memory,
-                command=command, args=args,
+                command=command, args=args, env=env,
                 devices=[self.client.machine.net(network, egress=value)],
                 wait=wait, timeout=create_timeout)
         except BaseException as error:
@@ -1399,10 +1431,11 @@ class AsyncBranchbox(_Base):
 
     async def sandbox(self, image_ref, *, name: str = "sandbox",
                       cpus: int = 2, memory: int = GiB(2), egress="off",
-                      allow=None, command=None, args=None, isolate: bool = True,
+                      allow=None, command=None, args=None, env=None,
+                isolate: bool = True,
                       create_timeout: float = CREATE_TIMEOUT,
                       wait: bool = True) -> Machine:
-        _validate_sandbox(image_ref, cpus, memory, command, args)
+        env = _validate_sandbox(image_ref, cpus, memory, command, args, env)
         create_timeout = _validate_create_timeout(create_timeout)
         label, value = normalize_egress(egress, allow)
         network = (await self.client.network.create(
@@ -1413,7 +1446,7 @@ class AsyncBranchbox(_Base):
                 else await self.client.image.oci(image_ref)
             machine = await self.client.machine.create(
                 from_=image, name=name, cpus=cpus, memory=memory,
-                command=command, args=args,
+                command=command, args=args, env=env,
                 devices=[self.client.machine.net(network, egress=value)],
                 wait=wait, timeout=create_timeout)
         except BaseException as error:

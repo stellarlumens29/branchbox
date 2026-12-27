@@ -441,6 +441,10 @@ def proof_settings(env=None) -> dict:
         "host_ip": host_ip,
         "host_port": host_port,
         "image": image or "docker.io/library/python:3.12-slim",
+        # Probe machine stdlib only: must NOT boot local-registry
+        # proof image (machine-create/phase-stopped chain); proof
+        # image belongs to declared services in cluster.toml.
+        "probe_image": "docker.io/library/python:3.12-slim",
         "overall_timeout": seconds("BRANCHBOX_PROOF_TIMEOUT", 420),
         "rpc_timeout": seconds("BRANCHBOX_PROOF_RPC_TIMEOUT", 30),
         "ready_timeout": seconds("BRANCHBOX_PROOF_READY_TIMEOUT", 120),
@@ -1116,7 +1120,7 @@ def _run_machine_legs(client, settings, result, deadline, *,
     from virtax import GiB
     network_id = None
     try:
-        image = client.image.oci(settings["image"])
+        image = client.image.oci(settings.get("probe_image") or settings["image"])
         remaining = deadline - now()
         if remaining <= 0:
             raise TimeoutError("overall proof deadline exceeded "
@@ -1128,13 +1132,33 @@ def _run_machine_legs(client, settings, result, deadline, *,
         network = client.network.create(name=network_name)
         network_id = getattr(network, "id", network)
         result["ids"]["network"] = network_id
-        machine = client.machine.create(
-            name=machine_name, from_=image, cpus=1,
-            memory=GiB(MEMORY_GIB),
-            command=[PYTHON],
-            args=["-c", "import time; time.sleep(86400)"],
-            devices=[client.machine.net(network)],
-            wait=False)
+        machine = None
+        for attempt in (1, 2):
+            machine = client.machine.create(
+                name=f"{machine_name}-{attempt}", from_=image, cpus=1,
+                memory=GiB(MEMORY_GIB),
+                command=[PYTHON],
+                args=["-c", "import time; time.sleep(86400)"],
+                devices=[client.machine.net(network)],
+                wait=False)
+            ok, detail = _wait_machine_running(
+                client, machine.id,
+                min(deadline, now() + settings["ready_timeout"]),
+                now=now, sleep=sleep)
+            result["machine_boot_attempts"] = attempt
+            result["machine_phase"] = detail
+            if ok:
+                break
+            # Phase stopped/failed boot: one fresh-machine retry
+            # (unique name, stopped machine removed first) -- a
+            # single stopped boot must not fail both legs.
+            if attempt == 1 and detail.startswith(
+                    ("phase-stopped", "phase-failed")):
+                _cleanup(client, machine.id, {"errors": {}},
+                         sleep=sleep)
+                machine = None
+                continue
+            break
     except Exception as error:  # noqa: BLE001 - leg failure
         result["errors"]["machine_create"] = _err(error)
         result.setdefault("guest_reason", startup_reason(
@@ -1152,11 +1176,6 @@ def _run_machine_legs(client, settings, result, deadline, *,
         return leaked, network_id
     machine_id = machine.id
     result["ids"]["machine"] = machine_id
-    ok, detail = _wait_machine_running(
-        client, machine_id,
-        min(deadline, now() + settings["ready_timeout"]),
-        now=now, sleep=sleep)
-    result["machine_phase"] = detail
     if not ok:
         result["errors"]["machine_create"] = (
             f"machine did not run: {detail}")

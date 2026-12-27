@@ -89,6 +89,7 @@ class FakePgBox:
 
     def sandbox(self, image, **kw):
         assert kw["egress"] == "off"
+        self.sandbox_kw = kw
         self.timeouts["sandbox"].append(kw.get("create_timeout"))
         return FakeMachine("mch_source")
 
@@ -374,14 +375,17 @@ class LiveFailureRegressionTests(unittest.TestCase):
     """27 Dec live run: image stage=build, pg source_ready,
     ebpf positive-control unreachable. Pin the fixes."""
 
-    def test_postgres_boot_drops_root(self):
-        # initdb/postgres refuse root; overriding the image
-        # command bypasses the entrypoint that drops privileges.
-        self.assertIn("gosu postgres", pg.BOOT)
-        self.assertIn("su-exec postgres", pg.BOOT)
-        self.assertIn("chown -R postgres", pg.BOOT)
-        self.assertIn("$RUNAS initdb", pg.BOOT)
-        self.assertIn("exec $RUNAS postgres", pg.BOOT)
+    def test_postgres_official_entrypoint_trust_env(self):
+        # No command override / custom boot shell: entrypoint
+        # drops root and initdb; trust via sandbox env support.
+        self.assertEqual(pg.PG_ENV["POSTGRES_HOST_AUTH_METHOD"], "trust")
+        self.assertIn("listen_addresses=", pg.PG_ARGS)
+        box = FakePgBox()
+        code, lines = run_pg(box)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(box.sandbox_kw["env"], pg.PG_ENV)
+        self.assertEqual(box.sandbox_kw["args"], pg.PG_ARGS)
+        self.assertNotIn("command", box.sandbox_kw)
         self.assertEqual(
             pg.classify("source-ready",
                         RuntimeError("cannot be run as root")),

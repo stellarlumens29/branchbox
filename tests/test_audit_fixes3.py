@@ -112,6 +112,26 @@ class NetworkLifecycleTest(unittest.TestCase):
         box.discard(branch, force=True)
         self.assertIn(shared_id, control.networks)
 
+    def test_sandbox_env_support_and_validation(self):
+        control = InMemoryControl(exec_handler=handler)
+        box = Branchbox(connect(transport=control))
+        seen = {}
+        orig = box.client.machine.create
+        def capture(**kw):
+            seen.update(kw)
+            return orig(**kw)
+        box.client.machine.create = capture
+        try:
+            box.sandbox(IMG, env={"POSTGRES_HOST_AUTH_METHOD": "trust"})
+        finally:
+            box.client.machine.create = orig
+        self.assertEqual(seen["env"],
+                         {"POSTGRES_HOST_AUTH_METHOD": "trust"})
+        for bad in ({"9BAD": "x"}, {"OK": 1}, {"OK": "a\0b"},
+                    [("OK", "x")]):
+            with self.assertRaises(ValueError):
+                box.sandbox(IMG, env=bad)
+
     def test_discard_sandbox_removes_its_network(self):
         control = InMemoryControl(exec_handler=handler)
         box = Branchbox(connect(transport=control))
