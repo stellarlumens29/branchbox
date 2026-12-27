@@ -149,14 +149,33 @@ decision: live attach there still needs explicit
    Branchbox blocks (lost quote), inline
    `guest_services = [...]` keys, and `[cluster.guest_services]`
    table form are repaired/replaced instead of wedging every
-   run as `toml-invalid`; damage outside the managed blocks
+   run as `toml-invalid` (including multiline inline arrays
+   and dotted `cluster.guest_services = [...]` at root);
+   damage outside the managed blocks
    restores the last good state backup, else fails classified
-   and leaves the file untouched. Path: `BRANCHBOX_CLUSTER_TOML` /
+   and leaves the file untouched. Schema gate before writing:
+   `[cluster]` + at least one `[[control]]` and one
+   `[[worker]]` (no worker = every machine dies
+   `no-worker-room`), no duplicate service names or host
+   `at` addresses, whois address inside the overlay CIDR
+   (moved to network+10 on a custom CIDR; the client probes
+   the listed address), and `[release] version` pinned to
+   the proof release 0.1.21 — `latest`/absent would let
+   converge upgrade the cluster past the irreversible rules
+   rise. Path: `BRANCHBOX_CLUSTER_TOML` /
    `--cluster-toml`, else the discovery order above. Then
    `virtax-install up <cluster.toml>`
    converges the cluster (binary hash-verified exactly like
    crane).
-6. **Live legs**, each attempted even if another fails:
+6. **Leaked-asset sweep** before converge
+   (`examples/cleanup_leaked_assets.py`): removes only
+   Branchbox proof assets (`branchbox-guest-host-proof*`,
+   `branchbox-pg-*` machines/points/disks/networks) leaked by
+   earlier failed runs, so they cannot hold worker room and
+   kill service-machine create or the legs `no-worker-room`.
+   Operator assets are never touched; counts fold into
+   `CLUSTER-RESULT ... assets_removed=N assets_sweep=ok|failed`.
+7. **Live legs**, each attempted even if another fails:
    guest/host (`BRANCHBOX_PROOF_IMAGE` set to the
    digest-pinned reference; the leg refuses a mutable tag),
    Postgres fork, eBPF (last, so its default-deny
@@ -172,7 +191,7 @@ secrets:
 ```
 REGISTRY-RESULT state=started ref=10.0.2.15:5000 disk=persistent crane=persistent
 PROOF-IMAGE-RESULT image=10.0.2.15:5000/branchbox-proof:8 manifest=ok digest=sha256:... blobs=N tags=ok
-CLUSTER-RESULT up=ok exit=0 api=cluster-toml key=virtax-state
+CLUSTER-RESULT up=ok exit=0 api=cluster-toml key=virtax-state assets_removed=N assets_sweep=ok
 BRANCHBOX-PROOF-RESULT passed=true failed=none ... cleanup=true
 POSTGRES-FORK-RESULT passed=true failed=none lsn=... cleanup=true
 EBPF-LOAD-RESULT passed=true dry_run=false failed=none sha256=... cleanup=true

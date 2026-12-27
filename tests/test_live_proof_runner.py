@@ -502,8 +502,21 @@ class _Healthy:
 
 
 CLUSTER = """# operator cluster
+[release]
+version = "latest"
+
 [cluster]
 name = "nested"
+
+[[control]]
+name = "ctl-0"
+ssh = "boxd@localhost"
+at = "10.0.2.15"
+
+[[worker]]
+name = "worker-0"
+ssh = "boxd@localhost"
+at = "10.0.2.15"
 
 [[cluster.guest_services]]
 name = "metrics"
@@ -559,7 +572,9 @@ class ClusterTomlTests(unittest.TestCase):
             "[cluster]\nname = \"nested\"\n"
             "guest_services = [{name = \"metrics\", "
             "image = \"example.com/metrics:1\"}, "
-            "{name = \"branchbox-echo\", image = \"old:7\"}]\n")
+            "{name = \"branchbox-echo\", image = \"old:7\"}]\n"
+            "[[control]]\nname = \"ctl-0\"\n"
+            "[[worker]]\nname = \"worker-0\"\n")
         rendered = runner_mod.render_cluster_toml(
             inline, "10.0.2.15:5000/branchbox-proof:8")
         self.assertIn('name = "metrics"', rendered)
@@ -568,6 +583,8 @@ class ClusterTomlTests(unittest.TestCase):
         self.assertNotIn("old:7", rendered)
         table = (
             "[cluster]\nname = \"nested\"\n"
+            "[[control]]\nname = \"ctl-0\"\n"
+            "[[worker]]\nname = \"worker-0\"\n"
             "[cluster.guest_services]\n"
             "name = \"branchbox-echo\"\nimage = \"old:7\"\n")
         rendered = runner_mod.render_cluster_toml(
@@ -619,6 +636,82 @@ class ClusterTomlTests(unittest.TestCase):
             self.assertEqual(toml.read_text(), CLUSTER)
 
 
+    def test_multiline_inline_services_replaced_kept_preserved(self):
+        # Multiline inline array: dropping only the first line
+        # left the tail behind -> toml-invalid at cluster-up.
+        inline = CLUSTER.replace(
+            'name = "nested"',
+            'name = "nested"\n'
+            'guest_services = [\n'
+            '  {name = "metrics", image = "example.com/m:1"},\n'
+            '  {name = "branchbox-echo", image = "old:7"},\n'
+            ']')
+        # remove array-form blocks so inline is the only form
+        inline = inline.split("[[cluster.guest_services]]")[0]
+        rendered = runner_mod.render_cluster_toml(
+            inline, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn('name = "metrics"', rendered)
+        self.assertEqual(
+            rendered.count('name = "branchbox-echo"'), 1)
+        self.assertNotIn("old:7", rendered)
+
+    def test_dotted_root_inline_services_replaced(self):
+        dotted = (
+            'cluster.guest_services = ['
+            '{name = "branchbox-echo", image = "old:7"}]\n'
+            + CLUSTER)
+        rendered = runner_mod.render_cluster_toml(
+            dotted, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertEqual(
+            rendered.count('name = "branchbox-echo"'), 1)
+        self.assertNotIn("old:7", rendered)
+
+    def test_release_latest_pinned_to_proof_version(self):
+        rendered = runner_mod.render_cluster_toml(
+            CLUSTER, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn(
+            f'version = "{runner_mod.VIRTAX_INSTALL_VERSION}"',
+            rendered)
+        self.assertNotIn('"latest"', rendered)
+        no_release = CLUSTER.replace(
+            '[release]\nversion = "latest"\n\n', "")
+        rendered = runner_mod.render_cluster_toml(
+            no_release, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn(
+            f'version = "{runner_mod.VIRTAX_INSTALL_VERSION}"',
+            rendered)
+
+    def test_no_worker_or_control_refused_toml_invalid(self):
+        # tomllib-valid but virtax-invalid: no worker = every
+        # machine dies no-worker-room. Must carry toml-invalid
+        # so apply falls back to the good backup.
+        no_worker = CLUSTER.split("[[worker]]")[0] + \
+            CLUSTER.split("[[cluster.guest_services]]", 1)[1] \
+            .join(["[[cluster.guest_services]]", ""])
+        with self.assertRaisesRegex(
+                RuntimeError, "toml-invalid.*no \[\[worker\]\]"):
+            runner_mod.render_cluster_toml(
+                no_worker, "10.0.2.15:5000/branchbox-proof:8")
+
+    def test_custom_overlay_moves_host_address(self):
+        custom = CLUSTER.replace(
+            'name = "nested"',
+            'name = "nested"\naddresses = "10.99.0.0/16"')
+        rendered = runner_mod.render_cluster_toml(
+            custom, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn('at = "10.99.0.10"', rendered)
+        self.assertNotIn('at = "10.64.0.10"', rendered)
+
+    def test_duplicate_host_at_refused(self):
+        dup = CLUSTER + (
+            '\n[[cluster.host_services]]\n'
+            'name = "metadata"\nat = "10.64.0.10"\n'
+            'image = "example.com/meta:1"\n')
+        with self.assertRaisesRegex(RuntimeError, "toml-invalid"):
+            runner_mod.render_cluster_toml(
+                dup, "10.0.2.15:5000/branchbox-proof:8")
+
+
 class RunAllTests(unittest.TestCase):
     def _run(self, tmp, *, ebpf_confirm=True, fail_leg=None):
         cfg = cfg_in(tmp, ebpf_confirm=ebpf_confirm)
@@ -654,6 +747,13 @@ class RunAllTests(unittest.TestCase):
                        "image=x manifest=ok digest=sha256:"
                        + "a" * 64 + " blobs=11\n")
                 return subprocess.CompletedProcess(argv, 0, out, "")
+            if "cleanup_leaked_assets" in joined:
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    "ASSETS-RESULT passed=true "
+                    "removed_machines=2 removed_points=1 "
+                    "removed_disks=0 removed_networks=1 "
+                    "failed=0 reason=none\n", "")
             if "virtax-install" in joined:
                 return subprocess.CompletedProcess(
                     argv, 0, "long up log\n", "")
@@ -743,6 +843,8 @@ class RunAllTests(unittest.TestCase):
                           .read_text())
             # Unauthenticated registry stopped at end of run.
             self.assertIn("registry_stopped=true", lines[-1])
+            self.assertIn("assets_removed=4", lines[2])
+            self.assertIn("assets_sweep=ok", lines[2])
             self.assertEqual(len(self._registry_killed), 1)
             self.assertNotIn("PROOF_REGISTRY_PASSWORD", guest_env)
             # HTTP registry: push script gets the persistent
@@ -1184,7 +1286,90 @@ class ClusterUpClassifyTests(unittest.TestCase):
                 "failed to pull image: manifest unknown"),
             "cluster:image-pull")
 
+    def test_no_worker_room_named_before_machine_create(self):
+        self.assertEqual(
+            runner_mod.classify_cluster_up(
+                "machine create failed: no worker has room "
+                "for the machine"),
+            "cluster:no-worker-room")
+        self.assertEqual(
+            runner_mod.classify_reason(
+                RuntimeError("no worker has room")),
+            "no-worker-room")
+
     def test_unknown_classified(self):
         self.assertEqual(
             runner_mod.classify_cluster_up("boom"),
             "cluster:up-failed")
+
+
+class LeakedAssetsSweepTests(unittest.TestCase):
+    def _client(self):
+        spec2 = importlib.util.spec_from_file_location(
+            "cleanup_leaked_assets",
+            ROOT / "examples" / "cleanup_leaked_assets.py")
+        mod = importlib.util.module_from_spec(spec2)
+        spec2.loader.exec_module(mod)
+
+        class Asset:
+            def __init__(self, id, name):
+                self.id, self.name = id, name
+
+        class NS:
+            def __init__(self, items):
+                self.items = list(items)
+                self.removed = []
+
+            def list(self, **kw):
+                return list(self.items)
+
+            def remove(self, id, **kw):
+                self.removed.append(id)
+                self.items = [a for a in self.items
+                              if a.id != id]
+
+            def stop(self, id, **kw):
+                pass
+
+        class Client:
+            pass
+
+        client = Client()
+        client.machine = NS([
+            Asset("m1", "branchbox-guest-host-proof-1"),
+            Asset("m2", "branchbox-pg-source-x-1"),
+            Asset("m3", "operator-keep")])
+        client.point = NS([
+            Asset("p1", "branchbox-pg-point-x"),
+            Asset("p2", "operator-point")])
+        client.disk = NS([Asset("d1", "branchbox-pg-disk")])
+        client.network = NS([
+            Asset("n1", "branchbox-guest-host-proof-net-1"),
+            Asset("n2", "operator-net")])
+        return mod, client
+
+    def test_sweep_removes_only_branchbox_assets(self):
+        mod, client = self._client()
+        counts = mod.sweep(client)
+        self.assertTrue(counts["passed"], counts)
+        self.assertEqual(counts["machines"], 2)
+        self.assertEqual(counts["points"], 1)
+        self.assertEqual(counts["networks"], 1)
+        self.assertEqual(
+            [a.id for a in client.machine.items], ["m3"])
+        self.assertEqual(
+            [a.id for a in client.network.items], ["n2"])
+        line = mod.short_line(counts)
+        self.assertIn("ASSETS-RESULT passed=true", line)
+        self.assertNotIn("m1", line)
+
+    def test_sweep_failure_classified_not_raised(self):
+        mod, client = self._client()
+
+        def boom(**kw):
+            raise RuntimeError("connection refused")
+
+        client.machine.list = boom
+        counts = mod.sweep(client, passes=1)
+        self.assertFalse(counts["passed"])
+        self.assertEqual(counts["reason"], "unavailable")

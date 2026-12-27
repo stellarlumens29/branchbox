@@ -67,7 +67,12 @@ It, in order:
    validated with tomllib before an atomic replace -- and
    converges the cluster with ``virtax-install up`` (binary
    hash-verified like crane).
-6. Runs guest/host, Postgres fork and eBPF legs, capturing each
+6. Sweeps leaked Branchbox proof assets (machines/points/
+   disks/networks named branchbox-guest-host-proof*/branchbox-
+   pg-*) so leaks from failed runs cannot hold worker room
+   and kill later legs no-worker-room; counts fold into
+   CLUSTER-RESULT. Then runs guest/host, Postgres fork and
+   eBPF legs, capturing each
    leg's full output to a 0600 log in state and printing only
    its short result line. eBPF attaches live by default on
    the disposable veth lane (``BRANCHBOX_EBPF_CONFIRM=0`` or
@@ -94,6 +99,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import io
 import platform
@@ -308,6 +314,8 @@ def classify_reason(error) -> str:
             ("permission-denied", ("permission denied",)),
             ("cluster-toml-not-found",
              ("cluster.toml not found",)),
+            ("no-worker-room",
+             ("no worker has room", "no-room", "pool has no room")),
             ("toml-invalid", ("toml", "expected", "invalid")),
             ("not-found", ("not found", "no such file"))):
         if any(needle in lowered for needle in needles):
@@ -1075,8 +1083,6 @@ def _drop_managed(lines):
     """
     name_re = re.compile(
         r"^\s*name\s*=\s*[\"']([^\"']+)[\"']\s*(?:#.*)?$")
-    inline_re = re.compile(
-        r"^\s*(guest_services|host_services)\s*=")
     drop = set()
     managed = dict(_SERVICE_BLOCKS)
     prev_dropped = False
@@ -1098,12 +1104,57 @@ def _drop_managed(lines):
             # kept entry (metrics variables) stays with it.
             if prev_dropped:
                 drop.update(range(begin, end))
-        elif name == "cluster" and kind == "table":
-            for index in range(begin, end):
-                if inline_re.match(lines[index]):
-                    drop.add(index)
+        elif (name == "cluster" and kind == "table") or name == "":
+            # Inline guest_services = [...] inside [cluster],
+            # or dotted cluster.guest_services = [...] at root.
+            # The value may span lines: dropping only the first
+            # line left the array tail behind and the result
+            # was toml-invalid at cluster-up, wedging the run.
+            for index, _key, span in _inline_service_spans(
+                    lines, begin, end, root=(name == "")):
+                drop.update(range(index, index + span))
         prev_dropped = len(drop) > before
     return drop
+
+
+def _inline_service_spans(lines, begin, end, root=False):
+    """(index, key, span) for inline service assignments.
+
+    Span covers every line of a multiline array value (bracket
+    balance, strings/comments ignored for balance). A damaged
+    value with no closing bracket spans to the section end so
+    the managed damage is dropped, not kept as invalid TOML.
+    """
+    pattern = re.compile(
+        r"^\s*cluster\s*\.\s*"
+        r"(guest_services|host_services)\s*=") if root else \
+        re.compile(r"^\s*(guest_services|host_services)\s*=")
+    spans = []
+    index = begin
+    while index < end:
+        found = pattern.match(lines[index])
+        if not found:
+            index += 1
+            continue
+        depth = 0
+        seen_open = False
+        cursor = index
+        while cursor < end:
+            text = re.sub(r'"(?:[^"\\]|\\.)*"', '""',
+                          lines[cursor])
+            text = re.sub(r"'(?:[^'\\]|\\.)*'", "''", text)
+            text = text.split("#", 1)[0]
+            depth += text.count("[") + text.count("{")
+            depth -= text.count("]") + text.count("}")
+            seen_open = seen_open or "[" in text or "{" in text
+            cursor += 1
+            if seen_open and depth <= 0:
+                break
+            if not seen_open:
+                break
+        spans.append((index, found.group(1), cursor - index))
+        index = cursor
+    return spans
 
 
 def _toml_value(value) -> str:
@@ -1130,23 +1181,21 @@ def _inline_kept_services(lines):
     but dropping the line would silently delete the operator's
     other services. Parse the single-line value and re-render
     the entries that are not ours as array blocks."""
-    inline_re = re.compile(
-        r"^\s*(guest_services|host_services)\s*=\s*(.+?)\s*(?:#.*)?$")
     managed = {"guest_services": "branchbox-echo",
                "host_services": "branchbox-whois"}
     blocks = []
     for kind, name, begin, end in _sections(lines):
-        if name != "cluster" or kind != "table":
+        if not ((name == "cluster" and kind == "table")
+                or name == ""):
             continue
-        for line in lines[begin:end]:
-            found = inline_re.match(line)
-            if not found:
-                continue
-            key, raw = found.group(1), found.group(2)
+        for index, key, span in _inline_service_spans(
+                lines, begin, end, root=(name == "")):
+            raw = "".join(lines[index:index + span])
+            raw = raw.split("=", 1)[1].strip()
             try:
                 entries = tomllib.loads(f"x = {raw}")["x"]
             except Exception:
-                continue  # multiline/damaged: render() classifies
+                continue  # damaged: drop-only, render classifies
             if not isinstance(entries, list):
                 continue
             for entry in entries:
@@ -1189,6 +1238,31 @@ def render_cluster_toml(original: str, image: str) -> str:
             f"Branchbox blocks does not parse: {error}") from None
     extra = "".join("\n" + block
                     for block in _inline_kept_services(lines))
+    # Schema gate before writing: tomllib-valid is not
+    # virtax-valid. No [[worker]] means every machine dies
+    # no-worker-room; no [[control]] means up cannot converge;
+    # duplicate service names / host addresses are refused by
+    # the installer. All carry toml-invalid so apply falls
+    # back to the last good backup instead of writing a file
+    # that wedges cluster-up.
+    base = tomllib.loads(kept + extra)
+    if not isinstance(base.get("cluster"), dict):
+        raise RuntimeError(
+            "toml-invalid: cluster.toml has no [cluster] table")
+    if not base.get("control"):
+        raise RuntimeError(
+            "toml-invalid: cluster.toml has no [[control]] node")
+    if not base.get("worker"):
+        raise RuntimeError(
+            "toml-invalid: cluster.toml has no [[worker]] node "
+            "(no worker has room for any machine)")
+    host_at = _host_service_address(base)
+    # Pin the release: [release] version = "latest" (or no
+    # [release] at all, which defaults to latest) would let
+    # converge upgrade the proof cluster past 0.1.21, whose
+    # rules rise irreversibly. The installer binary is pinned;
+    # the bundles it installs must be pinned too.
+    kept = _pin_release_version(kept)
     rendered = kept + extra + f"""
 
 # Branchbox live proof services (managed by
@@ -1202,7 +1276,7 @@ hooks = ["before-capture", "after-start-from-point", "after-wake"]
 
 [[cluster.host_services]]
 name = "branchbox-whois"
-at = "10.64.0.10"
+at = {json.dumps(host_at)}
 image = {json.dumps(image)}
 command = ["/branchbox-service", "host"]
 """
@@ -1210,13 +1284,88 @@ command = ["/branchbox-service", "host"]
     cluster = parsed.get("cluster", {})
     for key, service in (("guest_services", "branchbox-echo"),
                          ("host_services", "branchbox-whois")):
-        entries = [entry for entry in cluster.get(key, [])
-                   if isinstance(entry, dict)
-                   and entry.get("name") == service]
-        if len(entries) != 1 or entries[0].get("image") != image:
+        entries = cluster.get(key, [])
+        names = [entry.get("name") for entry in entries
+                 if isinstance(entry, dict)]
+        if len(names) != len(set(names)):
             raise RuntimeError(
-                f"cluster.toml render lost {service}; refusing")
+                f"toml-invalid: duplicate {key} name in "
+                "cluster.toml")
+        ours = [entry for entry in entries
+                if isinstance(entry, dict)
+                and entry.get("name") == service]
+        if len(ours) != 1 or ours[0].get("image") != image:
+            raise RuntimeError(
+                f"toml-invalid: cluster.toml render lost "
+                f"{service}; refusing")
+    ats = [entry.get("at") for entry in
+           cluster.get("host_services", [])
+           if isinstance(entry, dict) and entry.get("at")]
+    if len(ats) != len(set(ats)):
+        raise RuntimeError(
+            "toml-invalid: duplicate host_services at address "
+            "in cluster.toml")
+    if (parsed.get("release") or {}).get("version") != \
+            VIRTAX_INSTALL_VERSION:
+        raise RuntimeError(
+            "toml-invalid: release version not pinned to "
+            + VIRTAX_INSTALL_VERSION)
     return rendered
+
+
+def _pin_release_version(kept: str) -> str:
+    """Force [release] version to the pinned proof release."""
+    lines = kept.splitlines(keepends=True)
+    for kind, name, begin, end in _sections(lines):
+        if name == "release" and kind == "table":
+            for index in range(begin + 1, end):
+                if re.match(r"^\s*version\s*=", lines[index]):
+                    lines[index] = (
+                        f'version = "{VIRTAX_INSTALL_VERSION}"'
+                        "  # pinned by live_proof_runner\n")
+                    return "".join(lines)
+            lines.insert(begin + 1,
+                         f'version = "{VIRTAX_INSTALL_VERSION}"'
+                         "  # pinned by live_proof_runner\n")
+            return "".join(lines)
+    return (kept + "\n[release]\n"
+            f'version = "{VIRTAX_INSTALL_VERSION}"'
+            "  # pinned by live_proof_runner\n")
+
+
+def _host_service_address(base) -> str:
+    """Whois host address inside the cluster overlay CIDR.
+
+    Default overlay 10.64.0.0/10 holds 10.64.0.10; a custom
+    [cluster] addresses CIDR that excludes it made the
+    installer refuse the host service (toml-invalid at up).
+    Pick network+10 when it fits and is not already taken by
+    another host service; the client probes the listed
+    address, so a moved address still verifies.
+    """
+    cluster = base.get("cluster") or {}
+    taken = {entry.get("at") for entry in
+             cluster.get("host_services", [])
+             if isinstance(entry, dict)}
+    if "10.64.0.10" in taken:
+        raise RuntimeError(
+            "toml-invalid: host_services at 10.64.0.10 already "
+            "taken by another service")
+    raw = cluster.get("addresses") or "10.64.0.0/10"
+    try:
+        network = ipaddress.ip_network(str(raw), strict=False)
+    except ValueError:
+        raise RuntimeError(
+            "toml-invalid: [cluster] addresses is not a CIDR") \
+            from None
+    if ipaddress.ip_address("10.64.0.10") in network:
+        return "10.64.0.10"
+    candidate = network.network_address + 10
+    if candidate not in network or str(candidate) in taken:
+        raise RuntimeError(
+            "toml-invalid: no free host service address in "
+            "[cluster] addresses")
+    return str(candidate)
 
 
 def apply_cluster_toml(cfg: Config, image: str, cwd=None,
@@ -1331,6 +1480,9 @@ def classify_cluster_up(output: str) -> str:
     """One-token reason for a failed ``virtax-install up``."""
     text = (output or "").lower()
     for needles, code in (
+            (("no worker has room", "no-room",
+              "pool has no room", "no worker"),
+             "no-worker-room"),
             (("machine create", "create machine",
               "creating machine", "machine-create"),
              "machine-create"),
@@ -1434,6 +1586,22 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         verdicts["image"] = ok
         out(line)
 
+        # Leaked proof assets from earlier failed runs hold
+        # worker room; sweep Branchbox-named assets before the
+        # converge so service-machine create and the legs do not
+        # die no-worker-room on
+        # machines nothing is using. Counts fold into the
+        # cluster line (terminal contract stays seven lines);
+        # a failed sweep fails the cluster verdict but the
+        # independent legs still run.
+        sweep_env = dict(env)
+        sweep_line, sweep_code, sweep_ok = run_leg(
+            "assets-sweep",
+            [sys.executable,
+             str(ROOT / "examples" / "cleanup_leaked_assets.py")],
+            "ASSETS-RESULT", cfg, sweep_env, runner, timeout=300)
+        removed = sum(int(value) for value in re.findall(
+            r"removed_\w+=(\d+)", sweep_line))
         # --- cluster converge ----------------------------------
         if ok:
             try:
@@ -1468,10 +1636,14 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
                     "reason=cluster:image-unverified")
             code, ok_up = 1, False
         line += (f" api={api_sources['api']} "
-                 f"key={api_sources['key']}")
+                 f"key={api_sources['key']} "
+                 f"assets_removed={removed} "
+                 f"assets_sweep="
+                 f"{'ok' if sweep_ok else 'failed'}")
         lines.append(line)
         exits["cluster-up"] = code
-        verdicts["cluster"] = ok_up
+        exits["assets-sweep"] = sweep_code
+        verdicts["cluster"] = ok_up and sweep_ok
         out(line)
 
         # --- live legs (independent; all attempted) ------------
