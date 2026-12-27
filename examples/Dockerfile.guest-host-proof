@@ -24,7 +24,7 @@ FROM python:3.12-slim
 # on PYTHONPATH explicitly, and the build check below imports
 # with -S (no site module) and asserts the vendor paths.
 RUN pip install --no-cache-dir --target /opt/branchbox/vendor \
-      "grpcio>=1.60,<2" "protobuf>=4.25,<7"
+      "grpcio==1.86.1" "protobuf==6.33.6"
 COPY examples/guest_host_live_slot.py /opt/branchbox/examples/guest_host_live_slot.py
 COPY src /opt/branchbox/src
 # Service-slot launcher at the image root. Neither the worker nor

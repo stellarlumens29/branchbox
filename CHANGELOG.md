@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Maximize round 3 (in-control categories): dependency security
+  floors (grpcio >=1.86.1 excludes CVE-2026-149818 ranges,
+  protobuf >=6.33.5 excludes CVE-2026-0994; checker-enforced),
+  exact CI pins in `requirements-ci.txt`, prepared workflows on
+  current action majors with a test -> build(+provenance
+  attestation, no pypi environment) -> publish split (publish job
+  downloads the attested artifact, never checks out/installs/
+  builds), deterministic CycloneDX SBOM
+  (`scripts/generate_sbom.py`), fixed SOURCE_DATE_EPOCH builds,
+  dashboard snapshot caps (branches/timeline/events/labels) +
+  SSE monotonic-seq guard + coerced /api/branches, bounded
+  host-config (1 MiB) and descriptor (64 MiB) reads, .gitattributes
+  LF/export-ignore. CI still prepared, NOT active on the remote;
+  guest/host + Postgres live still pending unclaimed; traction
+  still zero. 581 tests.
+
 - Supply chain: `scripts/check_supply_chain.py` offline checker
   (SHA pins, least-privilege permissions, persist-credentials,
   bounded pip/pyproject deps, dependabot cooldown/limits,
@@ -11,7 +27,7 @@
   the checker and `verify_dist.py`, publish job permissions made
   explicitly least-privilege; operator diag state file untracked;
   .gitignore/CODEOWNERS widened. CI still prepared, NOT active
-  on the remote. 570 tests.
+  on the remote. (570 tests at that point.)
 
 - `branchbox doctor [--json]`: offline judge self-check (python,
   package version, bundled virtax descriptor parse/pool, egress

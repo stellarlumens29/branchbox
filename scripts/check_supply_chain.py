@@ -97,12 +97,19 @@ def check_workflow(name: str, text: str) -> list:
         if banned in text:
             errors.append(f"{name}: banned construct {banned!r}")
     for match in PIP_INSTALL.finditer(text):
-        for token in re.findall(r'"([^"]+)"', match.group(1)):
+        args = match.group(1).strip()
+        if args == "-r requirements-ci.txt":
+            continue
+        for token in re.findall(r'"([^"]+)"', args):
             dep = DEP_BOUND.match(f'"{token}"')
-            if not dep or not _bounded(dep.group(2)):
+            if not dep or "==" not in dep.group(2):
                 errors.append(
-                    f"{name}: pip install not bounded both sides: "
-                    f"{token}")
+                    f"{name}: pip install not exact-pinned "
+                    f"(use -r requirements-ci.txt): {token}")
+        if '"' not in args:
+            errors.append(
+                f"{name}: pip install not exact-pinned "
+                f"(use -r requirements-ci.txt): {args}")
     jobs_section = text.split("\njobs:", 1)[-1]
     jobs = len(re.findall(r"^  \w[\w-]*:$", jobs_section, re.M))
     timeouts = jobs_section.count("timeout-minutes:")
@@ -111,28 +118,63 @@ def check_workflow(name: str, text: str) -> list:
     return errors
 
 
+def _job_section(text: str, job: str) -> str:
+    match = re.search(rf"^  {job}:\n(.*?)(?=^  \w[\w-]*:$|\Z)",
+                      text, re.M | re.S)
+    return match.group(1) if match else ""
+
+
 def check_publish_gate(text: str) -> list:
+    """test -> build(+attest) -> publish split: the pypi-environment
+    job never checks out, installs, or builds; the build job holds
+    id-token only for provenance attestation (no environment)."""
     errors = []
-    if not re.search(r"^  publish:\n(?:.*\n)*?\s+needs: test$",
-                     text, re.M):
-        errors.append("publish-pypi.yml: publish job not gated on test")
-    if text.count("id-token: write") != 1:
+    test = _job_section(text, "test")
+    build = _job_section(text, "build")
+    publish = _job_section(text, "publish")
+    if not test or not build or not publish:
+        errors.append("publish-pypi.yml: test/build/publish jobs required")
+        return errors
+    if "needs: test" not in build:
+        errors.append("publish-pypi.yml: build job not gated on test")
+    if "needs: build" not in publish:
+        errors.append("publish-pypi.yml: publish job not gated on build")
+    if "id-token:" in test or "environment:" in test:
+        errors.append("publish-pypi.yml: test job holds id-token/environment")
+    if "environment:" in build:
+        errors.append("publish-pypi.yml: build job holds an environment")
+    if build.count("id-token: write") != 1 \
+            or build.count("attestations: write") != 1:
         errors.append(
-            "publish-pypi.yml: id-token: write must appear exactly "
-            "once (publish job only)")
+            "publish-pypi.yml: build job must hold id-token + "
+            "attestations write exactly once (provenance only)")
+    if "attest-build-provenance@" not in build:
+        errors.append("publish-pypi.yml: no provenance attestation step")
+    if publish.count("id-token: write") != 1 \
+            or publish.count("environment: pypi") != 1:
+        errors.append(
+            "publish-pypi.yml: publish job must hold id-token: write "
+            "and environment: pypi exactly once")
     if text.count("environment: pypi") != 1:
         errors.append(
             "publish-pypi.yml: environment: pypi must appear once")
-    publish_at = text.find("\n  publish:")
-    if publish_at >= 0 and "id-token: write" in text[:publish_at]:
-        errors.append(
-            "publish-pypi.yml: id-token granted before publish job")
-    if "verify_dist.py" not in text:
-        errors.append(
-            "publish-pypi.yml: distributions not verified pre-publish")
-    if "check_supply_chain.py" not in text:
-        errors.append(
-            "publish-pypi.yml: supply-chain checker not run pre-publish")
+    for banned in ("actions/checkout@", "pip install", "python -m build",
+                   "setup-python@"):
+        if banned in publish:
+            errors.append(
+                f"publish-pypi.yml: publish job must not run {banned} "
+                "(download attested artifact only)")
+    if "download-artifact@" not in publish:
+        errors.append("publish-pypi.yml: publish job downloads no artifact")
+    if "upload-artifact@" not in build:
+        errors.append("publish-pypi.yml: build job uploads no artifact")
+    for needle, label in (("verify_dist.py", "distributions not verified"),
+                          ("check_supply_chain.py", "checker not run"),
+                          ("generate_sbom.py", "SBOM not generated"),
+                          ("SOURCE_DATE_EPOCH", "build not reproducible-"
+                           "timestamped")):
+        if needle not in text:
+            errors.append(f"publish-pypi.yml: {label} pre-publish")
     return errors
 
 
@@ -173,6 +215,41 @@ def check_pyproject(text: str) -> list:
                 errors.append(
                     f"pyproject.toml: {label} dep not bounded both "
                     f"sides: {token}")
+    # Known-vulnerable ranges must stay excluded by the floors:
+    # grpcio 1.84.0-1.84.4 / 1.85.0-1.85.4 / 1.86.0
+    # (CVE-2026-149818, fixed 1.86.1) and protobuf <6.33.5 in the
+    # 6.x line (CVE-2026-0994). A floor edit that re-admits them
+    # fails here, not in production.
+    for floor in ('"grpcio>=1.86.1,<2"', '"protobuf>=6.33.5,<7"',
+                  '"grpcio-tools>=1.86.1,<2"'):
+        if floor not in text:
+            errors.append(
+                f"pyproject.toml: security floor missing: {floor}")
+    return errors
+
+
+def check_requirements_ci(text: str) -> list:
+    errors = []
+    seen = {}
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        match = re.fullmatch(r"([A-Za-z0-9_.-]+)==([^\s;]+)", line)
+        if not match:
+            errors.append(
+                f"requirements-ci.txt: not exact-pinned: {line}")
+            continue
+        seen[match.group(1).lower()] = match.group(2)
+    for need in ("grpcio", "protobuf", "build"):
+        if need not in seen:
+            errors.append(f"requirements-ci.txt: missing pin {need}")
+    def _ver(value):
+        return tuple(int(n) for n in re.findall(r"\d+", value))
+    if "grpcio" in seen and _ver(seen["grpcio"]) < (1, 86, 1):
+        errors.append("requirements-ci.txt: grpcio pin below CVE floor")
+    if "protobuf" in seen and _ver(seen["protobuf"]) < (6, 33, 5):
+        errors.append("requirements-ci.txt: protobuf pin below CVE floor")
     return errors
 
 
@@ -233,6 +310,10 @@ def check(root: Path = ROOT) -> list:
             errors.append("ci.yml: supply-chain checker not run in CI")
         if "verify_dist.py" not in ci:
             errors.append("ci.yml: verify_dist.py not run on built dist")
+        if "generate_sbom.py" not in ci:
+            errors.append("ci.yml: SBOM not generated")
+        if "SOURCE_DATE_EPOCH" not in ci:
+            errors.append("ci.yml: build not reproducible-timestamped")
     if publish:
         errors += check_workflow(
             "docs/workflows/publish-pypi.yml", publish)
@@ -245,6 +326,10 @@ def check(root: Path = ROOT) -> list:
     dependabot = read(".github/dependabot.yml")
     if dependabot:
         errors += check_dependabot(dependabot)
+    requirements = read("requirements-ci.txt")
+    if requirements:
+        errors += check_requirements_ci(requirements)
+    read("scripts/generate_sbom.py")
     pyproject = read("pyproject.toml")
     if pyproject:
         errors += check_pyproject(pyproject)

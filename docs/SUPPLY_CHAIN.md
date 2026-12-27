@@ -7,10 +7,20 @@ push/PR CI workflow is **prepared, not active** (see Activation).
 
 ## In force on the remote now
 
-- **Bounded dependencies.** `pyproject.toml` bounds the build
-  backend (`setuptools>=68,<100`), runtime deps
-  (`grpcio>=1.60,<2`, `protobuf>=4.25,<7`) and the dev extra on
-  both sides; no unbounded install surface.
+- **Security floors on runtime deps.** `pyproject.toml` requires
+  `grpcio>=1.86.1,<2` and `protobuf>=6.33.5,<7` (dev extra
+  `grpcio-tools>=1.86.1,<2`; build backend `setuptools>=68,<100`).
+  The floors exclude known-vulnerable ranges: grpcio
+  1.84.0–1.84.4 / 1.85.0–1.85.4 / 1.86.0 (CVE-2026-149818,
+  AsyncIO server, fixed in 1.86.1) and protobuf 6.x below 6.33.5
+  (CVE-2026-0994). The checker below fails if a floor edit
+  re-admits them. Note the published 0.2.0 wheel still carries
+  the older bounds; the floors take effect on the next release.
+- **Exact CI pins.** `requirements-ci.txt` exact-pins the direct
+  CI/build deps (`grpcio==1.86.1`, `protobuf==6.33.6`,
+  `build==1.2.2`); prepared workflows and the guest/host proof
+  image install only from exact pins. This is version pinning,
+  not hash pinning (see Known gaps).
 - **Dependabot** (`.github/dependabot.yml`): `github-actions` and
   `pip`, weekly, grouped, max 5 open PRs per ecosystem, 7-day
   cooldown before a new release is proposed.
@@ -22,16 +32,20 @@ push/PR CI workflow is **prepared, not active** (see Activation).
   `credentials*.json`, `cluster.toml`, `.virtax-state/`,
   `branchbox-state*.json` and diag output; the checker below
   fails if any such file (or secret-shaped content) is tracked.
-  (One operator diag file that predated its ignore rule was
-  untracked when the checker first ran.)
 - **Distribution contract.** `scripts/verify_dist.py` verifies a
   locally built wheel/sdist before any publish: required contents,
   METADATA name/version vs `pyproject.toml`, every RECORD hash,
   no operator state/secrets, no escaping or link members.
+- **SBOM.** `scripts/generate_sbom.py` emits a deterministic
+  CycloneDX 1.5 inventory (declared runtime bounds, exact CI
+  pins, sha256 of the bundled descriptor and of any dist files
+  passed in). It is not a resolved transitive graph and not a
+  vulnerability scan; the file says so in its own metadata.
 - **Offline checker.** `scripts/check_supply_chain.py` (stdlib,
   no network) enforces all of the above plus the prepared-workflow
   contract below, and is itself regression-tested
-  (`tests/test_supply_chain.py`). A pass checks files, not GitHub.
+  (`tests/test_supply_chain.py`, `tests/test_maximize_round3.py`).
+  A pass checks files, not GitHub.
 
 ## Prepared, NOT active yet
 
@@ -41,26 +55,36 @@ what GitHub runs today: the automation push token has no
 `workflow` scope, so `.github/workflows/` on the remote still
 holds the older files (no push/PR unit CI; publish not gated on
 tests). The prepared copies are the source of truth and are ahead
-of the maintainer's local workflow files (they add the
-supply-chain checker and `verify_dist.py` steps); activate from
+of the maintainer's local workflow files; activate from
 `docs/workflows/`, not from a local checkout.
 
 Prepared contract, enforced by the checker:
 
 - every action pinned to a full 40-hex commit SHA with a version
-  comment (checkout v4.4.0, setup-python v5.6.0,
-  pypi-publish v1.14.1); Dependabot proposes pin bumps;
+  comment (checkout v7.0.1, setup-python v7.1.0,
+  upload-artifact v7.0.2, download-artifact v8.0.2,
+  attest-build-provenance v4.2.2, pypi-publish v1.14.1);
+  Dependabot proposes pin bumps. Pins were resolved from public
+  release records on 27 Dec 2026 and must be re-verified on the
+  first activated run (see Activation step 4);
 - `persist-credentials: false` on every checkout;
 - top-level `permissions: contents: read`; no `write-all`, no
   `pull_request_target`, no `secrets.` use, no pipe-to-shell;
-- every `pip install` bounded on both sides; per-job timeouts;
+- every `pip install` is `-r requirements-ci.txt` (exact pins);
+  per-job timeouts; builds set a fixed `SOURCE_DATE_EPOCH` so
+  archive timestamps are reproducible;
 - CI: unit matrix Python 3.10–3.13 + sdist/wheel job running
-  `verify_dist.py`; both jobs run the supply-chain checker;
-- publish: `publish` job `needs: test` (nothing publishes from a
-  red suite), only that job holds `id-token: write` (PyPI Trusted
-  Publishing, no stored PyPI token) and `environment: pypi`,
-  release tag must equal the package version, and
-  `verify_dist.py` runs on the built distributions pre-publish.
+  `verify_dist.py` and generating the SBOM; both jobs run the
+  supply-chain checker;
+- publish is split **test → build → publish**: the build job
+  (gated on tests, release tag must equal the package version)
+  builds, verifies, SBOMs and attests build provenance — it
+  holds `id-token: write` + `attestations: write` for the
+  attestation only and has no `pypi` environment, so it cannot
+  publish. The publish job holds the only `environment: pypi`
+  and does not check out, install, or build: it downloads the
+  attested artifact and uploads via Trusted Publishing (no
+  stored PyPI token).
 
 ## Activation (owner, one time, web UI)
 
@@ -76,23 +100,28 @@ Prepared contract, enforced by the checker:
    Trusted Publisher for `branchbox` names this repo, workflow
    `publish-pypi.yml`, environment `pypi`.
 4. Watch the first push/PR run under **Actions** and confirm both
-   jobs are green before claiming CI anywhere; optionally then
-   enable branch protection requiring the `ci` checks.
+   jobs are green before claiming CI anywhere — this is also the
+   first live verification of the new action pins and the
+   artifact hand-off; optionally then enable branch protection
+   requiring the `ci` checks.
 
 ## Known gaps (honest)
 
 - CI/publish hardening is inactive until the steps above are done;
   until then the gate is the local suite + checker + verify_dist.
-- No hash-pinned lockfile (`--require-hashes`): installs are
-  version-bounded, not hash-pinned, so a compromised in-range
-  release could still be picked up; Dependabot cooldown narrows
-  but does not close that window.
-- The publish job builds in the same job that holds
-  `id-token: write` (splitting build/publish needs an artifact
-  hand-off action pin we have not verified); the test gate,
-  tag check and `verify_dist.py` run before publish.
-- No build-provenance attestation step in the prepared workflow
-  yet; PyPI Trusted Publishing provenance from the existing
-  release path is separate from this.
+  This caps the supply-chain score no matter how good the
+  prepared files are.
+- No hash-pinned lockfile (`--require-hashes`): CI installs are
+  exact-version pinned for direct deps, but transitive deps
+  (e.g. typing-extensions via grpcio) and the build-isolation
+  setuptools download are still resolver-chosen within bounds,
+  and end-user installs resolve the pyproject ranges. A
+  compromised in-range release could still be picked up;
+  Dependabot cooldown narrows but does not close that window.
+- The proof image base (`python:3.12-slim`) is a mutable tag, not
+  a digest pin; its Python deps are exact-pinned.
+- protobuf is capped `<7`: 7.37.x is current upstream but the
+  bundled descriptor has not been verified against the 7.x
+  runtime here, so the cap stays until that check runs.
 - Single maintainer: CODEOWNERS routes review to one person, so
   it is a routing/audit aid, not a second pair of eyes.

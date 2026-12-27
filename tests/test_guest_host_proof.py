@@ -719,8 +719,8 @@ class WorkerInitDiagnosisTests(unittest.TestCase):
         self.assertIn(
             "ENV PYTHONPATH=/opt/branchbox/src:"
             "/opt/branchbox/vendor", dockerfile)
-        self.assertIn("grpcio>=1.60", dockerfile)
-        self.assertIn("protobuf>=4.25", dockerfile)
+        self.assertIn("grpcio==1.86.1", dockerfile)
+        self.assertIn("protobuf==6.33.6", dockerfile)
 
 
 class QueueCollectTimeoutTests(unittest.TestCase):

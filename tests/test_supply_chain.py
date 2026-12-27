@@ -42,12 +42,12 @@ class TestWorkflowMutations(unittest.TestCase):
 
     def test_tag_pin_rejected(self):
         bad = CI.replace(
-            "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
-            " # v4.4.0", "actions/checkout@v4", 1)
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+            " # v7.0.1", "actions/checkout@v7", 1)
         self.assertTrue(any("SHA-pinned" in e for e in self.errors(bad)))
 
     def test_sha_without_version_comment_rejected(self):
-        bad = CI.replace(" # v4.4.0", "", 1)
+        bad = CI.replace(" # v7.0.1", "", 1)
         self.assertTrue(any("SHA-pinned" in e for e in self.errors(bad)))
 
     def test_persist_credentials_rejected(self):
@@ -63,9 +63,10 @@ class TestWorkflowMutations(unittest.TestCase):
             self.assertTrue(self.errors(bad), needle)
 
     def test_unbounded_pip_install_rejected(self):
-        bad = CI.replace('"grpcio>=1.60,<2"', '"grpcio"', 1)
+        bad = CI.replace("-r requirements-ci.txt", '"grpcio"', 1)
         self.assertTrue(any("pip install" in e for e in self.errors(bad)))
-        bad = CI.replace('"build>=1.2,<2"', '"build>=1.2"', 1)
+        bad = CI.replace("-r requirements-ci.txt",
+                         '"build>=1.2,<2"', 1)
         self.assertTrue(any("pip install" in e for e in self.errors(bad)))
 
     def test_missing_timeout_rejected(self):
@@ -82,6 +83,9 @@ class TestPublishGate(unittest.TestCase):
         self.assertEqual(csc.check_publish_gate(PUBLISH), [])
 
     def test_ungated_publish_rejected(self):
+        bad = PUBLISH.replace("    needs: build\n", "", 1)
+        self.assertTrue(any("not gated" in e
+                            for e in csc.check_publish_gate(bad)))
         bad = PUBLISH.replace("    needs: test\n", "", 1)
         self.assertTrue(any("not gated" in e
                             for e in csc.check_publish_gate(bad)))
@@ -117,7 +121,7 @@ class TestDependabotAndPyproject(unittest.TestCase):
         text = (ROOT / "pyproject.toml").read_text()
         self.assertEqual(csc.check_pyproject(text), [])
         self.assertTrue(csc.check_pyproject(
-            text.replace('"protobuf>=4.25,<7"', '"protobuf>=4.25"')))
+            text.replace('"protobuf>=6.33.5,<7"', '"protobuf>=6.33.5"')))
         self.assertTrue(csc.check_pyproject(
             text.replace('"setuptools>=68,<100"', '"setuptools"')))
 

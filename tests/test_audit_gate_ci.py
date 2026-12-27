@@ -150,21 +150,20 @@ class CiSupplyChainTest(unittest.TestCase):
     def test_publish_gated_on_tests_and_bounds(self):
         publish = (ROOT / "docs" / "workflows"
                    / "publish-pypi.yml").read_text()
-        local = ROOT / ".github" / "workflows" / "publish-pypi.yml"
-        if local.exists() and "needs: test" in local.read_text():
-            # Prepared copy is the source of truth and may be
-            # ahead of local; local-only lines must not be lost.
-            missing = [ln for ln in local.read_text().splitlines()
-                       if ln.strip()
-                       and ln not in publish.splitlines()]
-            self.assertEqual(missing, [])
+        # Prepared copy is the source of truth and is ahead of any
+        # local .github copy (test/build/publish split); activation
+        # replaces the local file wholesale (docs/SUPPLY_CHAIN.md),
+        # so local-only lines are superseded, not preserved. The
+        # contract that must survive is asserted below + by
+        # scripts/check_supply_chain.py.
         self.assertIn("needs: test", publish)
+        self.assertIn("needs: build", publish)
         self.assertIn("python -m unittest discover", publish)
         self.assertIn("use-canonical-image: true", publish)
         self.assertNotIn("pip install --upgrade pip", publish)
         pyproject = (ROOT / "pyproject.toml").read_text()
-        for bound in ('"grpcio>=1.60,<2"', '"protobuf>=4.25,<7"',
-                      '"grpcio-tools>=1.60,<2"',
+        for bound in ('"grpcio>=1.86.1,<2"', '"protobuf>=6.33.5,<7"',
+                      '"grpcio-tools>=1.86.1,<2"',
                       '"setuptools>=68,<100"'):
             self.assertIn(bound, pyproject)
         self.assertTrue((ROOT / ".github" / "dependabot.yml").exists())

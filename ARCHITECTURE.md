@@ -93,7 +93,7 @@ interfaces (overloads deduped, property-style methods included) gives
   License 3, Machine Console/Moving, Inside Join/Tunnel/Call/
   Environment/Services now covered).
 - Tests: 129 at that recount; the suite has since grown to
-  **570 tests** (`PYTHONPATH=src python3 -m unittest discover
+  **581 tests** (`PYTHONPATH=src python3 -m unittest discover
   -s tests`, 4 skip without grpcio). No cluster/network/credentials
   needed for the suite.
 

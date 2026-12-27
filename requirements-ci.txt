@@ -1,0 +1,12 @@
+# Exact pins for CI / publish / proof-image installs (prepared
+# workflows install ONLY from this file). Direct deps only:
+# transitive deps (e.g. typing-extensions via grpcio) are still
+# resolved by pip -- this is exact-version pinning, NOT a
+# hash-pinned lockfile (no --require-hashes; see
+# docs/SUPPLY_CHAIN.md known gaps). Dependabot (pip, weekly,
+# 7-day cooldown) proposes bumps; a bump must keep the floors in
+# pyproject.toml (grpcio >=1.86.1 fixes CVE-2026-149818;
+# protobuf >=6.33.5 fixes CVE-2026-0994).
+grpcio==1.86.1
+protobuf==6.33.6
+build==1.2.2

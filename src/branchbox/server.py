@@ -48,6 +48,12 @@ MAX_STREAM_CLIENTS = 32
 # (or a port scan holding sockets open) grows threads without bound.
 # SSE clients are separately capped below this ceiling.
 MAX_CONNECTIONS = 64
+# Crafted/duck-typed snapshot caps: rendering and Prometheus
+# cardinality stay bounded no matter what a snapshot carries.
+MAX_SNAPSHOT_BRANCHES = 512
+MAX_SNAPSHOT_TIMELINE = 512
+MAX_SNAPSHOT_EVENTS = 512
+MAX_LABEL_CHARS = 256
 
 
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -123,7 +129,7 @@ def _host_only(host_header):
 
 def _label(value):
     cleaned = "".join(c if ord(c) >= 32 and ord(c) != 127 else " "
-                      for c in str(value))
+                      for c in str(value)[:MAX_LABEL_CHARS])
     return (cleaned.replace("\\", "\\\\").replace('"', '\\"')
             .replace("\n", " ").replace("\r", " "))
 
@@ -143,11 +149,11 @@ def _coerce(snapshot):
     if not isinstance(raw_branches, dict):
         raw_branches = {}
     branches = {}
-    for n, m in raw_branches.items():
+    for n, m in list(raw_branches.items())[:MAX_SNAPSHOT_BRANCHES]:
         m = m if isinstance(m, dict) else {}
         timeline = m.get("timeline")
         attest = m.get("attestation")
-        branches[str(n)] = {
+        branches[str(n)[:MAX_LABEL_CHARS]] = {
             "execs": 0, "input_bytes": 0, "output_bytes": 0,
             "wall_seconds": 0, "egress": "off", "state": "running",
             "verified": False, "ttl_left": None, "last_code": None,
@@ -156,14 +162,17 @@ def _coerce(snapshot):
             "parent": m.get("parent"), "network": m.get("network"),
             "age_seconds": _num(m.get("age_seconds")),
             "idle_seconds": _num(m.get("idle_seconds")),
-            "timeline": [s for s in timeline if isinstance(s, dict)]
+            "timeline": [s for s in timeline[:MAX_SNAPSHOT_TIMELINE]
+                         if isinstance(s, dict)]
             if isinstance(timeline, list) else [],
             "attestation": attest if isinstance(attest, dict) else
             {"timeline_digest": "0" * 64, "chain_verified": True,
              "steps": 0}}
         for key in ("egress", "state"):
-            if not isinstance(branches[str(n)].get(key), str):
-                branches[str(n)][key] = "off" if key == "egress" \
+            if not isinstance(
+                    branches[str(n)[:MAX_LABEL_CHARS]].get(key), str):
+                branches[str(n)[:MAX_LABEL_CHARS]][key] = \
+                    "off" if key == "egress" \
                     else "running"
     by_egress, by_state = {}, {}
     for m in branches.values():
@@ -171,7 +180,7 @@ def _coerce(snapshot):
         by_state[m["state"]] = by_state.get(m["state"], 0) + 1
     timeline_totals = snapshot.get("timeline")
     return {
-        "branch_count": len(branches), "execs": 0, "input_bytes": 0,
+        "branch_count": len(raw_branches), "execs": 0, "input_bytes": 0,
         "output_bytes": 0, "wall_seconds": 0,
         **{k: v for k, v in snapshot.items()
            if k not in ("branches", "by_egress", "by_state",
@@ -182,7 +191,7 @@ def _coerce(snapshot):
                               if m.get("verified")),
         "timeline": timeline_totals if isinstance(timeline_totals, dict)
         else {"committed": 0, "rolled_back": 0, "steps": 0},
-        "events": snapshot.get("events")
+        "events": snapshot.get("events")[:MAX_SNAPSHOT_EVENTS]
         if isinstance(snapshot.get("events"), list) else [],
         "event_seq": _int(snapshot.get("event_seq"))}
 
@@ -557,7 +566,20 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
                 if path == "/api/snapshot":
                     return self._json(200, snapshot, head=head)
                 if path == "/api/branches":
-                    return self._json(200, box.meter_summary(), head=head)
+                    summary = _coerce(box.meter_summary()
+                                      if hasattr(box, "meter_summary")
+                                      else snapshot)
+                    return self._json(200, {
+                        "branches": summary["branches"],
+                        "branch_count": summary["branch_count"],
+                        "execs": _num(summary.get("execs")),
+                        "input_bytes": _num(summary.get("input_bytes")),
+                        "output_bytes": _num(
+                            summary.get("output_bytes")),
+                        "wall_seconds": _num(
+                            summary.get("wall_seconds")),
+                        "note": "local metering only, not cluster "
+                                "billing"}, head=head)
                 if path == "/api/timeline":
                     steps = [{"branch": n, **s}
                              for n, m in sorted(snapshot["branches"].items(), key=lambda kv: str(kv[0]))
@@ -633,8 +655,11 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
                     events = (box.events(since=since, limit=200)
                               if hasattr(box, "events") else [])
                     for event in events:
+                        seq = _int(event.get("seq"), since)
+                        if seq <= since:
+                            continue  # crafted journal: never re-emit
                         emit(event)
-                        since = _int(event.get("seq"), since)
+                        since = seq
                     if once:
                         return
                     now = time.monotonic()

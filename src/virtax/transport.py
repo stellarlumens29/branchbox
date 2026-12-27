@@ -176,7 +176,12 @@ def _descriptor_pool(descriptor_path: str | Path | None):
     for cand in candidates:
         if cand and Path(cand).exists():
             pool = descriptor_pool.DescriptorPool()
-            fds = descriptor_pb2.FileDescriptorSet.FromString(Path(cand).read_bytes())
+            with open(cand, "rb") as handle:
+                blob = handle.read((64 << 20) + 1)
+            if len(blob) > (64 << 20):
+                raise fail("invalid", "descriptor-too-large",
+                           "descriptor set exceeds 64 MiB")
+            fds = descriptor_pb2.FileDescriptorSet.FromString(blob)
             for f in fds.file:
                 try:
                     pool.Add(f)

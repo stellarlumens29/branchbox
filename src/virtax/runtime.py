@@ -246,7 +246,11 @@ def host_service_runtime(*, args=None,
                    "a host service is started by its worker with "
                    "--listen=, --config= and --worker=")
     try:
-        config = json.loads(Path(config_path).read_text())
+        with open(config_path, "rb") as handle:
+            raw = handle.read((1 << 20) + 1)
+        if len(raw) > (1 << 20):
+            raise ValueError("config too large")
+        config = json.loads(raw)
     except (OSError, ValueError) as error:
         raise fail("invalid", "unreadable-config",
                    f"the config at {config_path} is not JSON that can "

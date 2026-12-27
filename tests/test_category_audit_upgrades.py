@@ -31,16 +31,11 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("NOT active yet", pending)
         self.assertIn("workflow", pending)
         ci = (ROOT / "docs" / "workflows" / "ci.yml").read_text()
-        local = ROOT / ".github" / "workflows" / "ci.yml"
-        if local.exists():
-            # docs/workflows/ is the source of truth and may be
-            # AHEAD of the local copy (checker/verify steps added
-            # there first; local workflow files cannot be pushed
-            # without workflow scope). What must never happen is
-            # local-only intent missing from the prepared copy.
-            missing = [ln for ln in local.read_text().splitlines()
-                       if ln.strip() and ln not in ci.splitlines()]
-            self.assertEqual(missing, [])
+        # docs/workflows/ is the source of truth and is AHEAD of
+        # any local .github copy (exact pins, SBOM, action majors);
+        # activation replaces local files wholesale, so superseded
+        # local lines are not preserved. Contract asserted below
+        # and by scripts/check_supply_chain.py.
         self.assertIn("pull_request:", ci)
         self.assertIn("branches: [main]", ci)
         for version in ("3.10", "3.11", "3.12", "3.13"):

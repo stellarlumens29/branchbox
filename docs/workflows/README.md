@@ -3,8 +3,12 @@
 `ci.yml` and `publish-pypi.yml` in this directory are the hardened
 workflow files, and are the source of truth for activation: they
 are ahead of the maintainer's local `.github/workflows/` copies
-(they add the supply-chain checker and `verify_dist.py` steps and
-explicit least-privilege publish permissions). Full contract,
+(exact-pinned installs from `requirements-ci.txt`, supply-chain
+checker + `verify_dist.py` + SBOM steps, current action majors,
+and a test → build(+provenance attestation) → publish split where
+the pypi-environment job never checks out or builds). Activation
+replaces the local files wholesale; superseded local lines are
+not preserved. Full contract,
 activation steps and known gaps: `docs/SUPPLY_CHAIN.md`. They are **not**
 the workflows GitHub is running: the push token available to the
 maintainer's automation has no `workflow` scope, so

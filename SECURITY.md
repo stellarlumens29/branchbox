@@ -33,7 +33,11 @@ already committed outside the sandbox, and upstream virtax findings
 
 ## Supported versions
 
-The latest published release on PyPI receives fixes. Egress and
+The latest published release on PyPI receives fixes. Dependency
+floors exclude known-vulnerable ranges (grpcio >=1.86.1 for
+CVE-2026-149818, protobuf >=6.33.5 for CVE-2026-0994; enforced by
+`scripts/check_supply_chain.py`) and take effect on the next
+release after 0.2.0. Egress and
 review-gate behaviour is fail-closed by design: when in doubt the
 code refuses (raw allow rules without deny catch-alls, unverified
 branches, truncated review snapshots) rather than widening access.
