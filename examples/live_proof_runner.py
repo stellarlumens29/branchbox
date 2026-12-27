@@ -12,9 +12,15 @@ those glue failures cost a live run that proved nothing.
 This runner is the whole recipe in one command, run inside the
 nested guest from the repo root:
 
-    VIRTAX_API=<cluster> VIRTAX_API_KEY=<key> \
-      BRANCHBOX_EBPF_CONFIRM=1 \
-      python3 examples/live_proof_runner.py
+    python3 examples/live_proof_runner.py
+
+No env ritual: VIRTAX_API / VIRTAX_API_KEY are auto-discovered
+(explicit env wins, then an env file, then cluster.toml plus
+the operator key the installer minted into
+``.virtax-state/api-key`` next to it) and only the *source* is
+ever printed, never a value. The eBPF leg attaches live by
+default on its disposable veth lane; a real operator interface
+still needs explicit BRANCHBOX_EBPF_CONFIRM=1.
 
 It, in order:
 
@@ -48,10 +54,13 @@ It, in order:
    crane, tmp copies migrated to persistent state).
 6. Runs guest/host, Postgres fork and eBPF legs, capturing each
    leg's full output to a 0600 log in state and printing only
-   its short result line. eBPF attaches live only with
-   ``BRANCHBOX_EBPF_CONFIRM=1`` (default-deny on a real
-   interface is an operator decision); without it the leg runs
-   ``--dry-run``, is labelled, and does NOT count as passed.
+   its short result line. eBPF attaches live by default on
+   the disposable veth lane (``BRANCHBOX_EBPF_CONFIRM=0`` or
+   ``--no-confirm-ebpf`` forces ``--dry-run``, labelled and
+   never counted); on a real operator interface
+   (``BRANCHBOX_EBPF_INTERFACE`` set) default-deny is an
+   operator decision, so live attach still needs explicit
+   ``BRANCHBOX_EBPF_CONFIRM=1`` / ``--confirm-ebpf``.
 
 Terminal contract: short lines only
 (REGISTRY-RESULT / PROOF-IMAGE-RESULT / CLUSTER-RESULT /
@@ -106,7 +115,8 @@ class Config:
     state: Path = field(default_factory=lambda: Path.home() /
                         ".local/share/branchbox-live-proof")
     cluster_toml: Path | None = None
-    ebpf_confirm: bool = False
+    ebpf_confirm: bool = True
+    ebpf_confirm_explicit: bool = False
     # Default eBPF lane is the self-contained veth proof:
     # external probes were unreachable inside the nested guest
     # (positive control failed, nothing proven). Setting
@@ -163,11 +173,25 @@ def config_from_env(env=None, argv=None) -> Config:
     parser.add_argument("--state", default=None)
     parser.add_argument("--cluster-toml", default=None)
     parser.add_argument("--confirm-ebpf", action="store_true")
+    parser.add_argument("--no-confirm-ebpf", action="store_true")
     args = parser.parse_args(argv)
     home = Path(env.get("HOME") or Path.home())
     state = Path(args.state or env.get("BRANCHBOX_PROOF_STATE")
                  or home / ".local/share/branchbox-live-proof")
     cluster = args.cluster_toml or env.get("BRANCHBOX_CLUSTER_TOML")
+    # eBPF confirm resolution: explicit flag/env wins; else
+    # the disposable veth lane attaches live by default (a
+    # forgotten env var once turned the whole run into a dry
+    # run that proved nothing), while a real operator
+    # interface stays dry until explicitly confirmed.
+    confirm_env = env.get("BRANCHBOX_EBPF_CONFIRM")
+    ebpf_veth = not env.get("BRANCHBOX_EBPF_INTERFACE")
+    if args.no_confirm_ebpf or confirm_env == "0":
+        ebpf_confirm, confirm_explicit = False, True
+    elif args.confirm_ebpf or confirm_env == "1":
+        ebpf_confirm, confirm_explicit = True, True
+    else:
+        ebpf_confirm, confirm_explicit = ebpf_veth, False
     cfg = Config(
         registry=args.registry or env.get(
             "BRANCHBOX_PROOF_REGISTRY") or DEFAULT_REGISTRY,
@@ -175,11 +199,11 @@ def config_from_env(env=None, argv=None) -> Config:
         or DEFAULT_TAG,
         state=state.expanduser(),
         cluster_toml=Path(cluster).expanduser() if cluster else None,
-        ebpf_confirm=bool(args.confirm_ebpf or
-                          env.get("BRANCHBOX_EBPF_CONFIRM") == "1"),
+        ebpf_confirm=ebpf_confirm,
+        ebpf_confirm_explicit=confirm_explicit,
         ebpf_interface=env.get("BRANCHBOX_EBPF_INTERFACE")
         or "bbveth0",
-        ebpf_veth=not env.get("BRANCHBOX_EBPF_INTERFACE"),
+        ebpf_veth=ebpf_veth,
         ebpf_allow=env.get("BRANCHBOX_EBPF_ALLOW") or "",
         ebpf_probe_allow=env.get("BRANCHBOX_EBPF_PROBE_ALLOW")
         or "",
@@ -188,6 +212,205 @@ def config_from_env(env=None, argv=None) -> Config:
     )
     validate_config(cfg)
     return cfg
+
+
+def classify_reason(error) -> str:
+    """One short classified token for a failure short line.
+
+    The old slugified-error reason truncated mid-path and hid
+    the actual cause (a registry that never answered, an
+    external in-memory registry, a missing crane all looked
+    alike). Errors raised with a ``token:`` prefix keep it;
+    known shapes map to a token; anything else is ``failed``
+    and the full text stays in the state log, not terminal.
+    """
+    text = str(error)
+    match = re.match(r"^([a-z][a-z0-9-]{2,40}):", text)
+    if match:
+        return match.group(1)
+    lowered = text.lower()
+    for token, needles in (
+            ("crane-not-found", ("crane not found",)),
+            ("external-registry", ("external registry",)),
+            ("registry-not-answering",
+             ("did not answer", "not answering")),
+            ("address-in-use", ("address already in use",)),
+            ("permission-denied", ("permission denied",)),
+            ("cluster-toml-not-found",
+             ("cluster.toml not found",)),
+            ("toml-invalid", ("toml", "expected", "invalid")),
+            ("not-found", ("not found", "no such file"))):
+        if any(needle in lowered for needle in needles):
+            return token
+    return "failed"
+
+
+def find_cluster_toml(cfg: Config, cwd=None, home=None):
+    """Locate cluster.toml beyond ./ and ~/ only.
+
+    The nested guest keeps it wherever virtax-install was run
+    from -- repo root, home, or one level under home -- and a
+    runner that only checked two paths reported not-found
+    while the file (and its .virtax-state/api-key) sat one
+    directory away. Bounded, deterministic, first hit wins;
+    explicit config always wins.
+    """
+    if cfg.cluster_toml is not None:
+        return cfg.cluster_toml if cfg.cluster_toml.is_file() \
+            else None
+    cwd = Path.cwd() if cwd is None else Path(cwd)
+    home = Path.home() if home is None else Path(home)
+    candidates = [cwd / "cluster.toml", ROOT / "cluster.toml",
+                  home / "cluster.toml",
+                  cwd.parent / "cluster.toml"]
+    try:
+        candidates += sorted(home.glob("*/cluster.toml"))
+    except OSError:
+        pass
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+_ENV_FILE_KEYS = ("VIRTAX_API", "VIRTAX_API_KEY")
+
+
+def _parse_env_file(path: Path) -> dict:
+    """Parse KEY=VALUE lines without executing the file."""
+    found = {}
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        match = re.match(r"^([A-Z_][A-Z0-9_]*)=(.*)$", line)
+        if not match or match.group(1) not in _ENV_FILE_KEYS:
+            continue
+        value = match.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] \
+                and value[0] in "\"'":
+            value = value[1:-1]
+        if value and not any(ch.isspace() for ch in value):
+            found[match.group(1)] = value
+    return found
+
+
+def _api_from_cluster_toml(path: Path):
+    """API address from cluster.toml, or None.
+
+    Order: [cluster.api] hostname (https ingress name), a
+    control node's api_listen, control listen/at, [cluster]
+    at, then the ssh host -- control API port 7400 unless
+    api_listen says otherwise. Values are validated as plain
+    host[:port] / https names; nothing is printed by callers
+    except the source label.
+    """
+    if tomllib is None:
+        return None
+    try:
+        parsed = tomllib.loads(path.read_text(errors="replace"))
+    except Exception:  # noqa: BLE001 - discovery is best-effort
+        return None
+    cluster = parsed.get("cluster") or {}
+    hostname = (cluster.get("api") or {}).get("hostname")
+    if isinstance(hostname, str) and re.fullmatch(
+            r"[A-Za-z0-9.-]+(?::[0-9]{1,5})?", hostname):
+        return f"https://{hostname}"
+    controls = parsed.get("control") or []
+    control = controls[0] if controls and \
+        isinstance(controls[0], dict) else {}
+    for value in (control.get("api_listen"),):
+        if isinstance(value, str) and re.fullmatch(
+                r"[A-Za-z0-9._-]+:[0-9]{1,5}", value):
+            return value
+    hosts = [control.get("listen"), control.get("at"),
+             cluster.get("at"), cluster.get("listen")]
+    ssh = cluster.get("ssh") or control.get("ssh")
+    if isinstance(ssh, str) and "@" in ssh:
+        hosts.append(ssh.rsplit("@", 1)[1])
+    for host in hosts:
+        if not isinstance(host, str):
+            continue
+        host = host.strip()
+        if ":" in host:  # listen may carry a port already
+            name, _, port = host.rpartition(":")
+            if port.isdigit() and name not in ("", "0.0.0.0"):
+                if re.fullmatch(r"[A-Za-z0-9._-]+", name):
+                    return host
+            host = name
+        if host and host != "0.0.0.0" and re.fullmatch(
+                r"[A-Za-z0-9._-]+", host):
+            return f"{host}:7400"
+    return None
+
+
+def discover_virtax_env(cfg: Config, env, cwd=None, home=None):
+    """Fill missing VIRTAX_API / VIRTAX_API_KEY by discovery.
+
+    Explicit env wins. Then an env file (BRANCHBOX_PROOF_ENV,
+    ./.bug-hunt.env -- the bug-hunt convention -- ./.branchbox.env, ~/.branchbox.env, $STATE/env). Then cluster.toml for
+    the address and ``.virtax-state/api-key`` next to it (the
+    operator key virtax-install mints) for the key. Returns
+    (env, sources) where sources labels each value's origin
+    for the short line; values themselves are never printed,
+    logged, or copied into state.
+    """
+    env = dict(env)
+    cwd = Path.cwd() if cwd is None else Path(cwd)
+    home = Path.home() if home is None else Path(home)
+    sources = {
+        "api": "env" if env.get("VIRTAX_API") else "missing",
+        "key": "env" if env.get("VIRTAX_API_KEY") else "missing",
+    }
+    if sources["api"] != "missing" and sources["key"] != "missing":
+        return env, sources
+    env_files = []
+    if env.get("BRANCHBOX_PROOF_ENV"):
+        env_files.append(Path(env["BRANCHBOX_PROOF_ENV"])
+                         .expanduser())
+    env_files += [cwd / ".bug-hunt.env", cwd / ".branchbox.env",
+                  home / ".branchbox.env", cfg.state / "env"]
+    for env_file in env_files:
+        if not env_file.is_file():
+            continue
+        found = _parse_env_file(env_file)
+        for key, label in (("VIRTAX_API", "api"),
+                           ("VIRTAX_API_KEY", "key")):
+            if sources[label] == "missing" and found.get(key):
+                env[key] = found[key]
+                sources[label] = "env-file"
+        if sources["api"] != "missing" and \
+                sources["key"] != "missing":
+            return env, sources
+    toml_path = find_cluster_toml(cfg, cwd=cwd, home=home)
+    if sources["api"] == "missing" and toml_path is not None:
+        api = _api_from_cluster_toml(toml_path)
+        if api:
+            env["VIRTAX_API"] = api
+            sources["api"] = "cluster-toml"
+    if sources["key"] == "missing":
+        key_paths = []
+        if toml_path is not None:
+            key_paths.append(toml_path.parent /
+                             ".virtax-state" / "api-key")
+        key_paths += [cwd / ".virtax-state" / "api-key",
+                      home / ".virtax-state" / "api-key"]
+        for key_path in key_paths:
+            try:
+                value = key_path.read_text(
+                    errors="replace").strip().splitlines()
+            except OSError:
+                continue
+            if value and value[0].strip() and not any(
+                    ch.isspace() for ch in value[0].strip()):
+                env["VIRTAX_API_KEY"] = value[0].strip()
+                sources["key"] = "virtax-state"
+                break
+    return env, sources
 
 
 def ensure_state(cfg: Config) -> None:
@@ -241,11 +464,12 @@ def resolve_binary(name: str, cfg: Config, env=None,
                 if check.returncode != 0:
                     installed.unlink(missing_ok=True)
                     raise RuntimeError(
-                        "crane copy failed `crane version`; "
-                        f"place a working crane at {dest}")
+                        "crane-broken: copy failed "
+                        "`crane version`; place a working "
+                        f"crane at {dest}")
             return installed
     raise RuntimeError(
-        f"{name} not found; place it at {dest} (persistent, "
+        f"{name}-not-found: place it at {dest} (persistent, "
         "not /tmp) and re-run")
 
 
@@ -305,9 +529,9 @@ def ensure_registry(cfg: Config, crane: Path, opener=None,
         if pid and pid_checker(pid, cfg):
             return "reused"
         raise RuntimeError(
-            "external registry already serving on the reference "
-            "but not the persistent crane --disk daemon; stop "
-            "it and re-run")
+            "external-registry: already serving on the "
+            "reference but not the persistent crane --disk "
+            "daemon; stop it and re-run")
     port = cfg.registry.rsplit(":", 1)[1] \
         if ":" in cfg.registry else "5000"
     log = open(cfg.state / "logs" / "registry.log", "ab")
@@ -331,9 +555,29 @@ def ensure_registry(cfg: Config, crane: Path, opener=None,
         if proc.poll() is not None:
             break
         sleep(0.5)
+    if proc.poll() is not None:
+        # Name why the daemon died from its own log tail --
+        # address-in-use (a stale registry on the port) and
+        # permission-denied need different operator fixes and
+        # a bare "failed" once hid both for a whole run.
+        try:
+            tail = (cfg.state / "logs" / "registry.log") \
+                .read_bytes()[-4096:].decode(errors="replace") \
+                .lower()
+        except OSError:
+            tail = ""
+        kind = ("address-in-use"
+                if "address already in use" in tail else
+                "permission-denied"
+                if "permission denied" in tail else "exited")
+        raise RuntimeError(
+            f"registry-{kind}: crane registry exited "
+            f"{proc.poll()}; see "
+            f"{cfg.state}/logs/registry.log")
     raise RuntimeError(
-        "registry did not answer /v2/ on the cluster-facing "
-        f"reference; see {cfg.state}/logs/registry.log")
+        "registry-not-answering: no /v2/ 200 on the "
+        "cluster-facing reference; see "
+        f"{cfg.state}/logs/registry.log")
 
 
 _SERVICE_BLOCKS = (
@@ -410,17 +654,12 @@ command = ["/branchbox-service", "host"]
     return rendered
 
 
-def apply_cluster_toml(cfg: Config) -> Path:
-    path = cfg.cluster_toml
+def apply_cluster_toml(cfg: Config, cwd=None, home=None) -> Path:
+    path = find_cluster_toml(cfg, cwd=cwd, home=home)
     if path is None:
-        for candidate in (Path.cwd() / "cluster.toml",
-                          Path.home() / "cluster.toml"):
-            if candidate.is_file():
-                path = candidate
-                break
-    if path is None or not path.is_file():
         raise RuntimeError(
-            "cluster.toml not found; set BRANCHBOX_CLUSTER_TOML")
+            "cluster-toml-not-found: set "
+            "BRANCHBOX_CLUSTER_TOML")
     original = path.read_text()
     rendered = render_cluster_toml(original, cfg.image)
     if rendered != original:
@@ -479,9 +718,15 @@ def run_leg(name: str, argv, prefix: str, cfg: Config,
 
 def run_all(cfg: Config, env=None, runner=subprocess.run,
             opener=None, popen=subprocess.Popen,
-            which=shutil.which, out=print) -> int:
+            which=shutil.which, out=print, cwd=None,
+            home=None) -> int:
     env = dict(os.environ if env is None else env)
     ensure_state(cfg)
+    # Auto-discover API address/key (env file, cluster.toml,
+    # .virtax-state/api-key) so a fresh terminal with no env
+    # ritual still runs the live legs; only sources print.
+    env, api_sources = discover_virtax_env(
+        cfg, env, cwd=cwd, home=home)
     lock = cfg.state / "run.lock"
     try:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
@@ -513,9 +758,8 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
             verdicts["registry"] = True
         except Exception as error:  # noqa: BLE001 - classified
             line = ("REGISTRY-RESULT state=failed "
-                    f"ref={cfg.registry} reason=registry:"
-                    + re.sub(r"[^a-z0-9:._-]+", "-",
-                             str(error).lower())[:80])
+                    f"ref={cfg.registry} "
+                    f"reason={classify_reason(error)}")
             verdicts["registry"] = False
         lines.append(line)
         out(line)
@@ -543,7 +787,7 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         # --- cluster converge ----------------------------------
         if ok:
             try:
-                toml_path = apply_cluster_toml(cfg)
+                toml_path = apply_cluster_toml(cfg, cwd=cwd, home=home)
                 install = resolve_binary(
                     "virtax-install", cfg, env, which, runner)
                 line, code, ok_up = run_leg(
@@ -553,14 +797,14 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
                     cwd=str(toml_path.parent))
             except Exception as error:  # noqa: BLE001
                 line = ("CLUSTER-RESULT up=failed exit=1 "
-                        "reason=cluster:"
-                        + re.sub(r"[^a-z0-9:._-]+", "-",
-                                 str(error).lower())[:80])
+                        f"reason={classify_reason(error)}")
                 code, ok_up = 1, False
         else:
             line = ("CLUSTER-RESULT up=skipped exit=1 "
                     "reason=cluster:image-unverified")
             code, ok_up = 1, False
+        line += (f" api={api_sources['api']} "
+                 f"key={api_sources['key']}")
         lines.append(line)
         exits["cluster-up"] = code
         verdicts["cluster"] = ok_up
@@ -593,7 +837,11 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         for allow in cfg.ebpf_allow.split(","):
             if allow.strip():
                 ebpf_argv += ["--allow", allow.strip()]
-        if cfg.ebpf_confirm:
+        # Live attach: veth lane by default; a real interface
+        # only on explicit confirm, however cfg was built.
+        ebpf_live = cfg.ebpf_confirm and (
+            cfg.ebpf_veth or cfg.ebpf_confirm_explicit)
+        if ebpf_live:
             if cfg.ebpf_probe_allow:
                 ebpf_argv += ["--probe-allow",
                               cfg.ebpf_probe_allow]
@@ -611,7 +859,7 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
             line, code, ok_leg = run_leg(
                 name, argv, prefix, cfg, leg_env, runner,
                 timeout=timeout)
-            if name == "ebpf-load" and not cfg.ebpf_confirm:
+            if name == "ebpf-load" and not ebpf_live:
                 ok_leg = False  # dry-run never counts as live
             lines.append(line)
             exits[name] = code

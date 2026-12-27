@@ -19,22 +19,36 @@ the repo, tested.
 ## Run (inside the nested guest, repo root)
 
 ```sh
-VIRTAX_API=<cluster> VIRTAX_API_KEY=<key> \
-  BRANCHBOX_EBPF_CONFIRM=1 \
-  python3 examples/live_proof_runner.py
+python3 examples/live_proof_runner.py
 echo "exit=$?"
 ```
 
-`BRANCHBOX_EBPF_CONFIRM=1` is the operator decision to attach
-the default-deny classifier live. By default the eBPF leg is
-the self-contained veth proof (`--setup-veth`: disposable
-veth + peer netns listener, probes reachable by construction;
-external probes were unreachable inside the nested guest and
-the positive control failed, proving nothing). Setting
+No env ritual. `VIRTAX_API` / `VIRTAX_API_KEY` are
+auto-discovered: explicit env wins, then an env file
+(`BRANCHBOX_PROOF_ENV`, `./.bug-hunt.env`, `./.branchbox.env`,
+`~/.branchbox.env`, `$STATE/env`; parsed, never executed),
+then `cluster.toml` for the address (`[cluster.api]` hostname,
+else control `api_listen`/`listen`/`at`, else `[cluster] at`,
+port 7400) and the operator key virtax-install minted into
+`.virtax-state/api-key` next to it. Only the source prints
+(`CLUSTER-RESULT ... api=cluster-toml key=virtax-state`),
+never a value; discovered secrets are not copied into state.
+`cluster.toml` itself is found at `BRANCHBOX_CLUSTER_TOML` /
+`--cluster-toml`, else `./`, repo root, `~/`, parent, or one
+level under `~/`.
+
+The eBPF leg attaches live by default on the self-contained
+veth proof (`--setup-veth`: disposable veth + peer netns
+listener, probes reachable by construction; external probes
+were unreachable inside the nested guest and the positive
+control failed, proving nothing) — a forgotten confirm env
+once turned a whole run into a dry run. `BRANCHBOX_EBPF_CONFIRM=0`
+or `--no-confirm-ebpf` forces `--dry-run` (labelled, whole run
+exits 1, never counts as host loading). Setting
 `BRANCHBOX_EBPF_INTERFACE` switches to an operator interface
-with external probes (knobs below). Without it the eBPF leg runs `--dry-run`, is
-labelled `dry_run=true`, and the whole run exits 1 — a dry run
-never counts as host loading.
+with external probes, where default-deny is an operator
+decision: live attach there still needs explicit
+`BRANCHBOX_EBPF_CONFIRM=1` / `--confirm-ebpf`.
 
 ## What it does, in order
 
@@ -61,7 +75,12 @@ never counts as host loading.
    pidfile process is not this crane `--disk` daemon) is
    refused, not reused: the old hand-started in-memory
    registry answered `/v2/` exactly like a persistent one
-   until reboot ate every tag. Stop it and re-run.
+   until reboot ate every tag. Stop it and re-run. Failures
+   carry one classified `reason=` token
+   (`crane-not-found`, `external-registry`,
+   `registry-address-in-use`, `registry-permission-denied`,
+   `registry-not-answering`, ...) instead of a truncated
+   slugified error; the full text stays in the state log.
 4. **Proof image**: `examples/push_proof_image.sh
    <registry>/branchbox-proof:8` (tag override
    `BRANCHBOX_PROOF_TAG` / `--tag`, never `latest`) — auto-
@@ -85,8 +104,8 @@ never counts as host loading.
    to `$STATE/cluster.toml.bak`, result tomllib-validated
    before an atomic replace; malformed input is left
    untouched). Path: `BRANCHBOX_CLUSTER_TOML` /
-   `--cluster-toml`, else `./cluster.toml`, else
-   `~/cluster.toml`. Then `virtax-install up <cluster.toml>`
+   `--cluster-toml`, else the discovery order above. Then
+   `virtax-install up <cluster.toml>`
    converges the cluster (binary resolved/migrated to
    persistent state exactly like crane).
 6. **Live legs**, each attempted even if another fails:
@@ -104,7 +123,7 @@ secrets:
 ```
 REGISTRY-RESULT state=started ref=10.0.2.15:5000 disk=persistent crane=persistent
 PROOF-IMAGE-RESULT image=10.0.2.15:5000/branchbox-proof:8 manifest=ok digest=sha256:... blobs=N tags=ok
-CLUSTER-RESULT up=ok exit=0
+CLUSTER-RESULT up=ok exit=0 api=cluster-toml key=virtax-state
 BRANCHBOX-PROOF-RESULT passed=true failed=none ... cleanup=true
 POSTGRES-FORK-RESULT passed=true failed=none lsn=... cleanup=true
 EBPF-LOAD-RESULT passed=true dry_run=false failed=none sha256=... cleanup=true
@@ -128,9 +147,10 @@ reclaimed).
 | `BRANCHBOX_PROOF_STATE` | `~/.local/share/branchbox-live-proof` | persistent state (never /tmp) |
 | `BRANCHBOX_PROOF_REGISTRY` | `10.0.2.15:5000` | exact cluster-facing registry reference |
 | `BRANCHBOX_PROOF_TAG` | `8` | proof image tag (bump per rebuild) |
-| `BRANCHBOX_CLUSTER_TOML` | `./cluster.toml`, else `~/cluster.toml` | cluster file to converge |
+| `BRANCHBOX_CLUSTER_TOML` | discovered (see above) | cluster file to converge |
+| `BRANCHBOX_PROOF_ENV` | `./.bug-hunt.env` etc. | env file for API address/key discovery |
 | `BRANCHBOX_CRANE_BIN` / `BRANCHBOX_VIRTAX_INSTALL_BIN` | resolved, then migrated | explicit binary paths |
-| `BRANCHBOX_EBPF_CONFIRM` | unset (dry-run) | `1` attaches live |
+| `BRANCHBOX_EBPF_CONFIRM` | unset = live on veth, dry on real iface | `1` confirms, `0` forces dry-run |
 | `BRANCHBOX_EBPF_INTERFACE` | unset = veth `bbveth0` | set = operator interface, external probes |
 | `BRANCHBOX_EBPF_ALLOW` | veth peer/32:18080 | comma list of `cidr:port[:proto]` |
 | `BRANCHBOX_EBPF_PROBE_ALLOW` / `_DENY` | veth peer 18080 / 18081 | IP-literal probes, positive-controlled |

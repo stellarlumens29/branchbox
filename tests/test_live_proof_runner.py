@@ -297,7 +297,8 @@ class RunAllTests(unittest.TestCase):
             cfg, env={"VIRTAX_API_KEY": "secret-value"},
             runner=fake_runner,
             opener=lambda url, timeout: _Healthy(),
-                which=lambda name: None, out=lines.append)
+                which=lambda name: None, out=lines.append,
+                cwd=pathlib.Path(tmp), home=pathlib.Path(tmp))
         finally:
             runner_mod._pid_is_registry = original
         return cfg, code, lines, seen
@@ -392,3 +393,103 @@ class LiveFailureRegressionTests(unittest.TestCase):
             env={"HOME": "/home/x",
                  "BRANCHBOX_EBPF_INTERFACE": "eth0"}, argv=[])
         self.assertFalse(cfg2.ebpf_veth)
+
+
+class DiscoveryAndReasonTests(unittest.TestCase):
+    """Fresh-terminal failures: no VIRTAX_API env ritual,
+    opaque registry reason, eBPF forgotten-confirm dry run."""
+
+    def test_discover_from_cluster_toml_and_virtax_state(self):
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            root = pathlib.Path(tmp)
+            (root / "cluster.toml").write_text(
+                '[cluster]\nat = "10.0.2.15"\n'
+                'ssh = "ubuntu@10.0.2.15"\n')
+            state = root / ".virtax-state"
+            state.mkdir()
+            (state / "api-key").write_text("discovered-key\n")
+            env, sources = runner_mod.discover_virtax_env(
+                cfg, {}, cwd=root, home=root)
+            self.assertEqual(env["VIRTAX_API"], "10.0.2.15:7400")
+            self.assertEqual(env["VIRTAX_API_KEY"],
+                             "discovered-key")
+            self.assertEqual(sources, {"api": "cluster-toml",
+                                       "key": "virtax-state"})
+
+    def test_discover_api_hostname_and_env_file_wins(self):
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            root = pathlib.Path(tmp)
+            (root / ".bug-hunt.env").write_text(
+                "export VIRTAX_API=192.0.2.10:7400\n"
+                "VIRTAX_API_KEY='file-key'\n"
+                "EVIL=$(touch pwned)\n")
+            (root / "cluster.toml").write_text(
+                '[cluster.api]\nhostname = "api.example.com"\n')
+            env, sources = runner_mod.discover_virtax_env(
+                cfg, {}, cwd=root, home=root)
+            self.assertEqual(env["VIRTAX_API"], "192.0.2.10:7400")
+            self.assertEqual(sources["api"], "env-file")
+            self.assertNotIn("EVIL", env)
+            # Explicit env beats every discovered source.
+            env, sources = runner_mod.discover_virtax_env(
+                cfg, {"VIRTAX_API": "explicit:7400",
+                      "VIRTAX_API_KEY": "explicit-key"},
+                cwd=root, home=root)
+            self.assertEqual(env["VIRTAX_API"], "explicit:7400")
+            self.assertEqual(sources, {"api": "env", "key": "env"})
+
+    def test_ebpf_confirm_defaults_veth_live_iface_dry(self):
+        veth = runner_mod.config_from_env(
+            env={"HOME": "/home/x"}, argv=[])
+        self.assertTrue(veth.ebpf_confirm)  # not dry by default
+        iface = runner_mod.config_from_env(
+            env={"HOME": "/home/x",
+                 "BRANCHBOX_EBPF_INTERFACE": "eth0"}, argv=[])
+        self.assertFalse(iface.ebpf_confirm)
+        opted_out = runner_mod.config_from_env(
+            env={"HOME": "/home/x",
+                 "BRANCHBOX_EBPF_CONFIRM": "0"}, argv=[])
+        self.assertFalse(opted_out.ebpf_confirm)
+        confirmed = runner_mod.config_from_env(
+            env={"HOME": "/home/x",
+                 "BRANCHBOX_EBPF_INTERFACE": "eth0",
+                 "BRANCHBOX_EBPF_CONFIRM": "1"}, argv=[])
+        self.assertTrue(confirmed.ebpf_confirm)
+        self.assertTrue(confirmed.ebpf_confirm_explicit)
+
+    def test_registry_failure_reason_classified(self):
+        self.assertEqual(
+            runner_mod.classify_reason(RuntimeError(
+                "external-registry: already serving")),
+            "external-registry")
+        self.assertEqual(
+            runner_mod.classify_reason(RuntimeError(
+                "crane-not-found: place it at /x/bin/crane")),
+            "crane-not-found")
+        with tempfile.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = cfg_in(tmp)
+            (cfg.state / "logs" / "registry.log").write_text(
+                "listen tcp 0.0.0.0:5000: bind: address "
+                "already in use\n")
+
+            class DeadProc:
+                pid = 4243
+
+                def poll(self):
+                    return 1
+
+            with self.assertRaises(RuntimeError) as caught:
+                runner_mod.ensure_registry(
+                    cfg, cfg.state / "bin" / "crane",
+                    opener=lambda url, timeout: (_ for _ in ())
+                    .throw(OSError("down")),
+                    popen=lambda *a, **kw: DeadProc(),
+                    sleep=lambda s: None, wait_seconds=1)
+            self.assertEqual(
+                runner_mod.classify_reason(caught.exception),
+                "registry-address-in-use")
