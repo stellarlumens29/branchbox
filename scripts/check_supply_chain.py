@@ -240,7 +240,13 @@ def check_requirements_ci(text: str) -> list:
             errors.append(
                 f"requirements-ci.txt: not exact-pinned: {line}")
             continue
-        seen[match.group(1).lower()] = match.group(2)
+        name = match.group(1).lower()
+        if name in seen:
+            # A duplicate pin hides the earlier one from every
+            # floor check below (last wins in pip too, silently).
+            errors.append(
+                f"requirements-ci.txt: duplicate pin {name}")
+        seen[name] = match.group(2)
     for need in ("grpcio", "protobuf", "build"):
         if need not in seen:
             errors.append(f"requirements-ci.txt: missing pin {need}")
@@ -279,11 +285,18 @@ def check_tracked(root: Path, files=None) -> list:
             continue
         path = root / rel
         try:
-            data = path.read_bytes()
+            with path.open("rb") as handle:
+                data = handle.read((4 << 20) + 1)
         except OSError:
             continue
-        if b"\x00" in data[:8192]:
-            continue  # binary (descriptor.bin); name checks above apply
+        if len(data) > (4 << 20):
+            errors.append(f"tracked file too large to scan: {rel}")
+            continue
+        # No binary skip: a NUL byte in the first chunk must not
+        # exempt a file from the secret-shape scan. The bundled
+        # descriptor is the one known binary; name checks apply.
+        if rel == "src/virtax/descriptor.bin":
+            continue
         text = data.decode("utf-8", "replace")
         for shape in SECRET_SHAPES:
             if shape.search(text):

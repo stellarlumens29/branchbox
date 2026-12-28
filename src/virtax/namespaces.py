@@ -45,7 +45,7 @@ def _gateway_key(k):
             or "key" not in k:
         raise ValueError(f"bad gateway key entry: {k!r}")
     wire = {"key": bounded_str(k["key"], "ssh key", max_len=16384),
-            "users": str_list(k.get("users") or [], "users",
+            "users": str_list([] if k.get("users") is None else k.get("users"), "users",
                               max_items=256, max_len=128)}
     if k.get("name") is not None:
         wire["name"] = bounded_str(k["name"], "key name")
@@ -57,7 +57,7 @@ class Ranges:
         self._t = t
 
     def get(self, range):
-        return PublicRange.from_wire(self._t.unary("Range", "Get", {"range": range}))
+        return PublicRange.from_wire(self._t.unary("Range", "Get", {"range": bounded_str(range, "range")}))
 
     def list(self):
         ans = self._t.unary("Range", "List", {})
@@ -106,10 +106,13 @@ class Ports:
         # allocate(to=...) with no from_: require explicit blocks
         # (applied first, so a failure leaves it unpublished), or
         # an existing restriction read back from the cluster.
+        validated_to = target_in(to) if to is not None else None
         if from_ is not None:
             # Applied even without to=: from_ alone is a restriction
             # change, never silently ignored while an existing
-            # publish stays open to everyone.
+            # publish stays open to everyone. Target validated
+            # first: a bad target must not leave a changed
+            # restriction behind a failed publish.
             self.allow(port, from_)
         if to is not None:
             if from_ is None and not self.get(port).from_:
@@ -120,7 +123,7 @@ class Ports:
                     "allow() first")
         req = {"port": ref(port)}
         if to is not None:
-            req["to"] = target_in(to)
+            req["to"] = validated_to
         return PublicPort.from_wire(self._t.unary("Port", "Point", req))
 
     def allow(self, port, from_=None):
@@ -171,6 +174,7 @@ class Gateways:
             "gateway": ref(gateway), **describing(name, labels, tags)}))
 
     def point(self, gateway, to=None, from_=None):
+        validated_to = ref(to) if to is not None else None
         if from_ is not None:
             self.allow(gateway, from_)
         if to is not None:
@@ -182,7 +186,7 @@ class Gateways:
                     "allow() first")
         req = {"gateway": ref(gateway)}
         if to is not None:
-            req["to"] = ref(to)
+            req["to"] = validated_to
         return SshGateway.from_wire(self._t.unary("Gateway", "Point", req))
 
     def allow(self, gateway, from_=None):
@@ -198,7 +202,7 @@ class Gateways:
         return SshKey.from_wire(self._t.unary("Gateway", "Authorize", {
             "gateway": ref(gateway),
             "key": bounded_str(key, "ssh key", max_len=16384),
-            "users": str_list(users or [], "users", max_items=256,
+            "users": str_list([] if users is None else users, "users", max_items=256,
                               max_len=128),
             **describing(name, labels, tags)}))
 
@@ -252,6 +256,7 @@ class Hosts:
             "host": ref(host), **describing(name, labels, tags)}))
 
     def point(self, host, to=None, from_=None):
+        validated_to = host_target_in(to) if to is not None else None
         if from_ is not None:
             self.allow(host, from_)
         if to is not None:
@@ -263,7 +268,7 @@ class Hosts:
                     "allow() first")
         req = {"host": ref(host)}
         if to is not None:
-            req["to"] = host_target_in(to)
+            req["to"] = validated_to
         return Host.from_wire(self._t.unary("Host", "Point", req))
 
     def certify(self, host, certificate):
@@ -472,7 +477,8 @@ class Secrets:
 
     @staticmethod
     def ref(store, name):
-        return SecretRef(store=ref(store), name=name)
+        return SecretRef(store=ref(store),
+                         name=bounded_str(name, "secret name", max_len=512))
 
 
 class RegistryCredentials:
@@ -637,7 +643,7 @@ class Nodes:
                 and (membership is None or n.membership == membership)]
 
     def get(self, node):
-        ans = self._t.unary("Cluster", "Node", {"node": node})
+        ans = self._t.unary("Cluster", "Node", {"node": bounded_str(node, "node")})
         if ans.get("node") == "member" or "member" in ans:
             return Node.member_from_wire(ans.get("member") or {})
         leader = self._t.unary("Cluster", "Nodes", {}).get("leader")
@@ -679,18 +685,18 @@ class Nodes:
 
     def undrain(self, node):
         return Node.member_from_wire(
-            self._t.unary("Cluster", "Undrain", {"node": node}))
+            self._t.unary("Cluster", "Undrain", {"node": bounded_str(node, "node")}))
 
     def exclude(self, node):
         return Node.member_from_wire(
-            self._t.unary("Cluster", "Exclude", {"node": node}))
+            self._t.unary("Cluster", "Exclude", {"node": bounded_str(node, "node")}))
 
     def include(self, node):
         return Node.member_from_wire(
-            self._t.unary("Cluster", "Include", {"node": node}))
+            self._t.unary("Cluster", "Include", {"node": bounded_str(node, "node")}))
 
     def leave(self, node):
-        self._t.unary("Cluster", "Leave", {"node": node})
+        self._t.unary("Cluster", "Leave", {"node": bounded_str(node, "node")})
 
 
 class Cluster:

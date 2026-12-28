@@ -31,11 +31,17 @@ def strict_bool(value, what):
 def opt_bool(value, what):
     return None if value is None else strict_bool(value, what)
 
+def _short(value) -> str:
+    text = repr(value)
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
 def bounded_str(value, what, *, max_len=256, allow_empty=False):
     if not isinstance(value, str) or len(value) > max_len \
             or (not allow_empty and not value) \
-            or any(ord(c) < 32 or ord(c) == 127 for c in value):
-        raise ValueError(f"bad {what}: {value!r}")
+            or any(ord(c) < 32 or ord(c) == 127
+                   or 0xD800 <= ord(c) <= 0xDFFF for c in value):
+        raise ValueError(f"bad {what}: {_short(value)}")
     return value
 
 def str_list(value, what, *, max_items=1024, max_len=512, allow_empty=True):
@@ -83,12 +89,13 @@ def wait_params(timeout, poll_interval):
     zero/negative poll interval must not busy-loop the control API."""
     if timeout is not None and (isinstance(timeout, bool)
             or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout) or timeout < 0
-            or timeout > 7 * 86400):
+            or timeout != timeout or timeout in (float("inf"), float("-inf"))
+            or not 0 <= timeout <= 7 * 86400):
         raise ValueError("timeout must be a finite number in 0..604800 or None")
     if isinstance(poll_interval, bool) \
             or not isinstance(poll_interval, (int, float)) \
-            or not math.isfinite(poll_interval) \
+            or poll_interval != poll_interval \
+            or poll_interval in (float("inf"), float("-inf")) \
             or not 0.01 <= poll_interval <= 3600:
         raise ValueError("poll_interval must be a finite number in 0.01..3600")
     return timeout, float(poll_interval)
@@ -368,6 +375,8 @@ def net_device(network, name: str = "main", ip: str | None = None,
 
 
 def _named(device: dict, index: int, devices: list[dict]) -> dict:
+    if not isinstance(device, dict):
+        raise ValueError(f"bad device: {_short(device)}")
     device = dict(device)
     if not device.get("name"):
         device["name"] = f"{device['kind']}{index}"
@@ -601,6 +610,16 @@ def _target_fields(to, keys, what) -> dict:
     return fields
 
 
+def _strict_machine_ref(value, what) -> str:
+    # Strict id shape like ref(), but convert-layer callers expect
+    # ValueError for bad input, not a wire VirtaxError.
+    try:
+        return ref(value)
+    except Exception as exc:
+        raise ValueError(
+            f"bad {what} target machine: {value!r:.80}") from exc
+
+
 def _machine_ref(value, what) -> str:
     machine = value if isinstance(value, str) \
         else getattr(value, "id", None)
@@ -615,18 +634,15 @@ def target_in(to) -> dict:
     Strict: exact keys, net a non-empty str name, port an int in
     1..65535 (see _ingress_port)."""
     fields = _target_fields(to, ("machine", "net", "port"), "ingress")
-    net = fields["net"]
-    if not isinstance(net, str) or not net:
-        raise ValueError(f"bad ingress target net: {net!r} "
-                         "(want a non-empty net name str)")
-    return {"machine": _machine_ref(fields["machine"], "ingress"),
+    net = bounded_str(fields["net"], "ingress target net", max_len=128)
+    return {"machine": _strict_machine_ref(fields["machine"], "ingress"),
             "net": net, "port": _ingress_port(fields["port"])}
 
 
 def host_target_in(to) -> dict:
     """Host target {machine, port}; strict like target_in."""
     fields = _target_fields(to, ("machine", "port"), "host")
-    return {"machine": _machine_ref(fields["machine"], "host"),
+    return {"machine": _strict_machine_ref(fields["machine"], "host"),
             "port": _ingress_port(fields["port"])}
 
 
@@ -707,18 +723,20 @@ def timestamp_in(value) -> dict:
         if not 0 <= nanos <= 999_999_999:
             raise ValueError("timestamp nanos out of range 0..999999999")
     elif isinstance(value, datetime):
-        if value.tzinfo is None:
+        if value.tzinfo is None or value.utcoffset() is None:
             value = value.replace(tzinfo=timezone.utc)
-        ms = int(value.timestamp() * 1000)
-        seconds, rem_ms = divmod(ms, 1000)
-        nanos = rem_ms * 1_000_000
+        seconds = int(value.timestamp() // 1)
+        nanos = value.microsecond * 1000
     elif isinstance(value, bool) or not isinstance(value, (int, float)) \
-            or not math.isfinite(value):
-        raise ValueError(f"bad timestamp: {value!r}")
+            or value != value or value in (float("inf"), float("-inf")):
+        raise ValueError(f"bad timestamp: {_short(value)}")
     else:
-        ms = int(value * 1000)
-        seconds, rem_ms = divmod(ms, 1000)
-        nanos = rem_ms * 1_000_000
+        # Floor, not trunc: -0.0001s is second -1 + 999900000ns.
+        import math as _math
+        seconds = _math.floor(value)
+        nanos = round((value - seconds) * 1_000_000_000)
+        if nanos >= 1_000_000_000:
+            seconds, nanos = seconds + 1, nanos - 1_000_000_000
     # google.protobuf.Timestamp range: 0001-01-01 .. 9999-12-31.
     if not -62135596800 <= seconds <= 253402300799:
         raise ValueError("timestamp out of range")
@@ -728,7 +746,8 @@ def timestamp_in(value) -> dict:
 def env_value_in(value) -> dict:
     """str -> {value}; SecretRef/{store,name}/(store,name) -> {secret}."""
     if isinstance(value, str):
-        return {"value": value}
+        return {"value": bounded_str(value, "env value",
+                                     max_len=131072, allow_empty=True)}
     return {"secret": secret_ref_in(value)}
 
 
@@ -800,7 +819,7 @@ def environment_out(inside: dict | None) -> dict:
     env = {}
     raw_env = environment.get("env")
     if isinstance(raw_env, dict):
-        for name, value in raw_env.items():
+        for name, value in list(raw_env.items())[:1024]:
             if isinstance(value, str):
                 env[name] = value
             elif isinstance(value, dict) and isinstance(
@@ -811,7 +830,7 @@ def environment_out(inside: dict | None) -> dict:
     files = []
     raw_files = environment.get("files")
     if isinstance(raw_files, list):
-        for f in raw_files:
+        for f in raw_files[:256]:
             if not isinstance(f, dict):
                 continue
             secret = f.get("secret")
@@ -825,7 +844,8 @@ def environment_out(inside: dict | None) -> dict:
             files.append(entry)
     env_from = environment.get("env_from")
     return {"env": env,
-            "env_from": list(env_from) if isinstance(env_from, list) else [],
+            "env_from": list(env_from[:256])
+            if isinstance(env_from, list) else [],
             "files": files}
 
 
@@ -854,8 +874,8 @@ def services_in(services) -> list:
                 wire["config"] = config
             else:
                 try:
-                    wire["config"] = _json.dumps(config)
-                except (TypeError, ValueError) as exc:
+                    wire["config"] = _json.dumps(config, allow_nan=False)
+                except (TypeError, ValueError, RecursionError) as exc:
                     raise ValueError(
                         f"service config is not JSON-serialisable: {exc}"
                     ) from exc
@@ -879,7 +899,7 @@ def services_out(wire_services) -> list:
             if isinstance(cfg, str) and cfg and len(cfg) <= 1 << 20:
                 try:
                     cfg = _json.loads(cfg)
-                except ValueError:
+                except (ValueError, RecursionError):
                     pass
             entry["config"] = cfg
         out.append(entry)

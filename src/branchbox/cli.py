@@ -172,7 +172,12 @@ def _save_state(path: str, box, *, fake: bool, control=None,
     # pre-planted symlink at the target path.
     # Refuse to write a state file our own loader would reject as
     # too large (fake-mode file contents can grow it past the cap).
-    encoded = json.dumps(state, indent=2) + "\n"
+    try:
+        encoded = json.dumps(state, indent=2, allow_nan=False) + "\n"
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise ValueError(
+            "state is not JSON-serialisable (non-finite number or "
+            "lone surrogate); refusing to write an unloadable file") from exc
     if len(encoded.encode()) > _MAX_STATE_BYTES:
         raise ValueError(
             f"state would exceed {_MAX_STATE_BYTES} bytes; refusing "
@@ -318,7 +323,8 @@ def _load_state(path: str, fake: bool) -> dict:
     for name, saved in branches.items():
         where = f"branch {name!r}"
         if not isinstance(name, str) or not 1 <= len(name) <= 200 \
-                or any(ord(c) < 32 or ord(c) == 127 for c in name):
+                or any(ord(c) < 32 or ord(c) == 127
+                       or 0xD800 <= ord(c) <= 0xDFFF for c in name):
             _bad_state(path, f"has a bad branch name {name!r}")
         if not isinstance(saved, dict) or set(saved) - branch_fields:
             _bad_state(path, f"has a malformed {where}")
@@ -349,7 +355,7 @@ def _load_state(path: str, fake: bool) -> dict:
         for field_name in ("execs", "input_bytes", "output_bytes"):
             value = saved.get(field_name, 0)
             if isinstance(value, bool) or not isinstance(value, int) \
-                    or value < 0:
+                    or not 0 <= value <= 10**18:
                 _bad_state(path, f"{where} has a bad {field_name}")
         for field_name in ("created_at", "expires_at",
                            "wall_seconds", "last_activity"):
@@ -360,7 +366,10 @@ def _load_state(path: str, fake: bool) -> dict:
                 value = 0
             if isinstance(value, bool) \
                     or not isinstance(value, (int, float)) \
-                    or not math.isfinite(value) or value < 0:
+                    or (isinstance(value, int)
+                        and not 0 <= value <= 253402300799) \
+                    or (isinstance(value, float)
+                        and (not math.isfinite(value) or value < 0)):
                 _bad_state(path, f"{where} has a bad {field_name}")
         timeline = saved.get("timeline") or []
         if not isinstance(timeline, list) or len(timeline) > 10000:
@@ -371,14 +380,17 @@ def _load_state(path: str, fake: bool) -> dict:
                     "rolled_back", "error"}:
                 _bad_state(path, f"{where} has a bad timeline step")
             if "label" in step and (not isinstance(step["label"], str)
-                                    or len(step["label"]) > 200):
+                                    or len(step["label"]) > 200
+                                    or any(0xD800 <= ord(c) <= 0xDFFF
+                                           for c in step["label"])):
                 _bad_state(path, f"{where} has a bad timeline label")
             if "point" in step and (not isinstance(step["point"], str)
                                     or not _ID_RE.match(step["point"])):
                 _bad_state(path, f"{where} has a bad timeline point")
             if "code" in step and step["code"] is not None and (
                     isinstance(step["code"], bool)
-                    or not isinstance(step["code"], int)):
+                    or not isinstance(step["code"], int)
+                    or not -2**31 <= step["code"] <= 2**31):
                 _bad_state(path, f"{where} has a bad timeline code")
             for field_name in ("committed", "rolled_back", "error"):
                 if field_name in step and not isinstance(
@@ -412,6 +424,7 @@ def _load_state(path: str, fake: bool) -> dict:
              and state["network_id"] in own_networks):
         _bad_state(path, "has a shared own_network network_id")
     for name, saved in branches.items():
+        where = f"branch {name!r}"
         # Egress label <-> wire value consistency, canonicalised by
         # the same validator fork/rollback use.
         from branchbox.core import normalize_egress
@@ -789,12 +802,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="branchbox")
     parser.add_argument("--fake", action="store_true", default=None,
                         help="in-memory fake control plane (not a cluster)")
-    parser.add_argument("--branches", type=int, default=3,
+    parser.add_argument("--branches", type=int, default=None,
                         help="branches for the bare demo invocation")
     sub = parser.add_subparsers(dest="command_name")
 
     demo = _common(sub.add_parser("demo", help="full fork story, one process"))
-    demo.add_argument("--branches", type=int, default=3)
+    demo.add_argument("--branches", type=int,
+                      default=argparse.SUPPRESS)
     demo.add_argument("--image", default=DEFAULT_IMAGE)
     demo.add_argument("--egress", default="off",
                       choices=["off", "allowlist", "open"])
@@ -807,7 +821,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     branch = _common(sub.add_parser("branch", help="fork branches, save state"),
                      state=True)
-    branch.add_argument("--branches", type=int, default=3)
+    branch.add_argument("--branches", type=int,
+                        default=argparse.SUPPRESS)
     branch.add_argument("--image", default=DEFAULT_IMAGE)
     branch.add_argument("--egress", default="off",
                         choices=["off", "allowlist", "open"])
@@ -897,6 +912,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     # --fake may appear before or after the subcommand
     args.fake = bool(getattr(args, "fake", None))
+    if getattr(args, "branches", None) is None:
+        args.branches = 3
     if not hasattr(args, "func"):       # bare `branchbox [--fake]`: demo
         args.image, args.egress, args.allow = DEFAULT_IMAGE, "off", None
         args.ttl, args.root = None, DEFAULT_ROOT

@@ -17,6 +17,12 @@ import hashlib, ipaddress, json, math, re, threading
 from urllib.parse import quote
 from dataclasses import dataclass, field
 
+def _finite_number(value):
+    # math.isfinite(huge int) raises OverflowError, not False.
+    return isinstance(value, (int, float)) and not isinstance(value, bool) \
+        and (abs(value) <= 10**15 if isinstance(value, int)
+             else math.isfinite(value))
+
 # --- Warm-pool autoscaler (sluice-class: warm point CoW) ---
 @dataclass
 class WarmPool:
@@ -34,7 +40,7 @@ class WarmPool:
     def __post_init__(self):
         if isinstance(self.target_warm,bool) or not isinstance(self.target_warm,int) or not 0<=self.target_warm<=10000: raise ValueError("target_warm")
         if isinstance(self.max_branches,bool) or not isinstance(self.max_branches,int) or not self.target_warm<=self.max_branches<=10000: raise ValueError("max_branches")
-        if isinstance(self.slo_p95_ms,bool) or not isinstance(self.slo_p95_ms,(int,float)) or not math.isfinite(self.slo_p95_ms) or self.slo_p95_ms<=0: raise ValueError("slo_p95_ms")
+        if isinstance(self.slo_p95_ms,bool) or not _finite_number(self.slo_p95_ms) or self.slo_p95_ms<=0: raise ValueError("slo_p95_ms")
         if not isinstance(self.warm,list) or not isinstance(self.active,list): raise ValueError("warm/active must be lists")
         # A pool seeded over its own ceiling would hand out branches
         # past max_branches while plan() reported drain: refuse it.
@@ -42,7 +48,7 @@ class WarmPool:
         if len(set(map(id,self.warm+self.active))) != len(self.warm+self.active): raise ValueError("duplicate branch object")
     def plan(self, queue_depth: int, p95_ms: float) -> dict:
         if isinstance(queue_depth,bool) or not isinstance(queue_depth,int) or queue_depth < 0: raise ValueError("queue_depth")
-        if isinstance(p95_ms,bool) or not isinstance(p95_ms,(int,float)) or not math.isfinite(p95_ms) or p95_ms < 0: raise ValueError("p95_ms")
+        if not _finite_number(p95_ms) or p95_ms < 0: raise ValueError("p95_ms")
         with self._lock:
             want = min(self.max_branches, self.target_warm + queue_depth)
             if p95_ms > self.slo_p95_ms: want = min(self.max_branches, want + 1)
@@ -120,13 +126,19 @@ class IngressRouter:
     def complete(self, name):
         with self._lock:
             if not isinstance(name, str) or name not in self.endpoints: raise ValueError("unknown endpoint")
-            e = self.endpoints[name]; e.inflight = max(0, e.inflight - 1)
+            e = self.endpoints[name]
+            e.inflight = max(0, (e.inflight if isinstance(e.inflight, int)
+                                 and not isinstance(e.inflight, bool)
+                                 else 0) - 1)
             if e.state == "draining" and e.inflight == 0: e.state = "drained"
             return e.state
     def drain(self, name):
         with self._lock:
             if not isinstance(name, str) or name not in self.endpoints: raise ValueError("unknown endpoint")
             e = self.endpoints[name]
+            if not isinstance(e.inflight, int) \
+                    or isinstance(e.inflight, bool) or e.inflight < 0:
+                e.inflight = 0
             e.state = "drained" if e.inflight == 0 else "draining"
             return e.state
     def canary(self, name, percent: int, error_rate: float, max_error: float = 0.01):
@@ -134,7 +146,7 @@ class IngressRouter:
         with self._lock:
             if not isinstance(name, str) or name not in self.endpoints: raise ValueError("unknown endpoint")
             if isinstance(percent,bool) or not isinstance(percent,int) or not 0 <= percent <= 100: raise ValueError("percent")
-            if any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) or not 0<=x<=1 for x in (error_rate,max_error)): raise ValueError("error rate")
+            if any(not _finite_number(x) or not 0<=x<=1 for x in (error_rate,max_error)): raise ValueError("error rate")
             if error_rate > max_error:
                 self.drain(name); return {"action": "rollback", "reason": "slo_breach"}
             return {"action": "promote" if percent >= 100 else "hold", "percent": percent}
@@ -173,18 +185,24 @@ class PostgresBranchPlan:
         # leading/trailing label hyphens -- is refused, so the host
         # can never smuggle a different authority into the string.
         if isinstance(host, str) and ":" in host:
+            if "%" in host:  # zone id would need %25-escaping in a URI
+                raise ValueError("host must be a plain hostname or IPv6 literal")
             try:
                 host = f"[{ipaddress.ip_address(host)}]"
             except ValueError:
                 raise ValueError("host must be a plain hostname or IPv6 literal")
+        elif isinstance(host, str) and host and all(
+                label.isdigit() for label in host.rstrip(".").split(".")):
+            # All-numeric dotted = IPv4 attempt: a valid IPv4 host is
+            # fine, 999.999.999.999 must not publish as a hostname.
+            try:
+                host = str(ipaddress.IPv4Address(host.rstrip(".")))
+            except ValueError:
+                raise ValueError("host must be a plain hostname")
         elif not isinstance(host, str) or not host or len(host) > 253 \
                 or host.endswith("..") \
                 or not all(re.fullmatch(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)", label)
-                           for label in host.rstrip(".").split(".")) \
-                or all(label.isdigit()
-                       for label in host.rstrip(".").split(".")):
-            # All-numeric dotted strings are IPv4 attempts, not
-            # hostnames: 999.999.999.999 must not publish as a host.
+                           for label in host.rstrip(".").split(".")):
             raise ValueError("host must be a plain hostname")
         return f"postgresql://postgres@{host}:{port}/{quote(self.branch, safe='')}?sslmode=require"
     def evidence(self, *, pg_isready_out: str, wal_replayed: bool, lsn: str, select_one: bool) -> dict:
@@ -251,7 +269,8 @@ def compile_ebpf_egress(allow: list) -> str:
     rules = []
     networks = []  # (net, port, proto)
     for item in items:
-        if isinstance(item, (str, bytes)) or not hasattr(item, "__len__") \
+        if isinstance(item, (str, bytes, dict)) \
+                or not isinstance(item, (tuple, list)) \
                 or not 2 <= len(item) <= 3:
             raise ValueError(f"bad allow rule {item!r}: want (cidr, port[, proto])")
         cidr, port = item[0], item[1]
@@ -259,7 +278,7 @@ def compile_ebpf_egress(allow: list) -> str:
         if proto not in ("tcp", "udp"): raise ValueError("proto must be tcp or udp")
         # CIDR must be a string: ip_network(int) would silently turn
         # 12345 into 0.0.48.57/32, a range nobody named.
-        if not isinstance(cidr, str) or "%" in cidr:
+        if not isinstance(cidr, str) or "%" in cidr or len(cidr) > 64:
             raise ValueError(f"allow cidr must be a CIDR string: {cidr!r}")
         try:
             net = ipaddress.ip_network(cidr, strict=False)
@@ -355,7 +374,8 @@ def verify_ebpf_source(src: str) -> dict:
     host loading proof; it catches the exact compile-shape defects
     (undeclared proto, missing endian helpers, missing default deny)
     before an operator ever reaches CAP_BPF."""
-    if not isinstance(src, str):
+    if not isinstance(src, str) or len(src) > 1 << 20 \
+            or any(0xD800 <= ord(c) <= 0xDFFF for c in src):
         # A verifier answers False on malformed input, never raises
         # (same rule as verify_attestation).
         return {"passed": False,
@@ -402,6 +422,20 @@ def verify_ebpf_source(src: str) -> dict:
                     and d not in ("#define TC_ACT_OK 0",
                                   "#define TC_ACT_SHOT 2")
                     for d in defines))
+    # Preprocessor whitelist: an extra #define/#undef/#include can
+    # redefine identifiers the shape checks rely on (proto, data,
+    # ETH_P_IP, ...) without touching any checked line.
+    pp_lines = [line.strip() for line in lines
+                if line.strip().startswith("#")]
+    pp_ok = all(
+        line.startswith(("#include <linux/", "#define SEC(name)",
+                         "#if __BYTE_ORDER__", "#define htons",
+                         "#define htonl", "#else", "#endif",
+                         "#define TC_ACT_OK 0", "#define TC_ACT_SHOT 2",
+                         "#ifndef IPPROTO_", "#define IPPROTO_"))
+        for line in pp_lines) and not any(
+        line.startswith(("#undef", "#pragma", "#error"))
+        for line in pp_lines)
     deny_at = src.rfind("return TC_ACT_SHOT; /* default deny */")
     checks={
       "declared_proto":"__u8 proto = iph->protocol;" in code,
@@ -418,7 +452,7 @@ def verify_ebpf_source(src: str) -> dict:
       "no_catchall_allow":"0x00000000u" not in code,
       "allow_lines_generated_shape":allow_lines_ok,
       "returns_whitelisted":returns_ok,
-      "defines_exact":defines_ok,
+      "defines_exact":defines_ok and pp_ok,
     }
     return {"passed":all(checks.values()),"checks":checks,
             "sha256":hashlib.sha256(src.encode()).hexdigest()}
@@ -498,10 +532,11 @@ def ebpf_load_evidence(result: dict, src: str) -> dict:
     passed = verdict["passed"] and verified["passed"] and \
         result.get("source_sha256") == verified["sha256"]
     return {"passed": passed,
-            "failed_legs": verdict["failed_legs"] +
-            ([] if verified["passed"] else ["source_verified"]) +
-            ([] if result.get("source_sha256") ==
-             verified["sha256"] else ["source_sha256"]),
+            "failed_legs": list(dict.fromkeys(
+                verdict["failed_legs"] +
+                ([] if verified["passed"] else ["source_verified"]) +
+                ([] if result.get("source_sha256") ==
+                 verified["sha256"] else ["source_sha256"]))),
             "legs": {leg: result.get(leg) is True
                      for leg in EBPF_LOAD_LEGS},
             "sha256": verified["sha256"]}

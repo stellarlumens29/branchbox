@@ -94,7 +94,7 @@ PYTHONPATH=src python3 examples/prompt_injection_harness.py --json
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-Measured on the author's machine: harness ≈0.7 s, full suite 622 tests
+Measured on the author's machine: harness ≈0.7 s, full suite 653 tests
 passing.
 
 ### Real-cluster subset (measured 23 Dec 2026)
@@ -134,7 +134,7 @@ movement inside it rests on the diff + human keep gate.
 - **Testing and robustness (25%).** 8 untrusted sources × 2 presets ×
   4 exfiltration channels, delete and overwrite damage, legitimate
   control, stale-review control, and two negative controls proving the
-  harness can fail. 622 unit tests total, including failure-cleanup
+  harness can fail. 653 unit tests total, including failure-cleanup
   paths (partial fork failure, keep failures, rollback replacement).
 - **Real-world relevance (20%).** The fixtures are the surfaces agents
   actually read (README, email, tool output, web, calendar, code

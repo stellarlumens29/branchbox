@@ -27,6 +27,13 @@ from .errors import VirtaxError, detail_type_names, fail, failure_of
 
 API_PORT = 7400
 OUTSIDE_PORT = 443
+# Bounded gRPC message size both directions (matches the guest
+# runtime): an unbounded channel lets a hostile/buggy peer force
+# arbitrarily large allocations per message.
+CHANNEL_OPTIONS = (
+    ("grpc.max_receive_message_length", 16 << 20),
+    ("grpc.max_send_message_length", 16 << 20),
+)
 
 # service name used by wrappers -> proto package
 SERVICE_PACKAGES = {
@@ -199,13 +206,21 @@ class AsyncTransport(Protocol):
 
 
 def _descriptor_pool(descriptor_path: str | Path | None):
+    # An explicitly configured descriptor (argument or env) that
+    # does not exist is an operator error, never a silent fallback
+    # to the bundled set: the caller believes their descriptor is
+    # in force. Only the unconfigured default may fall through.
+    explicit = descriptor_path or os.environ.get("VIRTAX_DESCRIPTOR")
+    if explicit and not Path(explicit).exists() \
+            if isinstance(explicit, (str, Path)) else explicit:
+        raise fail("unavailable", "no-descriptor",
+                   "configured virtax descriptor does not exist")
     try:
         from google.protobuf import descriptor_pb2, descriptor_pool
     except ImportError as e:  # pragma: no cover - env dependent
         raise fail("unavailable", "no-protobuf",
                    "protobuf is not installed: pip install branchbox") from e
-    candidates = [descriptor_path] if descriptor_path else [
-        os.environ.get("VIRTAX_DESCRIPTOR"),
+    candidates = [explicit] if explicit else [
         Path(__file__).with_name("descriptor.bin"),
     ]
     for cand in candidates:
@@ -301,8 +316,10 @@ def _from_wire(cls, data: dict):
         raise fail("invalid", "bad-request",
                    "request is nested too deeply") from exc
     except Exception as exc:
+        # ParseDict errors echo request values; the request may
+        # carry secrets/env/passwords, so never forward its text.
         raise fail("invalid", "bad-request",
-                   f"request does not match the descriptor: {exc}") from exc
+                   "request does not match the descriptor") from exc
     return msg
 
 
@@ -514,10 +531,11 @@ class GrpcTransport:
                 if self.endpoint.tls:
                     creds = self._grpc.ssl_channel_credentials()
                     self._channels[address] = self._grpc.secure_channel(
-                        target, creds)
+                        target, creds, options=CHANNEL_OPTIONS)
                 else:
                     self._channels[address] = \
-                        self._grpc.insecure_channel(target)
+                        self._grpc.insecure_channel(target,
+                                                   options=CHANNEL_OPTIONS)
             return self._channels[address]
 
     def _callable(self, channel, service, method, kind):
@@ -669,10 +687,12 @@ class AsyncGrpcTransport:
                 if self.endpoint.tls:
                     creds = self._grpc.ssl_channel_credentials()
                     self._channels[address] = \
-                        self._grpc.aio.secure_channel(target, creds)
+                        self._grpc.aio.secure_channel(target, creds,
+                                                      options=CHANNEL_OPTIONS)
                 else:
                     self._channels[address] = \
-                        self._grpc.aio.insecure_channel(target)
+                        self._grpc.aio.insecure_channel(target,
+                                                        options=CHANNEL_OPTIONS)
             return self._channels[address]
 
     def _callable(self, channel, service, method, kind):

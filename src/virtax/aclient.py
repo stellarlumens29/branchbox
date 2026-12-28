@@ -13,7 +13,7 @@ from .anamespaces import (AsyncAccess, AsyncCertificates, AsyncCluster,
                           AsyncNodes, AsyncPorts, AsyncRanges,
                           AsyncRegistryCredentials, AsyncSecrets,
                           AsyncUsageReports, AsyncZones)
-from .client import (_as_bytes, _boot_disk_id, _bounded_str,
+from .client import (_as_bytes, _boot_disk_id, _bounded_str, _positive_int,
                      _check_disk_size, _deadline, _exec_spec, _hostname,
                      _image_ref_in, _ip_str, _path_bytes, _remove_targets,
                      _str_list, _strict_bool, _url_in)
@@ -177,7 +177,7 @@ class AsyncDisks:
     async def pin(self, disk, *, on=None):
         return Disk.from_wire(await self._t.unary(
             "Disk", "Pin", {"disk": ref(disk),
-                            "on": _str_list(on or [], "on (node names)",
+                            "on": _str_list([] if on is None else on, "on (node names)",
                                             max_items=256)}))
 
     async def unpin(self, disk):
@@ -224,7 +224,7 @@ class AsyncPoints:
     async def pin(self, point, *, on=None):
         return Point.from_wire(await self._t.unary(
             "Point", "Pin", {"point": ref(point),
-                             "on": _str_list(on or [], "on (node names)",
+                             "on": _str_list([] if on is None else on, "on (node names)",
                                              max_items=256)}))
 
     async def unpin(self, point):
@@ -366,9 +366,12 @@ class AsyncMachineFs:
             yield {"start": start}
             for i in range(0, len(raw), 65536):
                 yield {"chunk": {"bytes": raw[i:i + 65536]}}
-        entry = {}
+        entry = None
         async for item in self._t.bidi("Fs", "Write", requests()):
             entry = item
+        if not isinstance(entry, dict) or not entry:
+            raise fail("unavailable", "bad-response",
+                       "file write stream ended without an entry")
         return FsEntry.from_wire(entry)
 
     async def stat(self, machine, path, *, user=None):
@@ -899,9 +902,15 @@ class AsyncMachines:
         current = await self.get(machine)
         services = services_out(
             (current.raw.get("inside") or {}).get("services"))
+        found = False
         for entry in services:
             if entry["service"] == service:
                 entry["config"] = config
+                found = True
+        if not found:
+            raise fail("missing", "no-such-service",
+                       f"machine has no service {service!r} to configure",
+                       service=service if isinstance(service, str) else None)
         return await self._set_services(machine, services)
 
     async def remove_service(self, machine, service):
@@ -913,19 +922,19 @@ class AsyncMachines:
 
     async def add_cpu(self, machine, count=1):
         current = await self.get(machine)
-        return await self.resize(machine, cpus=current.cpus + count)
+        return await self.resize(machine, cpus=current.cpus + _positive_int(count, 'count'))
 
     async def remove_cpu(self, machine, count=1):
         current = await self.get(machine)
-        return await self.resize(machine, cpus=current.cpus - count)
+        return await self.resize(machine, cpus=current.cpus - _positive_int(count, 'count'))
 
     async def add_memory(self, machine, amount):
         current = await self.get(machine)
-        return await self.resize(machine, memory=current.memory + amount)
+        return await self.resize(machine, memory=current.memory + _positive_int(amount, 'amount'))
 
     async def remove_memory(self, machine, amount):
         current = await self.get(machine)
-        return await self.resize(machine, memory=current.memory - amount)
+        return await self.resize(machine, memory=current.memory - _positive_int(amount, 'amount'))
 
     async def exec(self, machine, command, *, input=None, cwd=None,
                    env=None, user=None, timeout=None, keep=None, as_=None,
@@ -965,6 +974,9 @@ class AsyncMachines:
                             received=received)
                     sink.append(chunk)
             if "exited" in item:
+                if code is not None:
+                    raise fail("unavailable", "bad-response",
+                               "exec stream sent two exit statuses")
                 exited = item["exited"] if isinstance(
                     item["exited"], dict) else {}
                 raw_code = exited.get("code", 128)

@@ -311,12 +311,23 @@ class Branch:
     egress_value: object = None  # wire value behind the egress label
 
     def expired(self, now: float) -> bool:
-        return self.expires_at is not None and now >= self.expires_at
+        # Crafted expires_at/now degrade to not-expired, never crash
+        # reap_expired for every other branch.
+        return isinstance(self.expires_at, (int, float)) \
+            and not isinstance(self.expires_at, bool) \
+            and isinstance(now, (int, float)) \
+            and not isinstance(now, bool) \
+            and now >= self.expires_at
 
     def ttl_left(self, now: float) -> float | None:
-        if self.expires_at is None:
+        if not isinstance(self.expires_at, (int, float)) \
+                or isinstance(self.expires_at, bool) \
+                or not isinstance(now, (int, float)) \
+                or isinstance(now, bool) \
+                or abs(self.expires_at) > 253402300799 \
+                or abs(now) > 253402300799:
             return None
-        return max(0.0, self.expires_at - now)
+        return max(0.0, float(self.expires_at) - float(now))
 
 
 @dataclass(frozen=True)
@@ -524,7 +535,10 @@ def _validate_ttl(ttl):
 
 def _finite_now(value, what="now"):
     if isinstance(value, bool) or not isinstance(value, (int, float)) \
-            or value != value or value in (float("inf"), float("-inf")):
+            or value != value or value in (float("inf"), float("-inf")) \
+            or abs(value) > 253402300799:
+        # abs cap: float(10**400) OverflowErrors, and now+ttl near
+        # float max overflows to inf = a branch that never expires.
         raise ValueError(f"{what} must be a finite number")
     return float(value)
 
@@ -741,11 +755,17 @@ class _Base:
         clean={}
         for k,v in detail.items():
             if isinstance(v,bool) or v is None: clean[k]=v
-            elif isinstance(v,(int,float)) and v==v and abs(v)!=float("inf"): clean[k]=v
-            elif isinstance(v,str): clean[k]=v[:200]
+            elif isinstance(v,int) and abs(v) <= 10**18: clean[k]=v
+            elif isinstance(v,float) and v==v and abs(v)!=float("inf"): clean[k]=v
+            elif isinstance(v,str): clean[k]="".join(
+                c if not 0xD800 <= ord(c) <= 0xDFFF else "?"
+                for c in v[:200])
         with self._emit_lock:
             self._event_seq=getattr(self,"_event_seq",0)+1
-            now = self.clock()
+            try:
+                now = self.clock()
+            except Exception:
+                now = 0.0  # journalling must never mask the operation
             if isinstance(now, bool) or not isinstance(now, (int, float)) \
                     or now != now or now in (float("inf"), float("-inf")):
                 now = 0.0  # a broken clock must not poison JSON with NaN
@@ -859,7 +879,7 @@ class _Base:
                 return False
             if branch.name in self._discarding:
                 return False
-            if not branch.verified and not force:
+            if branch.verified is not True and not force:
                 raise RuntimeError(
                     f"refusing to discard unverified branch "
                     f"{branch.name}; verify fork first or pass force=True")
@@ -889,9 +909,10 @@ class _Base:
         if not isinstance(point_id, str) or not point_id:
             return
         markers = self._markers
-        markers[point_id] = digest
-        while len(markers) > 10000:
-            markers.pop(next(iter(markers)))
+        with self._reg_lock:
+            markers[point_id] = digest
+            while len(markers) > 10000:
+                markers.pop(next(iter(markers)))
 
     def adopt_point(self, point, marker_sha256: str) -> None:
         """Register a checkpoint marker hash learned out of band (e.g.
@@ -906,7 +927,7 @@ class _Base:
         self._remember_marker(point_id, marker_sha256)
 
     def _check_live(self, branch: Branch) -> None:
-        if branch.expired(self.clock()):
+        if branch.expired(_finite_now(self.clock(), "clock")):
             raise BranchExpired(
                 f"branch {branch.name} expired (ttl elapsed); "
                 "reap_expired() or rollback() from its point")
@@ -1074,12 +1095,16 @@ class _Base:
 
         def count(value):
             return value if isinstance(value, int) \
-                and not isinstance(value, bool) and value >= 0 else 0
+                and not isinstance(value, bool) \
+                and 0 <= value <= 10**18 else 0
 
         def finite(value):
-            return round(float(value), 3) if isinstance(value, (int, float)) \
-                and not isinstance(value, bool) and value == value \
-                and value not in (float("inf"), float("-inf")) else 0.0
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or value != value \
+                    or value in (float("inf"), float("-inf")) \
+                    or abs(value) > 10**15:
+                return 0.0
+            return round(float(value), 3)
 
         def text(value):
             return value[:512] if isinstance(value, str) else None
@@ -1181,7 +1206,8 @@ class _Base:
                 if isinstance(value, (int, float)) \
                         and not isinstance(value, bool) \
                         and value == value \
-                        and value not in (float("inf"), float("-inf")):
+                        and value not in (float("inf"), float("-inf")) \
+                        and abs(value) <= 253402300799:
                     return round(max(0.0, now - float(value)), 3)
                 return 0.0
 
@@ -1199,7 +1225,8 @@ class _Base:
                 "input_bytes":summary["input_bytes"],
                 "output_bytes":summary["output_bytes"],
                 "wall_seconds":summary["wall_seconds"],
-                "verified_count":sum(1 for b in list(self.branches.values()) if b.verified),
+                "verified_count":sum(1 for b in list(self.branches.values())
+                                     if getattr(b, "verified", None) is True),
                 "by_egress":by_egress,"by_state":by_state,
                 "timeline":{"committed":committed,"rolled_back":rolled,
                             "steps":total_steps},
@@ -1380,6 +1407,9 @@ class Branchbox(_Base):
         _validate_ttl(self.default_ttl if ttl is None else ttl)
         create_timeout = _validate_create_timeout(create_timeout)
         if egresses is not None:
+            if isinstance(egresses, (str, bytes, dict)):
+                raise ValueError(
+                    "egresses must be a list of presets, not one string")
             # Bounded: count<=256, so a longer/infinite iterable
             # is refused during iteration, never exhausted.
             egresses=_bounded_list(egresses, count, "egresses")
@@ -1499,12 +1529,14 @@ class Branchbox(_Base):
                 or not isinstance(idle_seconds, (int, float)) \
                 or idle_seconds != idle_seconds \
                 or idle_seconds in (float("inf"),float("-inf")) \
-                or idle_seconds < 0:
+                or not 0 <= idle_seconds <= 253402300799:
             raise ValueError("idle_seconds must be a finite number >= 0")
         now = _finite_now(self.clock() if now is None else now)
         done = []
         for branch in list(self.branches.values()):
             if branch.state == "running" and not branch.expired(now) \
+                    and isinstance(branch.last_activity, (int, float)) \
+                    and not isinstance(branch.last_activity, bool) \
                     and now - branch.last_activity >= idle_seconds:
                 self.hibernate(branch); done.append(branch.name)
         return done
@@ -1559,9 +1591,16 @@ class Branchbox(_Base):
                 or not isinstance(max_workers, int)
                 or not 1 <= max_workers <= 64):
             raise ValueError("max_workers must be an int in 1..64")
+        if isinstance(branches, (str, bytes, dict)) \
+                or isinstance(commands, (str, bytes, dict)):
+            raise ValueError("branches/commands must be lists")
         pairs = list(zip(_bounded_list(branches, 256, "branches"),
                          _bounded_list(commands, 256, "commands"),
                          strict=True))
+        if len({id(b) for b, _c in pairs}) != len(pairs):
+            # Same branch twice (parallel: concurrent execs + metering
+            # races on one machine) is never what run_all means.
+            raise ValueError("run_all branches must be distinct")
         if not parallel:
             return [self.run(b, c, **exec_kw) for b, c in pairs]
         with ThreadPoolExecutor(
@@ -1583,7 +1622,9 @@ class Branchbox(_Base):
         if not isinstance(label,str) or len(label)>200 \
                 or any(ord(c) < 32 or ord(c) == 127 for c in label):
             raise ValueError("label must be a string <= 200 chars, no control chars")
-        if isinstance(branch.timeline, list) and len(branch.timeline) >= 10000:
+        if not isinstance(branch.timeline, list):
+            raise ValueError("branch timeline is not a list")
+        if len(branch.timeline) >= 10000:
             raise ValueError("timeline at 10000-step attestation bound")
         self.wake(branch)
         point=self.checkpoint(branch.machine, name=f"{branch.name}-txn")
@@ -1819,7 +1860,7 @@ class Branchbox(_Base):
         if not isinstance(getattr(winner, "name", None), str) \
                 or self.branches.get(winner.name) is not winner:
             raise ValueError(f"winner {winner.name!r} is not a live branch")
-        if not winner.verified:
+        if winner.verified is not True:
             raise RuntimeError(f"winner {winner.name!r} is unverified; refusing to discard other branches")
         errors = []
         for branch in list(self.branches.values()):
@@ -1844,7 +1885,16 @@ class Branchbox(_Base):
         fresh = self.fork(point, 1, prefix=_rollback_prefix(name),
                           egress=egress, allow=allow, ttl=ttl)[0]
         if replace is not None and replace is not fresh:
-            self.discard(replace, force=True)
+            try:
+                self.discard(replace, force=True)
+            except BaseException:
+                # Failed rollback leaves the old branch untouched --
+                # and must not leak the fresh one either.
+                try:
+                    self.discard(fresh, force=True)
+                except Exception:
+                    pass
+                raise
             _adopt_replaced(fresh, replace, name, ttl)
             if name == replace.name and fresh.name != name:
                 with self._reg_lock:
@@ -2007,6 +2057,9 @@ class AsyncBranchbox(_Base):
         _validate_ttl(self.default_ttl if ttl is None else ttl)
         create_timeout = _validate_create_timeout(create_timeout)
         if egresses is not None:
+            if isinstance(egresses, (str, bytes, dict)):
+                raise ValueError(
+                    "egresses must be a list of presets, not one string")
             # Bounded: count<=256, so a longer/infinite iterable
             # is refused during iteration, never exhausted.
             egresses=_bounded_list(egresses, count, "egresses")
@@ -2145,12 +2198,14 @@ class AsyncBranchbox(_Base):
                 or not isinstance(idle_seconds, (int, float)) \
                 or idle_seconds != idle_seconds \
                 or idle_seconds in (float("inf"),float("-inf")) \
-                or idle_seconds < 0:
+                or not 0 <= idle_seconds <= 253402300799:
             raise ValueError("idle_seconds must be a finite number >= 0")
         now = _finite_now(self.clock() if now is None else now)
         done = []
         for branch in list(self.branches.values()):
             if branch.state == "running" and not branch.expired(now) \
+                    and isinstance(branch.last_activity, (int, float)) \
+                    and not isinstance(branch.last_activity, bool) \
                     and now - branch.last_activity >= idle_seconds:
                 await self.hibernate(branch); done.append(branch.name)
         return done
@@ -2196,7 +2251,16 @@ class AsyncBranchbox(_Base):
         """Async fan-out: one command per branch, all in flight at once,
         results in branch order. With return_exceptions=True a failed
         branch yields its exception in place instead of cancelling peers."""
-        pairs = list(zip(branches, commands, strict=True))
+        _strict_bool(return_exceptions, "return_exceptions")
+        _validate_exec_kw(exec_kw)
+        if isinstance(branches, (str, bytes, dict)) \
+                or isinstance(commands, (str, bytes, dict)):
+            raise ValueError("branches/commands must be lists")
+        pairs = list(zip(_bounded_list(branches, 256, "branches"),
+                         _bounded_list(commands, 256, "commands"),
+                         strict=True))
+        if len({id(b) for b, _c in pairs}) != len(pairs):
+            raise ValueError("run_all branches must be distinct")
         return await asyncio.gather(
             *(self.run(b, c, **exec_kw) for b, c in pairs),
             return_exceptions=return_exceptions)
@@ -2209,7 +2273,9 @@ class AsyncBranchbox(_Base):
         if not isinstance(label,str) or len(label)>200 \
                 or any(ord(c) < 32 or ord(c) == 127 for c in label):
             raise ValueError("label must be a string <= 200 chars, no control chars")
-        if isinstance(branch.timeline, list) and len(branch.timeline) >= 10000:
+        if not isinstance(branch.timeline, list):
+            raise ValueError("branch timeline is not a list")
+        if len(branch.timeline) >= 10000:
             raise ValueError("timeline at 10000-step attestation bound")
         await self.wake(branch)
         point=await self.checkpoint(branch.machine, name=f"{branch.name}-txn")
@@ -2402,7 +2468,7 @@ class AsyncBranchbox(_Base):
         if not isinstance(getattr(winner, "name", None), str) \
                 or self.branches.get(winner.name) is not winner:
             raise ValueError(f"winner {winner.name!r} is not a live branch")
-        if not winner.verified:
+        if winner.verified is not True:
             raise RuntimeError(f"winner {winner.name!r} is unverified; refusing to discard other branches")
         losers = [b for b in self.branches.values() if b is not winner]
         results = await asyncio.gather(
@@ -2421,7 +2487,14 @@ class AsyncBranchbox(_Base):
         fresh = (await self.fork(point, 1, prefix=_rollback_prefix(name),
                                  egress=egress, allow=allow, ttl=ttl))[0]
         if replace is not None and replace is not fresh:
-            await self.discard(replace, force=True)
+            try:
+                await self.discard(replace, force=True)
+            except BaseException:
+                try:
+                    await self.discard(fresh, force=True)
+                except Exception:
+                    pass
+                raise
             _adopt_replaced(fresh, replace, name, ttl)
             if name == replace.name and fresh.name != name:
                 with self._reg_lock:

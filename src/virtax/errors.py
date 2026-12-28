@@ -358,14 +358,19 @@ class Failure:
         message = self.message if isinstance(self.message, str) \
             else str(self.message)
         message = "".join(c if ord(c) >= 32 and ord(c) != 127 else " "
-                          for c in message)[:4096]
+                          for c in message[:4096])
         object.__setattr__(self, "message", message)
         code = self.code if isinstance(self.code, str) else "unknown"
-        object.__setattr__(self, "code", code[:128])
+        code = "".join(c if ord(c) >= 32 and ord(c) != 127 else "-"
+                       for c in code[:128]) or "unknown"
+        object.__setattr__(self, "code", code)
         if self.cls not in FAILURE_CLASSES:
             object.__setattr__(self, "cls", "unavailable")
         if not isinstance(self.fields, dict):
             object.__setattr__(self, "fields", {})
+        elif len(self.fields) > 256:
+            object.__setattr__(self, "fields",
+                               dict(list(self.fields.items())[:256]))
 
 
 class VirtaxError(Exception):
@@ -404,8 +409,10 @@ def kebab(name: str) -> str:
     return name.lower()
 
 
-def _slug(reason: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", reason.lower()).strip("-")
+def _slug(reason) -> str:
+    if not isinstance(reason, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "-", reason[:512].lower()).strip("-")
 
 
 def _camel(name: str) -> str:
@@ -443,18 +450,25 @@ def fields_of(raw: dict) -> dict[str, Any]:
 def failure_from(cls: str, message: str, detail_type: str | None = None,
                  detail_fields: dict | None = None) -> Failure:
     """TS failure(): detail type name wins, then the reason sentence."""
-    name = detail_type.rsplit(".", 1)[-1] if detail_type else None
+    name = detail_type.rsplit(".", 1)[-1] \
+        if isinstance(detail_type, str) and detail_type else None
     if name is not None:
         code = RENAMED.get(name) or (
             "no-such-ssh-key" if name == "NoSuchSshKey" else kebab(name))
-    elif message in BY_REASON:
+    elif isinstance(message, str) and message in BY_REASON:
         code = BY_REASON[message]
     elif message == "":
         code = "unreachable" if cls == "unavailable" else cls
     else:
         code = _slug(message)
-    typed = code in KNOWN_CODES and (name is not None or message in BY_REASON)
-    return Failure(cls, code, message, fields_of(detail_fields or {}),
+    if not code:
+        code = "unknown"
+    typed = code in KNOWN_CODES and (
+        name is not None
+        or (isinstance(message, str) and message in BY_REASON))
+    return Failure(cls, code,
+                   message if isinstance(message, str) else "",
+                   fields_of(detail_fields or {}),
                    proposed=not typed)
 
 

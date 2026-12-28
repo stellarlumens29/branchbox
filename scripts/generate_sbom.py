@@ -40,7 +40,11 @@ def _pinned(root: Path) -> list:
         match = re.fullmatch(r"([A-Za-z0-9_.-]+)==([^\s;]+)", line)
         if not match:
             raise ValueError(f"requirements-ci.txt not exact-pinned: {line!r}")
-        pins.append((match.group(1).lower(), match.group(2)))
+        name = match.group(1).lower()
+        if any(existing == name for existing, _ in pins):
+            raise ValueError(
+                f"requirements-ci.txt duplicate pin: {name}")
+        pins.append((name, match.group(2)))
     return sorted(pins)
 
 
@@ -107,9 +111,17 @@ def main(argv=None) -> int:
     dist = []
     index = 0
     while index < len(args):
-        if args[index] == "--out" and index + 1 < len(args):
+        if args[index] == "--out":
+            if index + 1 >= len(args):
+                print("sbom: --out needs a path", file=sys.stderr)
+                print("SBOM-RESULT passed=false", file=sys.stderr)
+                return 2
             out = Path(args[index + 1])
             index += 2
+        elif args[index].startswith("--"):
+            print(f"sbom: unknown flag {args[index]}", file=sys.stderr)
+            print("SBOM-RESULT passed=false", file=sys.stderr)
+            return 2
         else:
             dist.append(args[index])
             index += 1

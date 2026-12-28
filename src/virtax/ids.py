@@ -27,23 +27,35 @@ PREFIXES = {
 }
 
 
+def _short(value) -> str:
+    text = repr(value)
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
 def checked(kind: str, value: str) -> str:
-    if kind not in PREFIXES:
+    if not isinstance(kind, str) or kind not in PREFIXES:
         raise fail("invalid", "not-an-id-kind",
-                   f"{kind!r} is not a virtax id kind")
+                   f"{_short(kind)} is not a virtax id kind")
     prefix = PREFIXES[kind]
     if not isinstance(value, str) or not value.startswith(prefix) \
             or len(value) == len(prefix) or len(value) > 256 \
             or any(c.isspace() or ord(c) < 32 or ord(c) == 127
                    for c in value):
         raise fail("invalid", "not-an-id",
-                   f"{value!r} is not the id of a {kind}: it starts with {prefix}")
+                   f"{_short(value)} is not the id of a {kind}: "
+                   f"it starts with {prefix}")
     return value
 
 
 def kind_of(value: str) -> str | None:
+    # Same shape checked() enforces: an over-long/control-char
+    # string is not an id of any kind.
+    if not isinstance(value, str) or len(value) > 256 \
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127
+                   for c in value):
+        return None
     for kind, prefix in PREFIXES.items():
-        if isinstance(value, str) and value.startswith(prefix) and len(value) > len(prefix):
+        if value.startswith(prefix) and len(value) > len(prefix):
             return kind
     return None
 
@@ -59,5 +71,5 @@ def ref(thing) -> str:
             or any(c.isspace() or ord(c) < 32 or ord(c) == 127
                    for c in value):
         raise fail("invalid", "not-a-ref",
-                   f"{thing!r} is not a resource or resource id")
+                   f"{_short(thing)} is not a resource or resource id")
     return value

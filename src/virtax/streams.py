@@ -139,7 +139,14 @@ class _QueueIterable:
 
     def __iter__(self):
         while True:
-            item = self._q.get()
+            try:
+                item = self._q.get(timeout=0.05)
+            except queue.Empty:
+                # close() from another thread must wake a blocked
+                # iterator instead of leaving it parked forever.
+                if self._closed.is_set():
+                    return
+                continue
             if item is _END:
                 if self._error is not None:
                     raise self._error
@@ -193,6 +200,7 @@ class _SyncCall:
             maxsize=MAX_QUEUE_ITEMS)
         self._closed = False
         self._ended = False
+        self._inflight = 0
         self._state_lock = threading.Lock()
         for request in start_requests:
             self._requests.put(request)
@@ -230,21 +238,34 @@ class _SyncCall:
                 raise fail("unavailable", "closed",
                            "the call is closed/ended; send after "
                            "end() would be silently dropped")
-        while not self._closed:
-            try:
-                self._requests.put(request, timeout=0.05)
-                return
-            except queue.Full:
-                continue
-        raise fail("unavailable", "closed", "the call is closed")
+            self._inflight += 1
+        try:
+            while not self._closed:
+                try:
+                    self._requests.put(request, timeout=0.05)
+                    return
+                except queue.Full:
+                    continue
+            raise fail("unavailable", "closed", "the call is closed")
+        finally:
+            with self._state_lock:
+                self._inflight -= 1
 
     def _put_sentinel(self):
-        try:
-            self._requests.put_nowait(_END)
-        except queue.Full:
-            threading.Thread(target=self._requests.put,
-                             args=(_END,), daemon=True,
-                             name="virtax-request-sentinel").start()
+        # The sentinel must land after every send that passed the
+        # state check before end()/close(): enqueueing it first
+        # would silently drop that in-flight request while send()
+        # reported success.
+        def deliver():
+            while True:
+                with self._state_lock:
+                    idle = self._inflight == 0
+                if idle:
+                    break
+                threading.Event().wait(0.01)
+            self._requests.put(_END)
+        threading.Thread(target=deliver, daemon=True,
+                         name="virtax-request-sentinel").start()
 
     def end(self):
         with self._state_lock:
@@ -578,6 +599,11 @@ class AsyncProcess:
         self._out, self._err = _AsyncQueueIterable(), _AsyncQueueIterable()
         self.output, self.errors = self._out, self._err
         self._exit: asyncio.Future = asyncio.get_running_loop().create_future()
+        # Retrieve the exception in a done-callback so a process
+        # nobody wait()s on does not log "exception never
+        # retrieved"; wait() still raises it for real awaiters.
+        self._exit.add_done_callback(
+            lambda f: None if f.cancelled() else f.exception())
         self._task = asyncio.ensure_future(self._drain())
 
     def _finish(self, result):

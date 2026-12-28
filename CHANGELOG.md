@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Audit round 6 (medium/low, in-control): crafted-input hardening
+  across the SDK and scripts -- huge-int/surrogate values degrade
+  instead of crashing dashboard/CLI state/metrics, attestation
+  endpoint whitelists bundle fields, SSE frames normalized like
+  /api/events, eBPF verifier rejects extra preprocessor defines
+  that could redefine checked identifiers, guest-service socket
+  path refuses to delete a regular file, session/pairing tokens
+  out of dataclass reprs, wire-model parsers degrade malformed
+  containers instead of crashing or shredding strings
+  (SecretRef("ab") no longer unpacks), ingress point() validates
+  the target before mutating the restriction, configure_service
+  on a missing service and non-positive cpu/memory deltas refuse,
+  duplicate exec exit statuses and empty fs-write streams are
+  bad-response, gRPC channels bounded at 16MiB both ways,
+  explicitly configured missing descriptor fails instead of
+  silently falling back, ParseDict error text (which echoes
+  request values) no longer forwarded, stream close() wakes a
+  blocked iterator and the end sentinel lands after in-flight
+  sends, dist verifier refuses duplicate/escaping/symlink/device
+  members and malformed RECORD rows with streaming size-capped
+  hashes, duplicate CI pins refused and the secret-shape scan no
+  longer skips binary-looking files. Guest/host + Postgres live
+  proof, eBPF live load of the current sha, and traction remain
+  external and unclaimed.
+
 - Audit round 5 (deep, in-control categories): strict-bool gates
   everywhere a guard reads a flag (`force="false"`,
   `recursive="false"`, `acknowledge_data_disks="false"` and kin

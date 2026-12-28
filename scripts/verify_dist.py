@@ -60,10 +60,36 @@ def _banned(names) -> list:
     return [n for n in names if any(b in n for b in BANNED)]
 
 
+MAX_MEMBERS = 10000
+MAX_MEMBER_BYTES = 64 << 20
+MAX_TOTAL_BYTES = 256 << 20
+
+
 def check_wheel(path: Path, version: str) -> list:
     errors = []
     with zipfile.ZipFile(path) as wheel:
-        names = wheel.namelist()
+        infos = wheel.infolist()
+        names = [i.filename for i in infos]
+        if len(names) > MAX_MEMBERS:
+            errors.append(f"{path.name}: too many members")
+        if len(set(names)) != len(names):
+            errors.append(f"{path.name}: duplicate member names")
+        total = 0
+        for info in infos:
+            total += info.file_size
+            parts = Path(info.filename).parts
+            if info.filename.startswith("/") or ".." in parts:
+                errors.append(
+                    f"{path.name}: escaping member {info.filename}")
+            # Unix symlink entries carry S_IFLNK in external_attr.
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                errors.append(
+                    f"{path.name}: symlink member {info.filename}")
+            if info.file_size > MAX_MEMBER_BYTES:
+                errors.append(
+                    f"{path.name}: oversized member {info.filename}")
+        if total > MAX_TOTAL_BYTES:
+            errors.append(f"{path.name}: uncompressed total too large")
         for need in WHEEL_REQUIRED:
             if need not in names:
                 errors.append(f"{path.name}: missing {need}")
@@ -89,26 +115,50 @@ def check_wheel(path: Path, version: str) -> list:
         rows = list(csv.reader(io.StringIO(
             wheel.read(records[0]).decode("utf-8", "replace"))))
         listed = {row[0] for row in rows if row}
+        if len(listed) != len([r for r in rows if r]):
+            errors.append(f"{path.name}: duplicate RECORD rows")
         for name in names:
             if name not in listed:
                 errors.append(f"{path.name}: {name} not in RECORD")
         for row in rows:
-            if len(row) != 3 or not row[1]:
-                continue  # RECORD itself carries no hash
+            if not row:
+                continue
+            if len(row) != 3:
+                errors.append(f"{path.name}: malformed RECORD row")
+                continue
             name, digest, size = row
+            if not digest:
+                if not name.endswith(".dist-info/RECORD"):
+                    errors.append(
+                        f"{path.name}: RECORD row without hash {name}")
+                continue
+            if not size.isdigit():
+                errors.append(
+                    f"{path.name}: RECORD size not numeric {name}")
+                continue
             if name not in names:
                 errors.append(f"{path.name}: RECORD lists missing {name}")
                 continue
-            data = wheel.read(name)
+            digest_hash = hashlib.sha256()
+            size_seen = 0
+            with wheel.open(name) as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    size_seen += len(chunk)
+                    if size_seen > MAX_MEMBER_BYTES:
+                        break
+                    digest_hash.update(chunk)
+            if size_seen > MAX_MEMBER_BYTES:
+                errors.append(f"{path.name}: oversized member {name}")
+                continue
             algo, _, expected = digest.partition("=")
             if algo != "sha256":
                 errors.append(f"{path.name}: {name} hash algo {algo!r}")
                 continue
             actual = base64.urlsafe_b64encode(
-                hashlib.sha256(data).digest()).rstrip(b"=").decode()
+                digest_hash.digest()).rstrip(b"=").decode()
             if actual != expected:
                 errors.append(f"{path.name}: {name} RECORD hash mismatch")
-            if size.isdigit() and int(size) != len(data):
+            if int(size) != size_seen:
                 errors.append(f"{path.name}: {name} RECORD size mismatch")
     return errors
 
@@ -116,14 +166,29 @@ def check_wheel(path: Path, version: str) -> list:
 def check_sdist(path: Path, version: str) -> list:
     errors = []
     with tarfile.open(path, "r:*") as tar:
-        members = tar.getmembers()
-        names = [m.name for m in members]
-        for member in members:
+        names = []
+        total = 0
+        for member in tar:
+            names.append(member.name)
+            if len(names) > MAX_MEMBERS:
+                errors.append(f"{path.name}: too many members")
+                break
+            total += max(0, member.size)
             parts = Path(member.name).parts
             if member.name.startswith("/") or ".." in parts:
                 errors.append(f"{path.name}: escaping member {member.name}")
             if member.issym() or member.islnk():
                 errors.append(f"{path.name}: link member {member.name}")
+            if member.isdev() or member.isfifo():
+                errors.append(
+                    f"{path.name}: device/fifo member {member.name}")
+            if member.size > MAX_MEMBER_BYTES:
+                errors.append(
+                    f"{path.name}: oversized member {member.name}")
+        if len(set(names)) != len(names):
+            errors.append(f"{path.name}: duplicate member names")
+        if total > MAX_TOTAL_BYTES:
+            errors.append(f"{path.name}: uncompressed total too large")
         for suffix in SDIST_REQUIRED_SUFFIXES:
             if not any(n.endswith("/" + suffix) or n == suffix
                        for n in names):

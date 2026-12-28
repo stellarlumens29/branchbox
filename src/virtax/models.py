@@ -35,9 +35,21 @@ def _bool(value) -> bool:
     return value is True
 
 
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value, cap=1024) -> list:
+    return value[:cap] if isinstance(value, list) else []
+
+
+def _strs(value, cap=256) -> list:
+    return [v for v in _list(value, cap) if isinstance(v, str)]
+
+
 def _word(value: Any, prefix: str) -> str:
     if not isinstance(value, str):
-        return str(value)
+        return ""
     upper = prefix.upper() + "_"
     bare = value[len(upper):] if value.startswith(upper) else value
     return bare.lower().replace("_", "-")
@@ -68,14 +80,16 @@ def _point_disks(value: Any) -> dict[str, str]:
 def _described(wire: dict) -> dict:
     out: dict[str, Any] = {}
     if isinstance(wire.get("name"), str) and wire["name"]:
-        out["name"] = wire["name"]
+        out["name"] = wire["name"][:512]
     labels = wire.get("labels")
     if isinstance(labels, dict) and labels:
-        out["labels"] = {k: v for k, v in list(labels.items())[:128]
+        out["labels"] = {k[:128]: v[:512]
+                         for k, v in list(labels.items())[:128]
                          if isinstance(k, str) and isinstance(v, str)}
     tags = wire.get("tags")
     if isinstance(tags, list) and tags:
-        out["tags"] = [t for t in tags[:128] if isinstance(t, str)]
+        out["tags"] = [t[:128] for t in tags[:128]
+                       if isinstance(t, str)]
     return out
 
 
@@ -192,7 +206,7 @@ class Machine:
         env = {}
         raw_env = (inside.get("environment") or {}).get("env") \
             if isinstance(inside.get("environment"), dict) else None
-        for name, value in (raw_env.items()
+        for name, value in (list(raw_env.items())[:1024]
                             if isinstance(raw_env, dict) else []):
             if isinstance(value, str):
                 env[name] = value
@@ -212,12 +226,13 @@ class Machine:
                 if isinstance(cfg, str) and cfg:
                     import json as _json
                     try:
-                        cfg = _json.loads(cfg)
-                    except ValueError:
+                        cfg = _json.loads(cfg) if len(cfg) <= 1 << 20 else cfg
+                    except (ValueError, RecursionError):
                         pass
                 entry["config"] = cfg
             services.append(entry)
-        called = w.get("called_off") or None
+        called = w.get("called_off") if isinstance(
+            w.get("called_off"), dict) else None
         ended = None
         if w.get("ended") == "signal" or "signal" in w and w.get("ended"):
             ended = {"signal": w.get("signal", "")}
@@ -228,11 +243,13 @@ class Machine:
             phase=_word(w.get("phase", "stopped"), "phase"),
             wanted=_word(w.get("wanted", "stopped"), "phase"),
             cpus=_int(shape.get("cpus"), 1), memory=_int(shape.get("memory")),
-            on=w.get("on", ""), devices=list(shape.get("devices") or []),
-            command=list(run.get("command") or []), args=list(run.get("args") or []),
+            on=w.get("on", "") if isinstance(w.get("on", ""), str) else "",
+            devices=_list(shape.get("devices"), 256),
+            command=_strs(run.get("command"), 1024),
+            args=_strs(run.get("args"), 1024),
             waiting=w.get("waiting") or None,
             moving=w.get("moving") or None,
-            arriving_from=(w.get("arriving") or {}).get("from") or None,
+            arriving_from=_dict(w.get("arriving")).get("from") or None,
             held_still_at_most=(_int(w["held_still_at_most"])
                                 if "held_still_at_most" in w else None),
             called_off=({"doing": _word(called.get("doing", ""), "doing"),
@@ -250,7 +267,8 @@ class ExecResult:
 
     @property
     def text(self) -> str:
-        return self.output.decode(errors="replace")
+        return self.output.decode(errors="replace") \
+            if isinstance(self.output, (bytes, bytearray)) else ""
 
 
 @dataclass
@@ -305,7 +323,9 @@ def _time(value):
     if value is None or value == "":
         return None
     if isinstance(value, datetime):
-        return value
+        return value if value.tzinfo is not None \
+            and value.utcoffset() is not None \
+            else value.replace(tzinfo=timezone.utc)
     if isinstance(value, dict) and "seconds" in value:
         seconds = _int(value["seconds"], None)
         nanos = _int(value.get("nanos", 0), None)
@@ -325,10 +345,15 @@ def _time(value):
         except (OverflowError, OSError, ValueError):
             return None
     if isinstance(value, str):
+        if len(value) > 64:
+            return None
         try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
             return None
+        return parsed if parsed.tzinfo is not None \
+            and parsed.utcoffset() is not None \
+            else parsed.replace(tzinfo=timezone.utc)
     return None
 
 
@@ -361,11 +386,12 @@ class PublicRange:
     @classmethod
     def from_wire(cls, w):
         only = [{"from": _int(s.get("from")), "to": _int(s.get("to"))}
-                for s in w.get("only") or []]
+                for s in _list(w.get("only"), 256) if isinstance(s, dict)]
         return cls(name=w.get("name", ""), use=_word(w.get("use", "ports"), "range_use"),
-                   blocks=list(w.get("blocks") or []), only=only or None,
+                   blocks=_strs(w.get("blocks"), 1024), only=only or None,
                    held=[{"address": h.get("address", ""), "by": h.get("by", "")}
-                         for h in w.get("held") or []], raw=w)
+                         for h in _list(w.get("held"), 1024)
+                         if isinstance(h, dict)], raw=w)
 
 
 @dataclass
@@ -389,8 +415,9 @@ class PublicPort:
         return cls(id=w["id"], range=w.get("range", ""), address=w.get("address", ""),
                    port=_int(w.get("port")), protocol=_word(w.get("protocol", "tcp"), "protocol"),
                    to=({"machine": to.get("machine", ""), "net": to.get("net", ""),
-                        "port": _int(to.get("port"))} if to else None),
-                   from_=list(w["from"]) if w.get("from") else None,
+                        "port": _int(to.get("port"))}
+                       if isinstance(to, dict) else None),
+                   from_=_strs(w.get("from"), 1024) or None,
                    made=_time(w.get("made")), raw=w, **_described(w))
 
 
@@ -409,7 +436,7 @@ class SshKey:
     @classmethod
     def from_wire(cls, w):
         return cls(id=w["id"], key=w.get("key", ""), fingerprint=w.get("fingerprint", ""),
-                   users=list(w["users"]) if w.get("users") else None,
+                   users=_strs(w.get("users"), 256) or None,
                    made=_time(w.get("made")), raw=w, **_described(w))
 
 
@@ -432,13 +459,15 @@ class SshGateway:
 
     @classmethod
     def from_wire(cls, w):
-        hk = w.get("host_key") or {}
+        hk = _dict(w.get("host_key"))
         return cls(id=w["id"], range=w.get("range", ""), address=w.get("address", ""),
                    port=_int(w.get("port")), held=w.get("held", ""),
                    to=w.get("to") or None,
-                   from_=list(w["from"]) if w.get("from") else None,
+                   from_=_strs(w.get("from"), 1024) or None,
                    host_key={"key": hk.get("key", ""), "fingerprint": hk.get("fingerprint", "")},
-                   keys=[SshKey.from_wire(k) for k in w.get("keys") or []],
+                   keys=[SshKey.from_wire(k)
+                         for k in _list(w.get("keys"), 256)
+                         if isinstance(k, dict)],
                    made=_time(w.get("made")), raw=w, **_described(w))
 
 
@@ -465,16 +494,20 @@ class Host:
     def from_wire(cls, w):
         to = w.get("to")
         if w.get("dns") == "cluster" or (isinstance(w.get("dns"), dict) and "cluster" in w["dns"]):
-            zone = (w.get("cluster") or (w.get("dns") or {}).get("cluster") or {}).get("zone", "")
+            zone = _dict(w.get("cluster")
+                         or _dict(w.get("dns")).get("cluster")).get("zone", "")
             dns = {"by": "cluster", "zone": zone}
         else:
-            owner = w.get("owner") or (w.get("dns") or {}).get("owner") or {}
-            dns = {"by": "owner", "addresses": list(owner.get("addresses") or [])}
+            owner = _dict(w.get("owner")
+                          or _dict(w.get("dns")).get("owner"))
+            dns = {"by": "owner",
+                   "addresses": _strs(owner.get("addresses"), 256)}
         return cls(id=w["id"], hostname=w.get("hostname", ""),
                    mode=_word(w.get("mode", "http"), "mode"),
-                   to=({"machine": to.get("machine", ""), "port": _int(to.get("port"))} if to else None),
+                   to=({"machine": to.get("machine", ""), "port": _int(to.get("port"))}
+                       if isinstance(to, dict) else None),
                    certificate=w.get("certificate") or None,
-                   from_=list(w["from"]) if w.get("from") else None,
+                   from_=_strs(w.get("from"), 1024) or None,
                    proxy_protocol=(_bool(w["proxy_protocol"]) if "proxy_protocol" in w else None),
                    wakes=_bool(w.get("wakes")), dns=dns,
                    resolves=_bool(w.get("resolves")), ready=_bool(w.get("ready")),
@@ -493,7 +526,7 @@ class DnsRecord:
     @classmethod
     def from_wire(cls, w):
         return cls(name=w.get("name", ""), kind=_word(w.get("kind", ""), "record_kind"),
-                   values=list(w.get("values") or []), ttl=_int(w.get("ttl"), 300),
+                   values=_strs(w.get("values"), 256), ttl=_int(w.get("ttl"), 300),
                    by=_word(w.get("by", "caller"), "by"), raw=w)
 
 
@@ -512,9 +545,11 @@ class Zone:
     @classmethod
     def from_wire(cls, w):
         return cls(id=w["id"], domain=w.get("domain", ""),
-                   name_servers=list(w.get("name_servers") or []),
+                   name_servers=_strs(w.get("name_servers"), 256),
                    delegated=_bool(w.get("delegated")),
-                   records=[DnsRecord.from_wire(r) for r in w.get("records") or []],
+                   records=[DnsRecord.from_wire(r)
+                            for r in _list(w.get("records"), 1024)
+                            if isinstance(r, dict)],
                    raw=w, **_described(w))
 
 
@@ -529,8 +564,9 @@ class SecretRef:
             return w
         if isinstance(w, dict):
             return cls(store=w.get("store", ""), name=w.get("name", ""))
-        store, name = w
-        return cls(store=store, name=name)
+        if isinstance(w, (tuple, list)) and len(w) == 2:
+            return cls(store=w[0], name=w[1])
+        return cls(store="", name="")
 
 
 @dataclass
@@ -544,7 +580,7 @@ class SecretStore:
 
     @classmethod
     def from_wire(cls, w):
-        return cls(id=w["id"], secrets=list(w.get("secrets") or []),
+        return cls(id=w["id"], secrets=_strs(w.get("secrets"), 1024),
                    raw=w, **_described(w))
 
 
@@ -560,7 +596,8 @@ class Secret:
     @classmethod
     def from_wire(cls, w):
         return cls(store=w.get("store", ""), name=w.get("name", ""),
-                   set=_time(w.get("set")), used_by=list(w.get("used_by") or []), raw=w)
+                   set=_time(w.get("set")),
+                   used_by=_strs(w.get("used_by"), 256), raw=w)
 
 
 @dataclass
@@ -597,11 +634,12 @@ class Issuer:
     @classmethod
     def from_wire(cls, w, default=False):
         if "ca" in w or w.get("kind") == "ca":
-            ca = w.get("ca") or w
+            ca = _dict(w.get("ca")) or w
             return cls(name=ca.get("name", ""), kind="ca",
                        days=_int(ca.get("days"), 90), default=default, raw=w)
-        acme = w.get("acme") or w
-        challenges = acme.get("challenges") or ([acme["challenge"]] if acme.get("challenge") else [])
+        acme = _dict(w.get("acme")) or w
+        challenges = _list(acme.get("challenges"), 64) or (
+            [acme["challenge"]] if acme.get("challenge") else [])
         return cls(name=acme.get("name", ""), kind="acme",
                    directory=acme.get("directory"), email=acme.get("email") or None,
                    challenges=[_word(c, "challenge") for c in challenges],
@@ -624,7 +662,7 @@ class Certificate:
     @classmethod
     def from_wire(cls, w):
         if w.get("source") == "secrets" or "secrets" in w:
-            s = w.get("secrets") or {}
+            s = _dict(w.get("secrets"))
             source = {"kind": "secrets",
                       "certificate": SecretRef.from_wire(s.get("certificate") or {}),
                       "key": SecretRef.from_wire(s.get("key") or {})}
@@ -632,7 +670,8 @@ class Certificate:
             issuer = w.get("issuer") or {}
             source = {"kind": "issuer",
                       "issuer": issuer.get("issuer", "") if isinstance(issuer, dict) else issuer}
-        return cls(id=w["id"], hostnames=list(w.get("hostnames") or []), source=source,
+        return cls(id=w["id"], hostnames=_strs(w.get("hostnames"), 256),
+                   source=source,
                    state=_word(w.get("state", "pending"), "state"),
                    why=w.get("why") or None, expires=_time(w.get("expires")),
                    raw=w, **_described(w))
@@ -657,40 +696,43 @@ class Node:
 
     @classmethod
     def control_from_wire(cls, w, leader=None):
-        arch = (w.get("has") or {}).get("architecture")
+        arch = _dict(w.get("has")).get("architecture")
         return cls(kind="control", name=w.get("name", ""), at=w.get("at", ""),
                    leading=(w.get("name") == leader),
                    build=w.get("build") or None,
-                   applies=({"from": _int(w["applies"].get("from")),
-                             "to": _int(w["applies"].get("to"))}
-                            if w.get("applies") else None),
+                   applies=({"from": _int(_dict(w.get("applies")).get("from")),
+                             "to": _int(_dict(w.get("applies")).get("to"))}
+                            if isinstance(w.get("applies"), dict) else None),
                    architecture=_word(arch, "architecture") if arch else None, raw=w)
 
     @classmethod
     def member_from_wire(cls, w):
-        learner = w.get("node") or {}
+        learner = _dict(w.get("node"))
         kind = learner.get("kind") or ("worker" if "worker" in learner else "ingress")
-        inner = learner.get(kind) or {}
+        if kind not in ("worker", "ingress"):
+            kind = "worker" if "worker" in learner else "ingress"
+        inner = _dict(learner.get(kind))
         usage = {}
         for field_name in ("cpus", "memory_total", "memory_in_use", "memory_reclaimable",
                            "memory_given", "pool", "pool_free", "disk", "disk_used",
                            "disk_unpushed", "disk_cached", "memory_put_away", "put_away_room"):
             if field_name in w:
                 usage[field_name] = _int(w[field_name])
-        overcommit = w.get("overcommit") or {}
+        overcommit = _dict(w.get("overcommit"))
         if overcommit.get("most") == "disabled" and overcommit.get("disabled"):
             usage["overcommit"] = "disabled"
         elif overcommit.get("most") == "times":
             usage["overcommit"] = _int(overcommit.get("times"))
         if w.get("endpoint"):
             usage["endpoint"] = w["endpoint"]
-        arch = (w.get("has") or {}).get("architecture")
+        arch = _dict(w.get("has")).get("architecture")
         arch = _word(arch, "architecture") if arch else None
         has = None
         if arch and kind == "worker":
             has = {"architecture": arch}
             controllers = [_word(c, "interrupt_controller")
-                           for c in (w.get("has") or {}).get("interrupt_controllers") or []]
+                           for c in _list(_dict(w.get("has")).get(
+                               "interrupt_controllers"), 64)]
             if controllers:
                 has["interrupt_controllers"] = controllers
         return cls(kind=kind, name=inner.get("name", ""), at=inner.get("at", ""),
@@ -699,9 +741,9 @@ class Node:
                    placement=(_word(w["placement"], "placement")
                               if kind == "worker" and w.get("placement") else None),
                    build=w.get("build") or None,
-                   applies=({"from": _int(w["applies"].get("from")),
-                             "to": _int(w["applies"].get("to"))}
-                            if w.get("applies") else None),
+                   applies=({"from": _int(_dict(w.get("applies")).get("from")),
+                             "to": _int(_dict(w.get("applies")).get("to"))}
+                            if isinstance(w.get("applies"), dict) else None),
                    held=w.get("held") or None,
                    architecture=arch if kind == "ingress" else None,
                    has=has, usage=usage, raw=w)
@@ -718,14 +760,16 @@ class ClusterVersion:
     @classmethod
     def from_wire(cls, w):
         raise_ = None
-        if w.get("raise"):
+        if isinstance(w.get("raise"), dict):
             r = w["raise"]
             raise_ = {"to": _int(r.get("to")),
                       "waits_for": [{"node": x.get("node", ""),
                                      **({"applies": x["applies"]} if x.get("applies") else {})}
-                                    for x in r.get("waits_for") or []],
+                                    for x in _list(r.get("waits_for"), 1024)
+                                    if isinstance(x, dict)],
                       **({"due": _time(r["due"])} if r.get("due") else {})}
-        return cls(build=w.get("build", ""), differing=list(w.get("differing") or []),
+        return cls(build=w.get("build", ""),
+                   differing=_strs(w.get("differing"), 1024),
                    rules=max(1, _int(w.get("rules"))), raise_=raise_, raw=w)
 
 
@@ -740,8 +784,11 @@ class Pool:
         volumes = [{"volume": v.get("volume", ""), "size": _int(v.get("size")),
                     "used": _int(v.get("used")), "handed": _int(v.get("handed")),
                     "by": [{"node": b.get("node", ""), "handed": _int(b.get("handed")),
-                            "used": _int(b.get("used"))} for b in v.get("by") or []]}
-                   for v in w.get("volumes") or []]
+                            "used": _int(b.get("used"))}
+                           for b in _list(v.get("by"), 1024)
+                           if isinstance(b, dict)]}
+                   for v in _list(w.get("volumes"), 1024)
+                   if isinstance(v, dict)]
         return cls(volumes=volumes, reserve=_int(w.get("reserve")), raw=w)
 
 
@@ -760,7 +807,9 @@ class Totals:
     @classmethod
     def from_wire(cls, w):
         by_arch = []
-        for one in w.get("by_architecture") or []:
+        for one in _list(w.get("by_architecture"), 64):
+            if not isinstance(one, dict):
+                continue
             arch = _word(one.get("architecture", ""), "architecture")
             if arch in ("x86-64", "arm64"):
                 by_arch.append({"architecture": arch, "workers": _int(one.get("workers")),
@@ -796,7 +845,9 @@ class ClusterEvent:
         """None for event kinds the TS surface does not expose (changed,
         node_placement), mirroring eventOut."""
         kind = w.get("what", "")
-        body = w.get(kind) or {}
+        if not isinstance(kind, str):
+            return None
+        body = _dict(w.get(kind))
         out = cls(at=_int(w.get("at")), what=kind.replace("_", "-"),
                   time=_time(w.get("time")), raw=w)
         if kind in ("machine_created", "machine_removed"):
@@ -839,14 +890,15 @@ class Person:
 
     @classmethod
     def from_wire(cls, w):
-        w = w or {}
+        w = _dict(w)
         return cls(id=w.get("id", ""), email=w.get("email", ""),
                    name=w.get("name") or None, raw=w)
 
 
 @dataclass
 class Session:
-    token: str
+    # repr=False: a session token in a log line is a leaked credential.
+    token: str = field(repr=False)
     person: Person
     until: datetime | None = None
     raw: dict = field(default_factory=dict, repr=False)
@@ -888,8 +940,10 @@ class GuestService:
     @classmethod
     def from_wire(cls, w):
         return cls(name=w.get("name", ""),
-                   hooks=[_word(h, "hook") for h in w.get("hooks") or []],
-                   image=w.get("image", ""), command=list(w.get("command") or []),
+                   hooks=[_word(h, "hook")
+                          for h in _list(w.get("hooks"), 64)],
+                   image=w.get("image", ""),
+                   command=_strs(w.get("command"), 1024),
                    keeps=w.get("keeps") or None, raw=w)
 
 
@@ -909,7 +963,7 @@ class HostService:
     def from_wire(cls, w):
         import json as _json
         env = {}
-        for name, value in (w.get("variables") or {}).items():
+        for name, value in list(_dict(w.get("variables")).items())[:1024]:
             if isinstance(value, dict) and value.get("secret"):
                 env[name] = SecretRef.from_wire(value["secret"])
             elif isinstance(value, dict):
@@ -919,15 +973,16 @@ class HostService:
         config = w.get("config")
         if isinstance(config, str) and config:
             try:
-                config = _json.loads(config)
-            except ValueError:
+                config = _json.loads(config) \
+                    if len(config) <= 1 << 20 else config
+            except (ValueError, RecursionError):
                 pass
         return cls(name=w.get("name", ""), address=w.get("at", ""),
                    image=w.get("image", ""),
-                   command=list(w["command"]) if w.get("command") else None,
-                   args=list(w["args"]) if w.get("args") else None,
+                   command=_strs(w.get("command"), 1024) or None,
+                   args=_strs(w.get("args"), 1024) or None,
                    config=config, env=env or None,
-                   env_from=list(w["env_from"]) if w.get("env_from") else None, raw=w)
+                   env_from=_strs(w.get("env_from"), 256) or None, raw=w)
 
 
 @dataclass
@@ -954,17 +1009,20 @@ class UsageReport:
 
     @classmethod
     def from_wire(cls, w):
-        lic = w.get("license") or {}
+        lic = _dict(w.get("license"))
         state = lic.get("state", "none")
         if state in ("valid", "expiring_soon", "grace", "expired"):
-            one = lic.get(state) or {}
+            one = _dict(lic.get(state))
             license_ = {"state": state.replace("_", "-"), "id": one.get("id", ""),
                         "licensee": one.get("licensee", ""),
-                        "features": [_word(f, "feature") for f in one.get("features") or []]}
+                        "features": [_word(f, "feature")
+                                     for f in _list(one.get("features"), 256)]}
         else:
             license_ = {"state": "rejected" if state == "rejected" else "none"}
         nodes = []
-        for n in w.get("nodes") or []:
+        for n in _list(w.get("nodes"), 4096):
+            if not isinstance(n, dict):
+                continue
             node = {"kind": _word(n.get("kind", ""), "node_kind")}
             if "cpus" in n:
                 node["cpus"] = _int(n["cpus"])
@@ -1019,7 +1077,8 @@ class License:
             grace=_int(w.get("grace")),
             terms=_word(w["terms"], "terms") if w.get("terms") else None,
             cluster=w.get("cluster") or None,
-            features=[_word(f, "feature") for f in w.get("features") or []],
+            features=[_word(f, "feature")
+                      for f in _list(w.get("features"), 256)],
             raw=w)
 
 
@@ -1045,13 +1104,13 @@ class LicenseSeen:
                     break
         cluster = w.get("cluster") or None
         if state == "rejected":
-            why = (w.get("rejected") or {}).get("why", "")
+            why = _dict(w.get("rejected")).get("why", "")
             return cls(state="rejected", cluster=cluster,
                        why=_word(why, "rejection") if why else None, raw=w)
         if state in ("valid", "expiring_soon", "grace", "expired"):
-            held = w.get(state) or {}
+            held = _dict(w.get(state))
             return cls(state=state.replace("_", "-"), cluster=cluster,
-                       license=License.from_wire(held.get("license") or {}),
+                       license=License.from_wire(_dict(held.get("license"))),
                        raw=w)
         return cls(state="none", cluster=cluster, raw=w)
 

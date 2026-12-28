@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 from concurrent import futures
 from pathlib import Path
@@ -97,10 +98,13 @@ def serve_guest_service(contract, *, args=None, methods=None,
     def configure(request, context):
         wire = _to_wire(request)
         config = wire.get("config")
+        if isinstance(config, str) and len(config) > 1 << 20:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                          "config too large")
         if config:
             try:
                 config = json.loads(config)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 pass  # TS keeps the raw string when it is not JSON
         why_raw = wire.get("why")
         if why_raw in (None, "", "WHY_STARTED"):
@@ -110,9 +114,6 @@ def serve_guest_service(contract, *, args=None, methods=None,
         else:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT,
                           "unknown configure why")
-        if isinstance(config, str) and len(config) > 1 << 20:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT,
-                          "config too large")
         try:
             contract.init(config=config, machine=wire.get("machine", ""),
                           why=why)
@@ -199,7 +200,18 @@ def serve_guest_service(contract, *, args=None, methods=None,
     parent = Path(socket).parent
     if str(parent) not in ("", "."):
         parent.mkdir(parents=True, exist_ok=True)
-    Path(socket).unlink(missing_ok=True)
+    # Only a stale socket may be unlinked: a regular file/dir at the
+    # path is operator data, never ours to delete on a typo'd argv.
+    try:
+        existing = os.lstat(socket)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        if not stat.S_ISSOCK(existing.st_mode):
+            raise fail("invalid", "socket-path-occupied",
+                       f"guest service socket path {socket} exists "
+                       "and is not a socket; refusing to unlink it")
+        Path(socket).unlink()
     # Owner-only socket: with a default umask other local users
     # could call Configure/Hook/methods on this service.
     old_umask = os.umask(0o077)
@@ -331,9 +343,9 @@ def host_service_runtime(*, args=None,
 
     listen, config_path, worker = (given("listen"), given("config"),
                                    given("worker"))
-    unknown = [a for a in argv if a.startswith("--")
-               and not a.startswith(("--listen=", "--config=",
-                                     "--worker="))]
+    unknown = [a for a in argv
+               if not a.startswith(("--listen=", "--config=",
+                                    "--worker="))]
     if unknown:
         raise fail("invalid", "not-a-host-service",
                    f"unknown host service arguments: {unknown}")

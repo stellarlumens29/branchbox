@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable
 
 from .convert import (block_device, bytes_in, create_machine_request,
@@ -33,6 +33,12 @@ from .convert import (bounded_str as _bounded_str, hostname as _hostname,
                       ip_address_str as _ip_str, opt_bool as _opt_bool,
                       str_list as _str_list, strict_bool as _strict_bool,
                       wait_params as _wait_params)
+
+
+def _positive_int(value, what):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{what} must be a positive int")
+    return value
 
 
 def _deadline(timeout, poll_interval=0.25):
@@ -67,7 +73,9 @@ def _exec_spec(command, cwd=None, env=None, user=None, timeout=None,
                     or "seconds" not in timeout or any(
                         isinstance(timeout[k], bool)
                         or not isinstance(timeout[k], int)
-                        or timeout[k] < 0 for k in timeout):
+                        or timeout[k] < 0 for k in timeout) \
+                    or timeout["seconds"] > 7 * 86400 \
+                    or timeout.get("nanos", 0) > 999_999_999:
                 raise ValueError(f"bad exec timeout: {timeout!r}")
             spec["timeout"] = dict(timeout)
         elif isinstance(timeout, bool) \
@@ -211,8 +219,8 @@ class Networks:
         out = []
         for m in machines.list(network=nid):
             for d in m.devices:
-                net = d.get("net") or {}
-                if isinstance(d, dict) and isinstance(net, dict) \
+                net = d.get("net") if isinstance(d, dict) else None
+                if isinstance(net, dict) \
                         and net.get("network") == nid and net.get("address"):
                     import ipaddress as _ipa
                     try:
@@ -323,7 +331,7 @@ class Disks:
     def pin(self, disk, *, on=None):
         return Disk.from_wire(self._t.unary(
             "Disk", "Pin", {"disk": ref(disk),
-                            "on": _str_list(on or [], "on (node names)",
+                            "on": _str_list([] if on is None else on, "on (node names)",
                                             max_items=256)}))
 
     def unpin(self, disk):
@@ -373,7 +381,7 @@ class Points:
     def pin(self, point, *, on=None):
         return Point.from_wire(self._t.unary(
             "Point", "Pin", {"point": ref(point),
-                             "on": _str_list(on or [], "on (node names)",
+                             "on": _str_list([] if on is None else on, "on (node names)",
                                              max_items=256)}))
 
     def unpin(self, point):
@@ -510,13 +518,17 @@ class MachineFs:
             start["mode"] = mode
         if user is not None:
             start["user"] = _bounded_str(user, "user", max_len=128)
-        requests = [{"start": start}] + [
-            {"chunk": {"bytes": raw[i:i + 65536]}}
-            for i in range(0, len(raw), 65536)] or [{"start": start}]
+        def requests():
+            yield {"start": start}
+            for i in range(0, len(raw), 65536):
+                yield {"chunk": {"bytes": raw[i:i + 65536]}}
         entry = None
-        for item in self._t.bidi("Fs", "Write", requests):
+        for item in self._t.bidi("Fs", "Write", requests()):
             entry = item
-        return FsEntry.from_wire(entry or {})
+        if not isinstance(entry, dict) or not entry:
+            raise fail("unavailable", "bad-response",
+                       "file write stream ended without an entry")
+        return FsEntry.from_wire(entry)
 
     def stat(self, machine, path, *, user=None) -> FsEntry:
         req = {"machine": ref(machine), "path": _path_bytes(path)}
@@ -578,8 +590,8 @@ class MachineFs:
 
     def realpath(self, machine, path, *, user=None) -> str:
         req = {"machine": ref(machine), "path": _path_bytes(path)}
-        if user:
-            req["user"] = user
+        if user is not None:
+            req["user"] = _bounded_str(user, "user", max_len=128)
         ans = self._t.unary("Fs", "Realpath", req)
         p = ans.get("path", b"")
         return p.decode(errors="surrogateescape") if isinstance(p, (bytes, bytearray)) else _b64(p).decode(errors="surrogateescape")
@@ -624,14 +636,18 @@ class Machines:
     def _device_state(self, machine, kind, name):
         current = self.get(machine)
         for device in current.devices:
-            body = device.get(kind)
-            if body and body.get("name") == name:
+            body = device.get(kind) if isinstance(device, dict) else None
+            if isinstance(body, dict) and body.get("name") == name:
                 state = {"kind": kind, **body}
                 if kind == "net" and body.get("address"):
-                    octets = body["address"].split(".")
-                    if len(octets) == 4:
+                    import ipaddress as _ipa
+                    try:
+                        addr = _ipa.ip_address(body["address"])
+                    except (ValueError, TypeError):
+                        addr = None
+                    if addr is not None and addr.version == 4:
                         state["mac"] = "02:00:" + ":".join(
-                            f"{int(o):02x}" for o in octets)
+                            f"{o:02x}" for o in addr.packed)
                 return state
         raise fail("missing", "no-such-device",
                    f"the machine has no {kind} device named {name}",
@@ -1076,9 +1092,15 @@ class Machines:
         current = self.get(machine)
         services = services_out(
             (current.raw.get("inside") or {}).get("services"))
+        found = False
         for entry in services:
             if entry["service"] == service:
                 entry["config"] = config
+                found = True
+        if not found:
+            raise fail("missing", "no-such-service",
+                       f"machine has no service {service!r} to configure",
+                       service=service if isinstance(service, str) else None)
         return self._set_services(machine, services)
 
     def remove_service(self, machine, service):
@@ -1090,19 +1112,19 @@ class Machines:
 
     def add_cpu(self, machine, count=1):
         current = self.get(machine)
-        return self.resize(machine, cpus=current.cpus + count)
+        return self.resize(machine, cpus=current.cpus + _positive_int(count, 'count'))
 
     def remove_cpu(self, machine, count=1):
         current = self.get(machine)
-        return self.resize(machine, cpus=current.cpus - count)
+        return self.resize(machine, cpus=current.cpus - _positive_int(count, 'count'))
 
     def add_memory(self, machine, amount):
         current = self.get(machine)
-        return self.resize(machine, memory=current.memory + amount)
+        return self.resize(machine, memory=current.memory + _positive_int(amount, 'amount'))
 
     def remove_memory(self, machine, amount):
         current = self.get(machine)
-        return self.resize(machine, memory=current.memory - amount)
+        return self.resize(machine, memory=current.memory - _positive_int(amount, 'amount'))
 
     def exec(self, machine, command: Iterable[str], *, input=None, cwd=None,
              env=None, user=None, timeout=None, keep=None, as_=None,
@@ -1140,6 +1162,9 @@ class Machines:
                             received=received)
                     sink.append(chunk)
             if "exited" in item:
+                if code is not None:
+                    raise fail("unavailable", "bad-response",
+                               "exec stream sent two exit statuses")
                 exited = item["exited"] if isinstance(
                     item["exited"], dict) else {}
                 raw_code = exited.get("code", 128)
@@ -1242,8 +1267,8 @@ class SignIn:
     closed once the wait finishes, exactly like TS."""
     code: str
     at: str
-    _client: "Client"
-    _pairing: str
+    _client: "Client" = field(repr=False)
+    _pairing: str = field(repr=False)
 
     def session(self):
         try:

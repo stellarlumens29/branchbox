@@ -40,6 +40,7 @@ import secrets
 import threading
 import time
 import warnings
+from itertools import islice
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -66,8 +67,8 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def __init__(self, *args, max_connections=MAX_CONNECTIONS, **kw):
         if isinstance(max_connections, bool) or \
                 not isinstance(max_connections, int) or \
-                max_connections < 1:
-            raise ValueError("max_connections must be an int >= 1")
+                not 1 <= max_connections <= 4096:
+            raise ValueError("max_connections must be an int in 1..4096")
         self._connection_slots = threading.BoundedSemaphore(
             max_connections)
         super().__init__(*args, **kw)
@@ -113,6 +114,10 @@ def _num(value, default=0):
     inject markup/metrics or crash rendering via numeric fields."""
     if isinstance(value,bool) or not isinstance(value,(int,float)):
         return default
+    if isinstance(value,int):
+        # math.isfinite(10**400) raises OverflowError: a crafted
+        # counter must degrade to default, not 500 the dashboard.
+        return value if abs(value) <= 10**18 else default
     return value if math.isfinite(value) else default
 
 
@@ -135,6 +140,7 @@ def _clean_text(value, max_len=MAX_LABEL_CHARS):
         return None
     return "".join(
         c if ord(c) >= 32 and ord(c) != 127
+        and not 0xD800 <= ord(c) <= 0xDFFF
         and not (0x202A <= ord(c) <= 0x202E)
         and not (0x2066 <= ord(c) <= 0x2069)
         and ord(c) not in (0x200B, 0x200E, 0x200F, 0xFEFF) else " "
@@ -164,7 +170,7 @@ def _coerce(snapshot):
     if not isinstance(raw_branches, dict):
         raw_branches = {}
     branches = {}
-    for n, m in list(raw_branches.items())[:MAX_SNAPSHOT_BRANCHES]:
+    for n, m in islice(raw_branches.items(), MAX_SNAPSHOT_BRANCHES):
         name = _clean_text(n) if isinstance(n, str) else None
         if not name or name in branches:
             continue  # truncation collisions never overwrite a row
@@ -240,7 +246,7 @@ def _coerce(snapshot):
                            if isinstance(v, str) else _num(v, None)
                            if isinstance(v, (int, float))
                            and not isinstance(v, bool) else None
-                           for k, v in list(detail.items())[:32]}
+                           for k, v in islice(detail.items(), 32)}
                 if isinstance(detail, dict) else {}})
     return {
         "generated_at": _num(snapshot.get("generated_at")),
@@ -513,7 +519,8 @@ def _snapshot(box):
                              "attestation": {"timeline_digest": "0" * 64,
                                              "chain_verified": False,
                                              "steps": 0}}
-                         for n, m in summary["branches"].items()},
+                         for n, m in islice(summary["branches"].items(),
+                                                MAX_SNAPSHOT_BRANCHES)},
             "events": [], "event_seq": 0,
             "note": summary.get("note", "")})
 
@@ -696,8 +703,52 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
                                       else branch["attestation"])
                             if not isinstance(bundle, dict):
                                 bundle = branch["attestation"]
+                            # Whitelist like every other surface: a
+                            # crafted box.attestation() must not ride
+                            # arbitrary keys/values (or non-JSON) out.
+                            clean = {}
+                            for k in ("version", "branch", "machine",
+                                      "point", "parent", "egress",
+                                      "marker_sha256", "network",
+                                      "state", "timeline_digest"):
+                                v = bundle.get(k)
+                                clean[k] = _clean_text(v, 512) \
+                                    if isinstance(v, str) else None
+                            clean["version"] = _int(bundle.get("version"))
+                            clean["execs"] = max(0, _int(bundle.get("execs")))
+                            clean["verified"] = bundle.get("verified") is True
+                            # Timeline is part of the verifiable
+                            # bundle: keep it, bounded and JSON-safe
+                            # per step, or verify_attestation on the
+                            # served bundle could never pass.
+                            steps = []
+                            raw_steps = bundle.get("timeline")
+                            if isinstance(raw_steps, list):
+                                for step in raw_steps[:10000]:
+                                    if not isinstance(step, dict) \
+                                            or len(step) > 64:
+                                        steps.append(
+                                            {"invalid_step": "malformed"})
+                                        continue
+                                    try:
+                                        encoded = json.dumps(
+                                            step, sort_keys=True,
+                                            allow_nan=False)
+                                        encoded.encode("utf-8")
+                                    except (TypeError, ValueError,
+                                            RecursionError,
+                                            UnicodeEncodeError):
+                                        steps.append(
+                                            {"invalid_step":
+                                             "unserialisable"})
+                                        continue
+                                    steps.append(
+                                        dict(step)
+                                        if len(encoded) <= 65536 else
+                                        {"invalid_step": "oversized"})
+                            clean["timeline"] = steps
                             return self._json(
-                                200, {**bundle, "chain_verified":
+                                200, {**clean, "chain_verified":
                                       branch["attestation"]
                                       ["chain_verified"]}, head=head)
                         return self._json(200, {"branch": name, **branch},
@@ -745,10 +796,16 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
                 deadline = time.monotonic() + 3600  # recycle hourly
                 last_beat = time.monotonic()
                 while True:
-                    events = (box.events(since=since, limit=200)
-                              if hasattr(box, "events") else [])
-                    if not isinstance(events, list):
-                        events = []
+                    try:
+                        events = (box.events(since=since, limit=200)
+                                  if hasattr(box, "events") else [])
+                    except Exception:
+                        return  # journal broke: close, never spin/crash
+                    # Normalized like /api/events: a crafted journal
+                    # row (huge/circular/non-JSON) must not blow up
+                    # frame construction or leak arbitrary keys.
+                    events = _coerce({"events": events})["events"] \
+                        if isinstance(events, list) else []
                     for event in events[:200]:
                         seq = _int(event.get("seq"), since)
                         if seq <= since:

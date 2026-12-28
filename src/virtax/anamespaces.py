@@ -28,7 +28,7 @@ class AsyncRanges:
         self._t = t
 
     async def get(self, range):
-        return PublicRange.from_wire(await self._t.unary("Range", "Get", {"range": range}))
+        return PublicRange.from_wire(await self._t.unary("Range", "Get", {"range": bounded_str(range, "range")}))
 
     async def list(self):
         ans = await self._t.unary("Range", "List", {})
@@ -74,6 +74,7 @@ class AsyncPorts:
 
     async def point(self, port, to=None, from_=None):
         # Async mirror of the sync publish gate (see namespaces).
+        validated_to = target_in(to) if to is not None else None
         if from_ is not None:
             await self.allow(port, from_)
         if to is not None:
@@ -85,7 +86,7 @@ class AsyncPorts:
                     "allow() first")
         req = {"port": ref(port)}
         if to is not None:
-            req["to"] = target_in(to)
+            req["to"] = validated_to
         return PublicPort.from_wire(await self._t.unary("Port", "Point", req))
 
     async def allow(self, port, from_=None):
@@ -136,6 +137,7 @@ class AsyncGateways:
             "gateway": ref(gateway), **describing(name, labels, tags)}))
 
     async def point(self, gateway, to=None, from_=None):
+        validated_to = ref(to) if to is not None else None
         if from_ is not None:
             await self.allow(gateway, from_)
         if to is not None:
@@ -147,7 +149,7 @@ class AsyncGateways:
                     "allow() first")
         req = {"gateway": ref(gateway)}
         if to is not None:
-            req["to"] = ref(to)
+            req["to"] = validated_to
         return SshGateway.from_wire(await self._t.unary("Gateway", "Point", req))
 
     async def allow(self, gateway, from_=None):
@@ -163,7 +165,7 @@ class AsyncGateways:
         return SshKey.from_wire(await self._t.unary("Gateway", "Authorize", {
             "gateway": ref(gateway),
             "key": bounded_str(key, "ssh key", max_len=16384),
-            "users": str_list(users or [], "users", max_items=256,
+            "users": str_list([] if users is None else users, "users", max_items=256,
                               max_len=128),
             **describing(name, labels, tags)}))
 
@@ -217,6 +219,7 @@ class AsyncHosts:
             "host": ref(host), **describing(name, labels, tags)}))
 
     async def point(self, host, to=None, from_=None):
+        validated_to = host_target_in(to) if to is not None else None
         if from_ is not None:
             await self.allow(host, from_)
         if to is not None:
@@ -228,7 +231,7 @@ class AsyncHosts:
                     "allow() first")
         req = {"host": ref(host)}
         if to is not None:
-            req["to"] = host_target_in(to)
+            req["to"] = validated_to
         return Host.from_wire(await self._t.unary("Host", "Point", req))
 
     async def certify(self, host, certificate):
@@ -436,7 +439,8 @@ class AsyncSecrets:
 
     @staticmethod
     def ref(store, name):
-        return SecretRef(store=ref(store), name=name)
+        return SecretRef(store=ref(store),
+                         name=bounded_str(name, "secret name", max_len=512))
 
 
 class AsyncRegistryCredentials:
@@ -597,7 +601,7 @@ class AsyncNodes:
                 and (membership is None or n.membership == membership)]
 
     async def get(self, node):
-        ans = await self._t.unary("Cluster", "Node", {"node": node})
+        ans = await self._t.unary("Cluster", "Node", {"node": bounded_str(node, "node")})
         if ans.get("node") == "member" or "member" in ans:
             return Node.member_from_wire(ans.get("member") or {})
         leader = await self._t.unary("Cluster", "Nodes", {}).get("leader")
@@ -639,18 +643,18 @@ class AsyncNodes:
 
     async def undrain(self, node):
         return Node.member_from_wire(
-            await self._t.unary("Cluster", "Undrain", {"node": node}))
+            await self._t.unary("Cluster", "Undrain", {"node": bounded_str(node, "node")}))
 
     async def exclude(self, node):
         return Node.member_from_wire(
-            await self._t.unary("Cluster", "Exclude", {"node": node}))
+            await self._t.unary("Cluster", "Exclude", {"node": bounded_str(node, "node")}))
 
     async def include(self, node):
         return Node.member_from_wire(
-            await self._t.unary("Cluster", "Include", {"node": node}))
+            await self._t.unary("Cluster", "Include", {"node": bounded_str(node, "node")}))
 
     async def leave(self, node):
-        await self._t.unary("Cluster", "Leave", {"node": node})
+        await self._t.unary("Cluster", "Leave", {"node": bounded_str(node, "node")})
 
 
 class AsyncCluster:
