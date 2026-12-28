@@ -1,0 +1,78 @@
+name: ci
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: unit tests (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install exact-pinned CI deps
+        run: python -m pip install -r requirements-ci.txt
+      - name: Supply-chain contract (pins, permissions, bounds, secrets)
+        run: python scripts/check_supply_chain.py
+      - name: Byte-compile everything shipped
+        run: python -m compileall -q src examples tests
+      - name: Run full test suite (no cluster, no network, no credentials)
+        run: PYTHONPATH=src python -m unittest discover -s tests
+
+  build:
+    name: sdist + wheel contents
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install exact-pinned CI deps
+        run: python -m pip install -r requirements-ci.txt
+      - name: Supply-chain contract (pins, permissions, bounds, secrets)
+        run: python scripts/check_supply_chain.py
+      - name: Build distributions (reproducible timestamp)
+        env:
+          SOURCE_DATE_EPOCH: "1767225600"
+        run: python -m build
+      - name: Wheel must carry descriptor, py.typed, license; no state/secrets
+        run: |
+          python - <<'EOF'
+          import glob, zipfile
+          wheel = glob.glob("dist/*.whl")
+          assert len(wheel) == 1, wheel
+          names = zipfile.ZipFile(wheel[0]).namelist()
+          for need in ("virtax/descriptor.bin", "virtax/py.typed",
+                       "branchbox/py.typed"):
+              assert need in names, need
+          assert any(n.endswith("LICENSE") for n in names), names
+          banned = (".virtax-state", ".env", "branchbox-state")
+          assert not [n for n in names if any(b in n for b in banned)], names
+          print("wheel ok:", len(names), "files")
+          EOF
+      - name: Full distribution contract (RECORD hashes, sdist contents)
+        run: python scripts/verify_dist.py
+      - name: SBOM (declared bounds + exact pins + dist hashes)
+        run: python scripts/generate_sbom.py --out sbom.cdx.json dist/*.whl dist/*.tar.gz
