@@ -45,6 +45,11 @@
    (docs/LIVE_PROOF_RUNNER.md).
 10. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
 
+28 Dec live update: cluster on virtax 0.1.25, eBPF leg passed again
+in live-proof runs, proof image slimmed 224 MB to 40.8 MB, guest echo
+serving (attempts=2), Postgres guest init row=42; host probe and
+Postgres fork still pending, not claimed. CI active and green.
+
 Honest gaps: guest/host runtimes not yet proven in live service
 slots (unix-socket round-trip proven, live slot not yet); bug-hunt
 v3 cases not yet rerun on a real cluster (first run reproduced

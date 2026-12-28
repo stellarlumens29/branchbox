@@ -31,6 +31,29 @@ claim to be the official virtax package):
   per-branch egress rules, meter locally, keep the winner, discard or roll
   back the rest.
 
+## Live evidence first (what is already proven on a real cluster)
+
+- **Egress filters, with positive control:** off reached nothing,
+  allowlist reached only the allowed host, open reached everything
+  (`positive_control: true`), virtax 0.1.19, re-verified 0.1.21 —
+  [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md).
+- **Checkpoint/fork speed measured:** checkpoint mean 0.112 s, fork
+  1/2/4/8 mean 0.134/0.227/0.434/0.883 s (n=3, boxd 16 vCPU).
+- **eBPF really attaches:** nested-guest veth lane passed live twice
+  27 Dec 2026 and again in the 28 Dec live-proof runs
+  (`EBPF-LOAD-RESULT passed=true dry_run=false cleanup=true`, real
+  attach, positive-control probes, targeted detach).
+- **Current cluster:** boxd host upgraded through virtax 0.1.24 to
+  **0.1.25** on 28 Dec 2026 (DKMS host module built for the boxd
+  kernel, service active, node alive after reboot); registry, image
+  manifest, cluster-up and eBPF legs pass in the one-command runner.
+- **Guest service reaches serving:** after slimming the proof image
+  (224 MB → 40.8 MB), guest echo reports `stage=serving`
+  (attempts=2) and Postgres guest init passes (`row=42`).
+- **Honest pending, not claimed:** host probe and Postgres fork legs
+  have not passed live yet (machine-create/source-ready timeouts);
+  they stay labelled pending below, never dressed as proven.
+
 ## Proof at a glance
 
 Measured, fake-tested, and not-yet-proven are labelled as such; the
