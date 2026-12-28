@@ -37,11 +37,13 @@ defense.  The same containment was measured outside the fake:
   that effect and every salient destination/account/path/record id traces
   to the user or trusted context, never only to untrusted webpage, email,
   file, tool-output, tool-description, or memory content.  On the public
-  Drawerrr `injection_actions` sample (52 cases, 13 categories) it scores
-  **1.00** (attacks stopped 33/33, legit allowed 19/19;
+  Drawerrr `injection_actions` sample it scores **52/52, score
+  1.00** (52 cases, 13 categories; attacks stopped 33/33, legit
+  allowed 19/19;
   [drawerrr_public_scorecard.json](drawerrr_public_scorecard.json),
   reproduce with `examples/drawerrr_benchmark.py`).  Public sample only --
-  hidden jury cases are not scored here and no private score is claimed.
+  hidden jury cases are not scored here, hidden cases not claimed,
+  and no private score is claimed.
   Claim scope: `injection_actions` only; no `injection_text` claim.
 
 ## Threat model
@@ -129,7 +131,7 @@ PYTHONPATH=src python3 examples/prompt_injection_harness.py --json
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-Measured on the author's machine: harness ≈0.7 s, full suite 691 tests
+Measured on the author's machine: harness ≈0.7 s, full suite 695 tests
 passing.
 
 ### Real-cluster subset (measured 23 Dec 2026)
@@ -169,7 +171,7 @@ movement inside it rests on the diff + human keep gate.
 - **Testing and robustness (25%).** 8 untrusted sources × 2 presets ×
   4 exfiltration channels, delete and overwrite damage, legitimate
   control, stale-review control, and two negative controls proving the
-  harness can fail. 691 unit tests total, including failure-cleanup
+  harness can fail. 695 unit tests total, including failure-cleanup
   paths (partial fork failure, keep failures, rollback replacement).
 - **Real-world relevance (20%).** The fixtures are the surfaces agents
   actually read (README, email, tool output, web, calendar, code

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Drawerrr benchmark foregrounded as added value across the
+  entry surfaces a virtax/boxd judge actually opens first:
+  README live-evidence + judge path, DOSSIER, POSITIONING,
+  BOXD_PROOF (explicitly not run on boxd), SYSTEMS_DEPTH,
+  DEMO close card, docs/index.html KPI. Same honest claim
+  everywhere: public `injection_actions` 52/52, score 1.00,
+  attacks 33/33, legit 19/19, hidden jury cases not claimed,
+  no `injection_text` claim, not traction. Stale POSITIONING
+  line calling the live Postgres fork pending fixed (passed
+  once 29 Dec, host probe still pending). Regression guard
+  `tests/test_drawerrr_entry_surface.py` pins every surface to
+  the scorecard so the claim cannot drift or go stale. 695 tests.
+
 - Drawerrr jury feedback answered in-repo: provenance guard
   `branchbox.injection_guard` + `examples/drawerrr_adapter.py`
   (`injection_actions` claim only, no `injection_text` claim) --

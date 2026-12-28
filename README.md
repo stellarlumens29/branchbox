@@ -58,6 +58,21 @@ claim to be the official virtax package):
   registry/pre-pull/pool-cleanup plus bounded cut-short fork
   retry and exec marker hashing (now in this repo). Not yet
   3x consecutive, labelled as one run, never inflated.
+- **Independent jury benchmark as added value (Drawerrr):** the
+  Drawerrr jury (Bohdan) asked to see the defense beyond the
+  in-memory fake; the answer is now in this repo, not just in
+  the fake matrix. A provenance guard
+  (`branchbox.injection_guard`, adapter
+  `examples/drawerrr_adapter.py`) claims `injection_actions`
+  only and scores **52/52, score 1.00** on the public Drawerrr
+  sample (attacks stopped 33/33, legit allowed 19/19, 13
+  categories; [scorecard](docs/drawerrr_public_scorecard.json),
+  reproduce with `examples/drawerrr_benchmark.py`). Hidden jury
+  cases are not claimed and no `injection_text` claim is made.
+  For the virtax entry this is external, jury-shaped validation
+  of the containment lane on top of the boxd egress positive
+  control above — not traction, and not a substitute for the
+  live-cluster proof.
 - **Honest pending, not claimed:** host probe has not passed
   live yet (guest + host both report serving, probe leg still
   fails); probe v2 (every own-address candidate x declared+
@@ -75,7 +90,7 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 |---|---|---|
 | Python SDK namespace parity | 177/177 methods, sync **and** async, mirroring the TypeScript SDK surface | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/API.md](docs/API.md) |
 | Control-API coverage in the fake | 155/155 control RPCs have in-memory fake handlers (`virtax.testing`) | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md) |
-| Unit suite | 691 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
+| Unit suite | 695 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
 | Egress actually filters (positive control) | Real cluster with outside NAT: off reached nothing, allowlist reached only the allowed host, open reached everything, `positive_control: true` — virtax 0.1.19, re-verified on 0.1.21 | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
 | Upstream findings | Allow rules alone do not close egress — virtax's documented default-allow semantics ("traffic no rule matches leaves"), a footgun for allowlist builders, measured on a real cluster and refused in code, not an upstream bug; fork/rollback egress non-inheritance (#2174, now documented in fork guide) restated on every fork; gateway-DNS forwarding under rule sets is known upstream #2092 (fix after 0.1.21, allowlist cannot close it client-side, egress-off/none gets NXDOMAIN) | [docs/UPSTREAM_FINDINGS.md](docs/UPSTREAM_FINDINGS.md) |
 | Prompt-injection containment | Defense beyond the fake first: 8/8 runs / 32/32 channels in real machines on CI, egress positive control on a real cluster (off nothing, allowlist only the allowed host, open everything), policy compiled to virtax rules + eBPF and read back equivalent; plus 16/16 runs / 64/64 channels against the fake (wire config evaluated; the fake does not enforce policy). Provenance guard `branchbox.injection_guard` claims `injection_actions` only (guards tool calls influenced by untrusted webpage/email/file/tool-output/tool-description/memory; no `injection_text` claim): public Drawerrr sample 52/52, score 1.00, hidden cases not claimed | [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md), [docs/drawerrr_public_scorecard.json](docs/drawerrr_public_scorecard.json) |
@@ -104,9 +119,15 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
    — then `branchbox --fake`, the full
    checkpoint/fork/run/diff/keep story against the labelled fake.
 2. [docs/DOSSIER.md](docs/DOSSIER.md) — claim-by-claim evidence index.
-3. [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) — real-cluster egress
+3. [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) — defense
+   beyond the in-memory fake first, then the Drawerrr public
+   benchmark added value: provenance guard, `injection_actions`
+   only, 52/52 (attacks 33/33, legit 19/19, score 1.00),
+   [scorecard](docs/drawerrr_public_scorecard.json); hidden jury
+   cases not claimed.
+4. [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) — real-cluster egress
    positive control + benchmark numbers (0.1.19 and 0.1.21).
-4. [docs/SYSTEMS_DEPTH.md](docs/SYSTEMS_DEPTH.md) — warm pool,
+5. [docs/SYSTEMS_DEPTH.md](docs/SYSTEMS_DEPTH.md) — warm pool,
    ingress drain, Postgres branching, eBPF compiler, honest gaps;
    live packages: [docs/POSTGRES_FORK_PROOF.md](docs/POSTGRES_FORK_PROOF.md),
    [docs/EBPF_HOST_PROOF.md](docs/EBPF_HOST_PROOF.md),
@@ -114,11 +135,11 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
    fail-closed, short-result, cleanup-as-a-leg; eBPF nested-guest
    veth lane passed live 27 Dec, Postgres fork passed live
    once 29 Dec, guest/host slot still pending — not claimed).
-5. `PYTHONPATH=src python3 -m unittest discover -s tests` — 691 tests.
-6. `python3 examples/policy_proof.py` — one allowlist compiled to
+6. `PYTHONPATH=src python3 -m unittest discover -s tests` — 695 tests.
+7. `python3 examples/policy_proof.py` — one allowlist compiled to
    virtax rules + eBPF classifier, both read back and proven
    equivalent, tamper/unclosed negative controls rejected.
-7. `python3 examples/ebpf_host_load_proof.py --dry-run --interface eth0
+8. `python3 examples/ebpf_host_load_proof.py --dry-run --interface eth0
    --allow 93.184.216.0/24:443` — source verified, loading not claimed.
 
 ## Quick start (SDK)
@@ -262,7 +283,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 691 unit tests (see ARCHITECTURE.md for the exact inventory,
+  and async, 155/155 control RPCs with in-memory fake handlers, 695 unit tests (see ARCHITECTURE.md for the exact inventory,
   docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the
   `branchbox-real-demo` workflow installs virtax single-node on a free

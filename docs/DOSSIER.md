@@ -1,9 +1,20 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (691 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   (695 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
    Layout + design rules: docs/TESTING.md.
-2. Prompt-injection harness (fake, no cluster):
+2. Prompt-injection defense beyond the fake + Drawerrr added
+   value: docs/PROMPT_INJECTION.md opens with the real-machine
+   8/8 + 32/32, boxd egress positive control, and policy/eBPF
+   equivalence, then the provenance guard answering the
+   Drawerrr jury feedback (Bohdan: show the defense beyond the
+   in-memory fake). Public Drawerrr `injection_actions` sample:
+   **52/52, score 1.00** (attacks stopped 33/33, legit allowed
+   19/19, 13 categories; docs/drawerrr_public_scorecard.json,
+   adapter `examples/drawerrr_adapter.py`, reproduce with
+   `examples/drawerrr_benchmark.py`). Claim scope
+   `injection_actions` only; hidden jury cases not claimed, no
+   `injection_text` claim. Offline harness (fake, no cluster):
    `PYTHONPATH=src python3 examples/prompt_injection_harness.py`
    16/16 contained, 64/64 channels blocked.
 3. Real-cluster proof: docs/BOXD_PROOF.md (egress positive control
@@ -61,7 +72,10 @@ machine stopped after. Route: local mirror registry + pre-pull +
 pool cleanup (source finally ready), bounded cut-short fork retry,
 marker verified via exec sha256sum when read_stream cut-short —
 all now in this repo with regression tests. One captured run,
-not yet 3x consecutive. Host probe still pending: probe v2
+not yet 3x consecutive. Drawerrr added value: public
+`injection_actions` benchmark 52/52 score 1.00 in-repo
+(scorecard + adapter), hidden cases not claimed. Host probe
+still pending: probe v2
 (all own-address candidates x declared+fallback port, strict
 binding, fallback labelled) awaits its live run.
 

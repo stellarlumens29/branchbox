@@ -98,6 +98,29 @@ and both proofs were rerun there.
   0.127/0.212/0.656/1.783 s. Sandbox
   `mch_886e2df50425cfb60d44`, point `pnt_723704fdc2046ee09f68`.
 
+## Added value beyond boxd: independent Drawerrr benchmark
+
+The boxd proof above establishes that egress filtering is real
+(positive control, reachable outside host). A separate jury
+then tested the same containment story from the other side:
+the Drawerrr AI prompt-injection jury (Bohdan) asked to see
+the defense beyond the in-memory fake. That feedback is
+answered in this repo and is part of this entry's added value:
+
+- Provenance guard `branchbox.injection_guard` + adapter
+  `examples/drawerrr_adapter.py`, claim scope
+  `injection_actions` only, no `injection_text` claim.
+- Public Drawerrr sample: **52/52, score 1.00** (attacks
+  stopped 33/33, legit allowed 19/19, 13 categories;
+  [drawerrr_public_scorecard.json](drawerrr_public_scorecard.json),
+  reproduce with `examples/drawerrr_benchmark.py`).
+- Honest boundary: the benchmark was **not run on boxd** and
+  hidden jury cases are not claimed. It is external,
+  jury-shaped validation of the containment lane that the
+  boxd egress proof enforces in real machines — the two
+  evidence lanes reinforce each other, neither is dressed as
+  the other. Full write-up: [PROMPT_INJECTION.md](PROMPT_INJECTION.md).
+
 ## Reproduce
 
 On a machine running a virtax cluster with outside NAT (API key from

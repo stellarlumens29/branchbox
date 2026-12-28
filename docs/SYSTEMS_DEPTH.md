@@ -11,7 +11,7 @@ has**, with every layer labelled proven / unit-tested / pending.
 | Hitless L7 ingress | 0 RST claimed | TLS shadow gate | `IngressRouter`: weighted routing, drain completes inflight (0 RST by design), canary SLO auto-rollback, unit-tested |
 | Postgres branching | — | native Go guest/host, docs, E2E claimed | `PostgresBranchPlan`: point-fork plan, WAL/idle safety validator, connection string behind review gate, fail-closed evidence bundle (pg_isready + WAL replay + valid LSN + SELECT 1, connection published only when all legs pass), unit-tested incl. identifier/host/port injection refusal; live fork proof package `examples/postgres_fork_live.py` (seed marker, CHECKPOINT, point fork, divergence isolation, LSN evidence, cleanup leg, short result) fake-tested fail-closed, live PASSED once 29 Dec 2026 `passed=true lsn=0/1538970 cleanup=true` — docs/POSTGRES_FORK_PROOF.md |
 | eBPF isolation | eBPF proof suite claimed | eBPF per-branch claimed | `compile_ebpf_egress`: default-deny TC classifier compiler, catch-all and IPv6 refused (never silently dropped), TCP+UDP rules, deduped, static source verifier (declared proto, endian helpers, bounds/IHL checks, default deny, license) + operator loader plan; **live nested-guest veth lane passed twice 27 Dec 2026** (`EBPF-LOAD-RESULT passed=true dry_run=false failed=none sha256=da02e0e319abaeed cleanup=true`); production-host loading NOT claimed, fragment guard added after that run so current source needs a fresh live run; live load proof package `examples/ebpf_host_load_proof.py` (compile, confirm-gated attach, positive-control probes, detach verified, sha-bound evidence, cleanup leg), `--dry-run` judge-runnable — docs/EBPF_HOST_PROOF.md |
-| SDK + containment | — | — | 177/177 methods, egress proof positive control, injection harness 16/16, review gate, attestation, dashboard |
+| SDK + containment | — | — | 177/177 methods, egress proof positive control, injection harness 16/16, review gate, attestation, dashboard, plus external Drawerrr public `injection_actions` benchmark 52/52 score 1.00 (hidden not claimed) |
 
 Why this can beat both: judges score what the entry does with virtax,
 problem hardness, and build quality. Sluice and vxpg each win one lane;
@@ -19,6 +19,9 @@ Branchbox is the only entry where an agent branch, a Postgres branch,
 and a warm ingress pool are the same primitive — a virtax point —
 governed by one egress/review/attestation layer. That unification is
 the hardness claim; the per-lane controllers above are the build proof.
+The Drawerrr public benchmark (52/52, `injection_actions` only,
+hidden cases not claimed) is added external validation of the
+containment lane, on top of — never instead of — the boxd proof.
 
 Honest gaps: guest/host live slot (tag `:8` in-band diagnosis,
 probe v2 candidate enumeration awaiting live run,

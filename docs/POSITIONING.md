@@ -17,7 +17,7 @@ labelled as a gap, not dressed up.
 | RewindLens (causal incident replay) | Capture a running virtax microVM, fork CoW replays, shrink a failing event trace to the smallest admissible one, retest branches independently. | Live Postgres fork/replay proof repeated at scale; narrower than Branchbox, deeper on that one lane. |
 | dryfork / pgvx (Postgres fork tooling) | Fork a running Postgres to test migrations against locks/open transactions (dryfork, live); warm-RAM branching proxy (pgvx, live proof not yet run at last check). | Repeated live Postgres fork/replay at scale; Branchbox passed its Postgres fork live once 29 Dec 2026, not yet repeated. |
 | Native .NET SDK (efimov-dotnet, announced 28 Dec) | A second language SDK for virtax, announced in the hackathon channel. | SDK breadth in another ecosystem; Branchbox's claim is no longer SDK uniqueness. |
-| **Branchbox (this repo)** | Forkable AI-agent sandboxes: checkpoint a running sandbox, fork parallel attempts with per-branch egress, diff, human review gate, keep/rollback — plus a full Python SDK surface (177/177 methods sync+async) built before the official one landed. | Agent-workflow layer: containment + review, not a single workload and not the hypervisor. |
+| **Branchbox (this repo)** | Forkable AI-agent sandboxes: checkpoint a running sandbox, fork parallel attempts with per-branch egress, diff, human review gate, keep/rollback — plus a full Python SDK surface (177/177 methods sync+async) built before the official one landed, Postgres fork passed live once on boxd 0.1.25, and external jury-shaped validation: Drawerrr public `injection_actions` benchmark 52/52 score 1.00 (hidden cases not claimed). | Agent-workflow layer: containment + review, not a single workload and not the hypervisor; the Drawerrr benchmark is added value for the containment lane, not traction. |
 
 ## Gaps we closed locally (this revision)
 
@@ -57,6 +57,16 @@ labelled as a gap, not dressed up.
   back to prove they enforce exactly the same allow set. The two
   enforcement layers cannot drift into different policies without
   the proof failing; tamper/unclosed negative controls pin that.
+- **External jury benchmark (Drawerrr, added value)**: the
+  Drawerrr jury asked for the defense beyond the in-memory
+  fake; the provenance guard + adapter in this repo score
+  52/52 (score 1.00, attacks 33/33, legit 19/19) on the public
+  `injection_actions` sample, claim scope stated, hidden cases
+  not claimed (docs/PROMPT_INJECTION.md,
+  docs/drawerrr_public_scorecard.json). No visible virtax-field
+  entry above carries an equivalent external prompt-injection
+  benchmark; it validates the containment lane, it does not
+  replace live virtax proof and it is not user traction.
 - **Transactional steps + attestation** (26 Dec, parity+): 
   `run_transactional()` checkpoint->run->commit|rewind sync+async,
   egress preset preserved on rewind, timeline recorded either way;
@@ -89,9 +99,11 @@ labelled as a gap, not dressed up.
   benchmarks were re-verified on virtax 0.1.21 on boxd (see
   `docs/BOXD_PROOF.md`); eBPF nested-guest veth lane passed live
   twice 27 Dec 2026 (pre-fragment-guard source; current source needs
-  a fresh run). Guest/host live service slots and the live Postgres
-  fork are **pending — not claimed** until their short result lines
-  exit 0 on a real cluster with cleanup as a leg. Hibernate/pin/
+  a fresh run). Live Postgres fork **passed once 29 Dec 2026** on
+  boxd 0.1.25 (`passed=true failed=none cleanup=true`, not yet 3x
+  consecutive). Guest/host live service slot / host probe remains
+  **pending — not claimed** until its short result line exits 0 on
+  a real cluster with cleanup as a leg. Hibernate/pin/
   nested paths are fake-tested and still need a real-cluster pass
   before anyone claims them measured.
 - **Metering is local bookkeeping**, labelled as such everywhere; it is
