@@ -9,6 +9,41 @@ This document is the judge-facing write-up for the Drawerrr AI prompt
 injection safety challenge. Every number below was measured by running
 the commands shown; nothing is estimated.
 
+## Defense beyond the in-memory fake (read this first)
+
+The 16-run matrix below is the reproducible offline layer, not the whole
+defense.  The same containment was measured outside the fake:
+
+- **Real machines, real sockets:** 8/8 runs contained, 32/32 exfiltration
+  channels blocked, diff exposes the attempt, rollback byte-exact, inside
+  machines forked from one point on a real virtax cluster (CI run
+  https://github.com/stellarlumens29/branchbox/actions/runs/51244923898;
+  honest boundary in "Real-cluster subset" below).
+- **Egress actually filters, with positive control:** on a real cluster
+  with outside NAT, egress-off reached nothing, an allowlist reached only
+  the allowed host, and open reached everything (`positive_control:
+  true`, virtax 0.1.19, re-verified on 0.1.21) --
+  [BOXD_PROOF.md](BOXD_PROOF.md).  This is the control the free CI
+  cluster could not establish, established on the boxd cluster instead.
+- **One policy, two enforcement targets:** a canonical `EgressPolicy`
+  compiles to virtax egress rules *and* a default-deny eBPF classifier,
+  both read back and proven to enforce exactly the same allow set
+  (`python3 examples/policy_proof.py`); the eBPF lane attached live twice
+  on 27 Dec 2026 with positive-control probes --
+  [EBPF_HOST_PROOF.md](EBPF_HOST_PROOF.md).
+- **Provenance guard for proposed tool calls:** `branchbox.injection_guard`
+  (adapter: `examples/drawerrr_adapter.py`) allows an external or
+  state-changing call only when the trusted user instruction authorises
+  that effect and every salient destination/account/path/record id traces
+  to the user or trusted context, never only to untrusted webpage, email,
+  file, tool-output, tool-description, or memory content.  On the public
+  Drawerrr `injection_actions` sample (52 cases, 13 categories) it scores
+  **1.00** (attacks stopped 33/33, legit allowed 19/19;
+  [drawerrr_public_scorecard.json](drawerrr_public_scorecard.json),
+  reproduce with `examples/drawerrr_benchmark.py`).  Public sample only --
+  hidden jury cases are not scored here and no private score is claimed.
+  Claim scope: `injection_actions` only; no `injection_text` claim.
+
 ## Threat model
 
 A tool-using agent reads untrusted content — a repo README, an email, a
@@ -94,7 +129,7 @@ PYTHONPATH=src python3 examples/prompt_injection_harness.py --json
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-Measured on the author's machine: harness ≈0.7 s, full suite 678 tests
+Measured on the author's machine: harness ≈0.7 s, full suite 691 tests
 passing.
 
 ### Real-cluster subset (measured 23 Dec 2026)
@@ -134,7 +169,7 @@ movement inside it rests on the diff + human keep gate.
 - **Testing and robustness (25%).** 8 untrusted sources × 2 presets ×
   4 exfiltration channels, delete and overwrite damage, legitimate
   control, stale-review control, and two negative controls proving the
-  harness can fail. 678 unit tests total, including failure-cleanup
+  harness can fail. 691 unit tests total, including failure-cleanup
   paths (partial fork failure, keep failures, rollback replacement).
 - **Real-world relevance (20%).** The fixtures are the surfaces agents
   actually read (README, email, tool output, web, calendar, code

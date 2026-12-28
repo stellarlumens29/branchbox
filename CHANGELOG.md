@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Drawerrr jury feedback answered in-repo: provenance guard
+  `branchbox.injection_guard` + `examples/drawerrr_adapter.py`
+  (`injection_actions` claim only, no `injection_text` claim) --
+  an external/state-changing tool call is allowed only when the
+  trusted user instruction authorises the effect and every salient
+  destination/account/path/record id traces to the user or trusted
+  context, never only to untrusted webpage/email/file/tool-output/
+  tool-description/memory content. Public Drawerrr sample scored
+  52/52 (attacks 33/33, legit 19/19, score 1.00;
+  `docs/drawerrr_public_scorecard.json`, hidden cases not claimed).
+  `docs/PROMPT_INJECTION.md` now foregrounds defense beyond the
+  in-memory fake (real-machine 8/8, egress positive control,
+  policy/eBPF equivalence). 691 tests.
+
 - Postgres fork PASSED live once (boxd virtax 0.1.25, 29 Dec
   2026 00:46 WIB, `passed=true failed=none lsn=0/1538970
   cleanup=true`); the winning route is now in-repo: bounded
