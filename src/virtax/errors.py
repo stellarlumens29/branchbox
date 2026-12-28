@@ -350,6 +350,23 @@ class Failure:
     fields: dict[str, Any] = field(default_factory=dict)
     proposed: bool = False  # True when this SDK, not the API, named the code
 
+    def __post_init__(self):
+        # Server-supplied message/code are untrusted text headed for
+        # logs and terminals: bound them, strip control characters
+        # (escape-sequence injection), never let a megabyte message
+        # ride an exception through the caller's stack.
+        message = self.message if isinstance(self.message, str) \
+            else str(self.message)
+        message = "".join(c if ord(c) >= 32 and ord(c) != 127 else " "
+                          for c in message)[:4096]
+        object.__setattr__(self, "message", message)
+        code = self.code if isinstance(self.code, str) else "unknown"
+        object.__setattr__(self, "code", code[:128])
+        if self.cls not in FAILURE_CLASSES:
+            object.__setattr__(self, "cls", "unavailable")
+        if not isinstance(self.fields, dict):
+            object.__setattr__(self, "fields", {})
+
 
 class VirtaxError(Exception):
     """Every failure a caller can act on. Match on ``failure.cls``/``code``;
@@ -399,7 +416,9 @@ def fields_of(raw: dict) -> dict[str, Any]:
     """Detail message fields as TS fieldsOf(): camelCase keys, secret refs
     flattened to store+name, lacks reshaped, path bytes decoded, empties out."""
     fields: dict[str, Any] = {}
-    for name, value in (raw or {}).items():
+    if not isinstance(raw, dict):
+        return fields
+    for name, value in list(raw.items())[:256]:
         if name == "secret" and isinstance(value, dict):
             if value.get("store"):
                 fields["store"] = value["store"]
@@ -455,9 +474,14 @@ def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
 
 
 def _parse_fields(data: bytes) -> list[tuple[int, int, Any]]:
-    """[(field_number, wire_type, value)] for wire types 0/1/2/5."""
+    """[(field_number, wire_type, value)] for wire types 0/1/2/5.
+    Bounded: status details are server bytes, not a memory budget."""
+    if len(data) > 1 << 20:
+        raise ValueError("status details too large")
     out, pos = [], 0
     while pos < len(data):
+        if len(out) >= 4096:
+            raise ValueError("too many status detail fields")
         tag, pos = _read_varint(data, pos)
         number, wire = tag >> 3, tag & 7
         if number == 0:
@@ -471,8 +495,12 @@ def _parse_fields(data: bytes) -> list[tuple[int, int, Any]]:
                 raise ValueError("truncated length-delimited field")
         elif wire == 1:
             value, pos = data[pos:pos + 8], pos + 8
+            if len(value) != 8:
+                raise ValueError("truncated 64-bit field")
         elif wire == 5:
             value, pos = data[pos:pos + 4], pos + 4
+            if len(value) != 4:
+                raise ValueError("truncated 32-bit field")
         else:
             raise ValueError(f"wire type {wire}")
         out.append((number, wire, value))

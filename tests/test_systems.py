@@ -61,9 +61,9 @@ class SystemsMax(unittest.TestCase):
         with self.assertRaises(ValueError): ebpf_loader_plan("eth0;id")
     def test_postgres_evidence_all_legs_required(self):
         p=PostgresBranchPlan("prod","feature_x","pnt_1")
-        ok=p.evidence(pg_isready_out="accepting connections",wal_replayed=True,lsn="0/16B3748",select_one=True)
+        ok=p.evidence(pg_isready_out="host:5432 - accepting connections",wal_replayed=True,lsn="0/16B3748",select_one=True)
         self.assertTrue(ok["passed"] and ok["connection_published"])
-        bad=p.evidence(pg_isready_out="accepting connections",wal_replayed=True,lsn="bad",select_one=True)
+        bad=p.evidence(pg_isready_out="host:5432 - accepting connections",wal_replayed=True,lsn="bad",select_one=True)
         self.assertFalse(bad["passed"] or bad["connection_published"])
     def test_controllers_reject_nan_and_unknown(self):
         with self.assertRaises(ValueError): WarmPool(slo_p95_ms=float("nan"))

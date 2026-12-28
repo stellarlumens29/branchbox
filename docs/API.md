@@ -5,6 +5,22 @@ Python SDK for the virtax control API. This page documents the Branchbox
 surface. For the SDK namespaces see `ARCHITECTURE.md` (177/177 methods,
 sync + async, mirroring the TypeScript SDK).
 
+## Validation semantics (audit round 5)
+
+Flags are strict booleans: `force="false"`, `recursive="false"`,
+`wait="false"` and kin raise instead of reading truthy. Lists of
+strings are never a bare string (`tags="prod"`, `command="ls -la"`
+raise; pass `["prod"]`, `["ls", "-la"]`). Egress allow rules whose
+union covers a whole address family — including split catch-alls
+and broad IPv4-embedded IPv6 (`::ffff:0:0/96`, `64:ff9b::/96`,
+`64:ff9b:1::/48`) — are refused; ask for open egress out loud.
+Exec/fs streams that end without an exit status / end marker fail
+`cut-short` rather than inventing a result; `fs.read` caps at
+`max_bytes=64MiB` by default (use `read_stream` for larger).
+Ingress `point(from_=[...])` applies the restriction even without
+a target. `connect(transport=...)` refuses endpoint/api_key/
+session alongside it instead of silently ignoring them.
+
 ## Concepts
 
 - **Sandbox** — a fresh OCI machine on its own network, egress off by

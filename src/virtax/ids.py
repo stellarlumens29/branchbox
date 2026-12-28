@@ -28,8 +28,14 @@ PREFIXES = {
 
 
 def checked(kind: str, value: str) -> str:
+    if kind not in PREFIXES:
+        raise fail("invalid", "not-an-id-kind",
+                   f"{kind!r} is not a virtax id kind")
     prefix = PREFIXES[kind]
-    if not isinstance(value, str) or not value.startswith(prefix) or len(value) == len(prefix):
+    if not isinstance(value, str) or not value.startswith(prefix) \
+            or len(value) == len(prefix) or len(value) > 256 \
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127
+                   for c in value):
         raise fail("invalid", "not-an-id",
                    f"{value!r} is not the id of a {kind}: it starts with {prefix}")
     return value
@@ -43,5 +49,15 @@ def kind_of(value: str) -> str | None:
 
 
 def ref(thing) -> str:
-    """A resource object or its id -> the id (TS ``Ref<T>``)."""
-    return thing if isinstance(thing, str) else thing.id
+    """A resource object or its id -> the id (TS ``Ref<T>``).
+
+    Strict: an empty/non-string/control-char id is refused here
+    instead of reaching the wire as a request against nothing (or,
+    worse, against whatever the server makes of it)."""
+    value = thing if isinstance(thing, str) else getattr(thing, "id", None)
+    if not isinstance(value, str) or not value or len(value) > 256 \
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127
+                   for c in value):
+        raise fail("invalid", "not-a-ref",
+                   f"{thing!r} is not a resource or resource id")
+    return value

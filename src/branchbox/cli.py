@@ -170,11 +170,18 @@ def _save_state(path: str, box, *, fake: bool, control=None,
     # State can carry fake-mode file contents (base64) and machine ids:
     # write atomically with owner-only permissions, never follow a
     # pre-planted symlink at the target path.
+    # Refuse to write a state file our own loader would reject as
+    # too large (fake-mode file contents can grow it past the cap).
+    encoded = json.dumps(state, indent=2) + "\n"
+    if len(encoded.encode()) > _MAX_STATE_BYTES:
+        raise ValueError(
+            f"state would exceed {_MAX_STATE_BYTES} bytes; refusing "
+            "to write a file the loader rejects")
     target = Path(path)
     fd, tmp = tempfile.mkstemp(dir=str(target.parent or "."), prefix=".branchbox-state-")
     try:
         with os.fdopen(fd, "w") as fh:
-            fh.write(json.dumps(state, indent=2) + "\n")
+            fh.write(encoded)
             fh.flush()
             os.fsync(fh.fileno())  # rename alone is not durability
         os.chmod(tmp, 0o600)
@@ -271,7 +278,9 @@ def _load_state(path: str, fake: bool) -> dict:
     try:
         state = json.loads(raw, parse_constant=_reject_constant,
                            object_pairs_hook=_reject_duplicates)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        # Deeply nested JSON hits the parser recursion limit: that
+        # is a bad state file, not a traceback.
         _bad_state(path, "is not valid JSON")
     if not isinstance(state, dict):
         _bad_state(path, "is not a branchbox state file")
@@ -435,7 +444,24 @@ def _seed_workspace(client, machine, root: str) -> None:
                             "fix the bug, keep the tests green\n")
 
 
+def _prevalidate_create(args) -> None:
+    """Refuse bad image/root/ttl/egress BEFORE a sandbox exists on
+    a real cluster (cleanup-on-error is the second line, not the
+    validation strategy)."""
+    from branchbox.core import _validate_ttl, normalize_egress
+    _validate_ttl(args.ttl)
+    normalize_egress(args.egress, args.allow)
+    if not isinstance(args.root, str) or not args.root.startswith("/") \
+            or len(args.root) > 4096 or "\x00" in args.root:
+        raise ValueError("--root must be an absolute path")
+    if not isinstance(args.image, str) or not args.image \
+            or len(args.image) > 1024 \
+            or any(c.isspace() for c in args.image):
+        raise ValueError("--image must be a plain image reference")
+
+
 def cmd_demo(args) -> int:
+    _prevalidate_create(args)
     print(FAKE_BANNER if args.fake else REAL_BANNER)
     client, box, _control = _open_box(args.fake)
     sandbox = None
@@ -497,6 +523,7 @@ def cmd_demo(args) -> int:
 
 
 def cmd_branch(args) -> int:
+    _prevalidate_create(args)
     print(FAKE_BANNER if args.fake else REAL_BANNER)
     client, box, control = _open_box(args.fake)
     sandbox = None
@@ -515,6 +542,11 @@ def cmd_branch(args) -> int:
             for branch in branches:     # unsaved branches would leak
                 try:
                     box.discard(branch, force=True)
+                except Exception:
+                    pass
+            if args.pin:
+                try:
+                    client.point.unpin(point)
                 except Exception:
                     pass
             raise
@@ -545,11 +577,24 @@ def _save_after(args, box, control, state, fn):
     branches already discarded/run in the cluster (or fake control)
     must not be resurrected by a stale state file on the next command."""
     try:
-        return fn()
-    finally:
-        _save_state(args.state, box, fake=args.fake, control=control,
-                    sandbox_id=state.get("sandbox_id"),
-                    point_id=state.get("point_id"))
+        result = fn()
+    except BaseException:
+        # Persist partial progress, but a save failure must never
+        # mask the original error (stale-state resurrection is
+        # reported, the root cause stays visible).
+        try:
+            _save_state(args.state, box, fake=args.fake, control=control,
+                        sandbox_id=state.get("sandbox_id"),
+                        point_id=state.get("point_id"))
+        except Exception as save_error:
+            print(f"warning: state save failed after error: "
+                  f"{save_error}; state file may be stale",
+                  file=sys.stderr)
+        raise
+    _save_state(args.state, box, fake=args.fake, control=control,
+                sandbox_id=state.get("sandbox_id"),
+                point_id=state.get("point_id"))
+    return result
 
 
 def cmd_run(args) -> int:
@@ -618,7 +663,13 @@ def cmd_keep(args) -> int:
 def _reverify(box) -> None:
     for branch in box.branches.values():
         if branch.marker_sha256:
+            was_hibernated = branch.state == "hibernated"
             box._verify_branch(branch)
+            if was_hibernated:
+                # The smoke exec wakes the agent; a held candidate
+                # goes straight back to sleep so reverify does not
+                # defeat hold_for_review.
+                box.hibernate(branch)
         else:
             branch.verified = False
 
@@ -652,6 +703,9 @@ def cmd_review(args) -> int:
 def cmd_keep_approved(args) -> int:
     def go(box, state):
         from branchbox.core import Review
+        if not isinstance(args.digest, str) or len(args.digest) != 64 \
+                or any(c not in "0123456789abcdef" for c in args.digest):
+            raise ValueError("--digest must be a 64-char hex review digest")
         _reverify(box)
         review = Review(left=args.left, right=args.winner, root=args.root,
                         diff={}, digest=args.digest)
@@ -854,6 +908,14 @@ def main(argv=None) -> int:
     except (KeyError, ValueError, RuntimeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        # VirtaxError (cluster unreachable, auth, ...) is an
+        # operator error with a clean message, not a traceback.
+        from virtax import VirtaxError
+        if isinstance(exc, VirtaxError):
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        raise
 
 
 if __name__ == "__main__":

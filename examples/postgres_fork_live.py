@@ -309,7 +309,12 @@ def _wait_ready(box, machine, deadline, now, sleep):
                 # sub-second remainder UP past the boundary.
                 timeout=min(30.0, remaining))
             last = out or err
-            if code == 0 and "accepting connections" in out \
+            # Exact pg_isready suffix per line: a substring check
+            # would read "not accepting connections" as ready.
+            if code == 0 and any(
+                    line.strip().endswith("- accepting connections")
+                    for line in out.splitlines()) \
+                    and "not accepting" not in out \
                     and out.rstrip().endswith("1"):
                 return True, attempts, out
         except Exception as error:  # noqa: BLE001 - retry/fail

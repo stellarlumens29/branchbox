@@ -127,9 +127,22 @@ def _host_only(host_header):
     return host.rsplit(":", 1)[0] if ":" in host else host
 
 
+def _clean_text(value, max_len=MAX_LABEL_CHARS):
+    """Bounded display text: control + bidi/format characters
+    (U+202E and friends) become spaces so a branch label cannot
+    spoof the dashboard/metrics rendering."""
+    if not isinstance(value, str):
+        return None
+    return "".join(
+        c if ord(c) >= 32 and ord(c) != 127
+        and not (0x202A <= ord(c) <= 0x202E)
+        and not (0x2066 <= ord(c) <= 0x2069)
+        and ord(c) not in (0x200B, 0x200E, 0x200F, 0xFEFF) else " "
+        for c in value[:max_len])
+
+
 def _label(value):
-    cleaned = "".join(c if ord(c) >= 32 and ord(c) != 127 else " "
-                      for c in str(value)[:MAX_LABEL_CHARS])
+    cleaned = _clean_text(str(value)) or ""
     return (cleaned.replace("\\", "\\\\").replace('"', '\\"')
             .replace("\n", " ").replace("\r", " "))
 
@@ -138,10 +151,12 @@ def _coerce(snapshot):
     """Accept a dashboard_snapshot() or a legacy meter_summary().
 
     Crafted/duck-typed snapshots are normalized, never trusted:
-    missing tables, non-dict branch rows, non-dict timeline /
-    attestation values and non-dict totals all degrade to empty
-    defaults instead of crashing the dashboard or /metrics (a
-    monitoring surface that 500s on one bad row hides every branch).
+    only whitelisted scalar fields survive (a spread of arbitrary
+    keys once let a crafted snapshot carry huge/non-serializable
+    values into /api/snapshot and 500 it), strings are bounded and
+    bidi-cleaned, numbers finite, timeline/attestation rows
+    normalized field by field. Missing tables degrade to empty
+    defaults instead of crashing the dashboard or /metrics.
     """
     if not isinstance(snapshot, dict):
         snapshot = {}
@@ -150,51 +165,101 @@ def _coerce(snapshot):
         raw_branches = {}
     branches = {}
     for n, m in list(raw_branches.items())[:MAX_SNAPSHOT_BRANCHES]:
+        name = _clean_text(n) if isinstance(n, str) else None
+        if not name or name in branches:
+            continue  # truncation collisions never overwrite a row
         m = m if isinstance(m, dict) else {}
         timeline = m.get("timeline")
+        steps = []
+        if isinstance(timeline, list):
+            for raw in timeline[-MAX_SNAPSHOT_TIMELINE:]:
+                if not isinstance(raw, dict):
+                    continue
+                steps.append({
+                    "label": _clean_text(raw.get("label"), 200) or "",
+                    "point": _clean_text(raw.get("point"), 200) or "",
+                    "code": raw.get("code")
+                    if isinstance(raw.get("code"), int)
+                    and not isinstance(raw.get("code"), bool) else None,
+                    "committed": raw.get("committed") is True,
+                    "rolled_back": raw.get("rolled_back") is True,
+                    "error": raw.get("error") is True})
         attest = m.get("attestation")
-        branches[str(n)[:MAX_LABEL_CHARS]] = {
-            "execs": 0, "input_bytes": 0, "output_bytes": 0,
-            "wall_seconds": 0, "egress": "off", "state": "running",
-            "verified": False, "ttl_left": None, "last_code": None,
-            **{k: v for k, v in m.items()
-               if k not in ("timeline", "attestation")},
-            "parent": m.get("parent"), "network": m.get("network"),
-            "age_seconds": _num(m.get("age_seconds")),
-            "idle_seconds": _num(m.get("idle_seconds")),
-            "timeline": [s for s in timeline[:MAX_SNAPSHOT_TIMELINE]
-                         if isinstance(s, dict)]
-            if isinstance(timeline, list) else [],
-            "attestation": attest if isinstance(attest, dict) else
-            {"timeline_digest": "0" * 64, "chain_verified": True,
-             "steps": 0}}
-        for key in ("egress", "state"):
-            if not isinstance(
-                    branches[str(n)[:MAX_LABEL_CHARS]].get(key), str):
-                branches[str(n)[:MAX_LABEL_CHARS]][key] = \
-                    "off" if key == "egress" \
-                    else "running"
+        attest = attest if isinstance(attest, dict) else {}
+        digest = attest.get("timeline_digest")
+        branches[name] = {
+            "execs": max(0, _int(m.get("execs"))),
+            "input_bytes": max(0, _int(m.get("input_bytes"))),
+            "output_bytes": max(0, _int(m.get("output_bytes"))),
+            "wall_seconds": max(0.0, _num(m.get("wall_seconds"))),
+            "egress": _clean_text(m.get("egress"), 64) or "off",
+            "state": _clean_text(m.get("state"), 64) or "running",
+            "verified": m.get("verified") is True,
+            "ttl_left": _num(m.get("ttl_left"), None)
+            if m.get("ttl_left") is not None else None,
+            "last_code": m.get("last_code")
+            if isinstance(m.get("last_code"), int)
+            and not isinstance(m.get("last_code"), bool) else None,
+            "machine": _clean_text(m.get("machine"), 512),
+            "point": _clean_text(m.get("point"), 512),
+            "parent": _clean_text(m.get("parent")),
+            "network": _clean_text(m.get("network")),
+            "age_seconds": max(0.0, _num(m.get("age_seconds"))),
+            "idle_seconds": max(0.0, _num(m.get("idle_seconds"))),
+            "timeline": steps,
+            "attestation": {
+                "timeline_digest": digest
+                if isinstance(digest, str) and len(digest) == 64
+                and all(c in "0123456789abcdef" for c in digest)
+                else "0" * 64,
+                # Missing verdict is NOT verified (was: default
+                # True, and a crafted dict without the key crashed
+                # the attestation endpoint with KeyError).
+                "chain_verified": attest.get("chain_verified") is True,
+                "steps": max(0, _int(attest.get("steps")))}}
     by_egress, by_state = {}, {}
     for m in branches.values():
         by_egress[m["egress"]] = by_egress.get(m["egress"], 0) + 1
         by_state[m["state"]] = by_state.get(m["state"], 0) + 1
-    timeline_totals = snapshot.get("timeline")
+    totals = snapshot.get("timeline")
+    totals = totals if isinstance(totals, dict) else {}
+    events = snapshot.get("events")
+    clean_events = []
+    if isinstance(events, list):
+        for event in events[:MAX_SNAPSHOT_EVENTS]:
+            if not isinstance(event, dict):
+                continue
+            detail = event.get("detail")
+            clean_events.append({
+                "seq": max(0, _int(event.get("seq"))),
+                "kind": _clean_text(event.get("kind"), 64) or "",
+                "branch": _clean_text(event.get("branch"), 200),
+                "at": _num(event.get("at")),
+                "wall": _num(event.get("wall")),
+                "detail": {str(k)[:64]: _clean_text(v, 256)
+                           if isinstance(v, str) else _num(v, None)
+                           if isinstance(v, (int, float))
+                           and not isinstance(v, bool) else None
+                           for k, v in list(detail.items())[:32]}
+                if isinstance(detail, dict) else {}})
     return {
-        "branch_count": len(raw_branches), "execs": 0, "input_bytes": 0,
-        "output_bytes": 0, "wall_seconds": 0,
-        **{k: v for k, v in snapshot.items()
-           if k not in ("branches", "by_egress", "by_state",
-                        "timeline", "verified_count", "branch_count")},
+        "generated_at": _num(snapshot.get("generated_at")),
+        "branch_count": len(raw_branches),
+        "execs": max(0, _int(snapshot.get("execs"))),
+        "input_bytes": max(0, _int(snapshot.get("input_bytes"))),
+        "output_bytes": max(0, _int(snapshot.get("output_bytes"))),
+        "wall_seconds": max(0.0, _num(snapshot.get("wall_seconds"))),
         "branches": branches, "by_egress": by_egress,
         "by_state": by_state,
         "verified_count": sum(1 for m in branches.values()
                               if m.get("verified")),
-        "timeline": timeline_totals if isinstance(timeline_totals, dict)
-        else {"committed": 0, "rolled_back": 0, "steps": 0},
-        "events": snapshot.get("events")[:MAX_SNAPSHOT_EVENTS]
-        if isinstance(snapshot.get("events"), list) else [],
-        "event_seq": _int(snapshot.get("event_seq"))}
-
+        "timeline": {
+            "committed": max(0, _int(totals.get("committed"))),
+            "rolled_back": max(0, _int(totals.get("rolled_back"))),
+            "steps": max(0, _int(totals.get("steps")))},
+        "events": clean_events,
+        "event_seq": max(0, _int(snapshot.get("event_seq"))),
+        "note": _clean_text(snapshot.get("note"), 256)}
 
 
 def prometheus(snapshot):
@@ -414,26 +479,43 @@ stream();
 
 def _snapshot(box):
     if hasattr(box, "dashboard_snapshot"):
-        return box.dashboard_snapshot()
+        # Coerced like every other surface: /api/snapshot once
+        # served the raw dict, so a crafted snapshot's arbitrary
+        # keys/values reached JSON verbatim (or 500'd it).
+        return _coerce(box.dashboard_snapshot())
     summary = box.meter_summary()  # duck-typed boxes in tests/tools
-    return {"generated_at": round(time.time(), 3),
+    if not isinstance(summary, dict):
+        summary = {}
+    summary = {**summary,
+               "branch_count": _int(summary.get("branch_count")),
+               "execs": _int(summary.get("execs")),
+               "input_bytes": _int(summary.get("input_bytes")),
+               "output_bytes": _int(summary.get("output_bytes")),
+               "wall_seconds": _num(summary.get("wall_seconds")),
+               "branches": summary.get("branches")
+               if isinstance(summary.get("branches"), dict) else {}}
+    return _coerce({"generated_at": round(time.time(), 3),
             "branch_count": summary["branch_count"],
             "execs": summary["execs"],
             "input_bytes": summary["input_bytes"],
             "output_bytes": summary["output_bytes"],
             "wall_seconds": summary["wall_seconds"],
-            "verified_count": sum(1 for m in summary["branches"].values()
-                                  if m.get("verified")),
+            "verified_count": sum(
+                1 for m in summary["branches"].values()
+                if isinstance(m, dict) and m.get("verified")),
             "by_egress": {}, "by_state": {},
             "timeline": {"committed": 0, "rolled_back": 0, "steps": 0},
-            "branches": {n: {**m, "parent": m.get("parent"),
+            "branches": {n: {**(m if isinstance(m, dict) else {}),
+                             "parent": m.get("parent")
+                             if isinstance(m, dict) else None,
                              "network": None, "age_seconds": 0,
                              "idle_seconds": 0, "timeline": [],
                              "attestation": {"timeline_digest": "0" * 64,
-                                             "chain_verified": True,
+                                             "chain_verified": False,
                                              "steps": 0}}
                          for n, m in summary["branches"].items()},
-            "events": [], "event_seq": 0, "note": summary.get("note", "")}
+            "events": [], "event_seq": 0,
+            "note": summary.get("note", "")})
 
 
 def make_server(box, host="127.0.0.1", port=0, token=None,
@@ -455,10 +537,14 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
             "network unencrypted -- front it with TLS or an SSH "
             "tunnel, or bind loopback", UserWarning, stacklevel=2)
     if token is not None and (not isinstance(token, str) or len(token) < 16
-                              or any(c.isspace() or ord(c) < 32
+                              or len(token) > 512
+                              or any(not 33 <= ord(c) <= 126
                                      for c in token)):
-        raise ValueError("token must be a string of at least 16 characters "
-                         "without whitespace/control characters")
+        # ASCII printable only: the Authorization header is read
+        # latin-1, so a non-ASCII token could never match and the
+        # operator would be locked out of their own dashboard.
+        raise ValueError("token must be 16..512 ASCII printable "
+                         "characters without whitespace")
     stream_slots = threading.BoundedSemaphore(MAX_STREAM_CLIENTS)
     loopback_bind = _is_loopback(host)
 
@@ -558,7 +644,12 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
                         return self._json(400, {"error": "bad since/limit"})
                     events = (box.events(since=since, limit=limit)
                               if hasattr(box, "events") else [])
-                    return self._json(200, {"events": events}, head=head)
+                    # Normalized like snapshot events: crafted
+                    # non-serializable rows degrade, never 500.
+                    events = _coerce({"events": events})["events"] \
+                        if isinstance(events, list) else []
+                    return self._json(200, {"events": events[:limit]},
+                                      head=head)
                 snapshot = _snapshot(box)
                 if path == "/":
                     return self._send(200, dashboard_html(snapshot),
@@ -603,6 +694,8 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
                                 if hasattr(box, "branches") else None
                             bundle = (box.attestation(live) if live is not None
                                       else branch["attestation"])
+                            if not isinstance(bundle, dict):
+                                bundle = branch["attestation"]
                             return self._json(
                                 200, {**bundle, "chain_verified":
                                       branch["attestation"]
@@ -654,7 +747,9 @@ def make_server(box, host="127.0.0.1", port=0, token=None,
                 while True:
                     events = (box.events(since=since, limit=200)
                               if hasattr(box, "events") else [])
-                    for event in events:
+                    if not isinstance(events, list):
+                        events = []
+                    for event in events[:200]:
                         seq = _int(event.get("seq"), since)
                         if seq <= since:
                             continue  # crafted journal: never re-emit

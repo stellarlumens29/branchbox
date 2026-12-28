@@ -7,12 +7,14 @@ from __future__ import annotations
 import asyncio
 import time
 
-from .convert import (address_blocks_in, certificate_choice_in, describing,
-                      publish_from_in,
+from .convert import (address_blocks_in, bounded_str, certificate_choice_in,
+                      describing, hostname as _hostname_check, ip_address_str, publish_from_in,
                       enum_value, host_target_in, matching, password_in,
                       port_or_range_in, secret_ref_in, secret_value_in,
-                      secrets_in, target_in, timestamp_in)
+                      secrets_in, str_list, strict_bool, target_in,
+                      timestamp_in, wait_params)
 from .errors import fail
+from .namespaces import _bounded_keys, _gateway_key
 from .ids import checked, ref
 from .models import (ApiKey, Certificate, ClusterEvent, ClusterVersion,
                      GuestService, Host, HostService, Issuer, Node, Person,
@@ -39,10 +41,13 @@ class AsyncPorts:
 
     async def allocate(self, *, range, protocol, address=None, port=None, to=None,
                  from_=None, name=None, labels=None, tags=None):
-        req = {**describing(name, labels, tags), "range": range,
+        if protocol not in ("tcp", "udp"):
+            raise ValueError(f"bad protocol: {protocol!r} (want tcp or udp)")
+        req = {**describing(name, labels, tags),
+               "range": bounded_str(range, "range"),
                "protocol": enum_value(protocol, "protocol")}
         if address is not None:
-            req["address"] = address
+            req["address"] = ip_address_str(address)
         if port is not None:
             req["port"] = port_or_range_in(port)
         if to is not None:
@@ -57,7 +62,7 @@ class AsyncPorts:
     async def list(self, *, range=None, machine=None, name=None, labels=None, tags=None):
         req = matching(name, labels, tags)
         if range is not None:
-            req["range"] = range
+            req["range"] = bounded_str(range, "range")
         if machine is not None:
             req["machine"] = ref(machine)
         ans = await self._t.unary("Port", "List", req)
@@ -69,10 +74,10 @@ class AsyncPorts:
 
     async def point(self, port, to=None, from_=None):
         # Async mirror of the sync publish gate (see namespaces).
+        if from_ is not None:
+            await self.allow(port, from_)
         if to is not None:
-            if from_ is not None:
-                await self.allow(port, from_)
-            elif not (await self.get(port)).from_:
+            if from_ is None and not (await self.get(port)).from_:
                 raise ValueError(
                     "point(to=...) publishes ingress: pass "
                     "from_=[cidr, ...] (everyone is "
@@ -101,12 +106,11 @@ class AsyncGateways:
 
     async def create(self, *, range, address=None, port=None, to=None, from_=None,
                keys=None, name=None, labels=None, tags=None):
-        req = {**describing(name, labels, tags), "range": range,
-               "keys": [{"key": k["key"], "users": list(k.get("users") or []),
-                         **({"name": k["name"]} if k.get("name") is not None else {})}
-                        for k in keys or []]}
+        req = {**describing(name, labels, tags),
+               "range": bounded_str(range, "range"),
+               "keys": [_gateway_key(k) for k in _bounded_keys(keys)]}
         if address is not None:
-            req["address"] = address
+            req["address"] = ip_address_str(address)
         if port is not None:
             req["port"] = port_or_range_in(port)
         if to is not None:
@@ -121,7 +125,7 @@ class AsyncGateways:
     async def list(self, *, range=None, machine=None, name=None, labels=None, tags=None):
         req = matching(name, labels, tags)
         if range is not None:
-            req["range"] = range
+            req["range"] = bounded_str(range, "range")
         if machine is not None:
             req["machine"] = ref(machine)
         ans = await self._t.unary("Gateway", "List", req)
@@ -132,10 +136,10 @@ class AsyncGateways:
             "gateway": ref(gateway), **describing(name, labels, tags)}))
 
     async def point(self, gateway, to=None, from_=None):
+        if from_ is not None:
+            await self.allow(gateway, from_)
         if to is not None:
-            if from_ is not None:
-                await self.allow(gateway, from_)
-            elif not (await self.get(gateway)).from_:
+            if from_ is None and not (await self.get(gateway)).from_:
                 raise ValueError(
                     "point(to=...) publishes ingress: pass "
                     "from_=[cidr, ...] (everyone is "
@@ -157,7 +161,10 @@ class AsyncGateways:
     async def authorize(self, gateway, key, *, users=None, name=None, labels=None,
                   tags=None):
         return SshKey.from_wire(await self._t.unary("Gateway", "Authorize", {
-            "gateway": ref(gateway), "key": key, "users": list(users or []),
+            "gateway": ref(gateway),
+            "key": bounded_str(key, "ssh key", max_len=16384),
+            "users": str_list(users or [], "users", max_items=256,
+                              max_len=128),
             **describing(name, labels, tags)}))
 
     async def revoke(self, gateway, key):
@@ -175,7 +182,8 @@ class AsyncHosts:
     async def create(self, *, hostname, mode=None, to=None, certificate=None,
                from_=None, proxy_protocol=None, wakes=None, name=None,
                labels=None, tags=None):
-        req = {**describing(name, labels, tags), "hostname": hostname}
+        req = {**describing(name, labels, tags),
+               "hostname": _hostname_check(hostname, allow_wildcard=True)}
         if mode is not None:
             req["mode"] = enum_value(mode, "mode")
         if to is not None:
@@ -184,9 +192,10 @@ class AsyncHosts:
             req["certificate"] = certificate_choice_in(certificate)
         req.update(publish_from_in(to, from_))
         if proxy_protocol is not None:
-            req["proxy_protocol"] = proxy_protocol
+            req["proxy_protocol"] = strict_bool(proxy_protocol,
+                                                "proxy_protocol")
         if wakes is not None:
-            req["wakes"] = wakes
+            req["wakes"] = strict_bool(wakes, "wakes")
         return Host.from_wire(await self._t.unary("Host", "Create", req))
 
     async def get(self, host):
@@ -208,10 +217,10 @@ class AsyncHosts:
             "host": ref(host), **describing(name, labels, tags)}))
 
     async def point(self, host, to=None, from_=None):
+        if from_ is not None:
+            await self.allow(host, from_)
         if to is not None:
-            if from_ is not None:
-                await self.allow(host, from_)
-            elif not (await self.get(host)).from_:
+            if from_ is None and not (await self.get(host)).from_:
                 raise ValueError(
                     "point(to=...) publishes ingress: pass "
                     "from_=[cidr, ...] (everyone is "
@@ -236,7 +245,7 @@ class AsyncHosts:
 
     async def proxy_protocol(self, host, on):
         return Host.from_wire(await self._t.unary("Host", "ProxyProtocol", {
-            "host": ref(host), "on": bool(on)}))
+            "host": ref(host), "on": strict_bool(on, "on")}))
 
     async def ready(self, host):
         """Host.Ready: the API itself waits until the name resolves and the
@@ -253,7 +262,8 @@ class AsyncZones:
 
     async def create(self, *, domain, name=None, labels=None, tags=None):
         return Zone.from_wire(await self._t.unary("Zone", "Create", {
-            "domain": domain, **describing(name, labels, tags)}))
+            "domain": _hostname_check(domain, "domain"),
+            **describing(name, labels, tags)}))
 
     async def get(self, zone):
         return Zone.from_wire(await self._t.unary(
@@ -270,19 +280,36 @@ class AsyncZones:
     async def set(self, zone, record=None, *, name=None, kind=None, values=None,
             ttl=None):
         if record is not None:
-            name = record["name"] if isinstance(record, dict) else record.name
-            kind = record["kind"] if isinstance(record, dict) else record.kind
-            values = record["values"] if isinstance(record, dict) else record.values
-            if ttl is None:
-                ttl = record.get("ttl") if isinstance(record, dict) else record.ttl
+            if name is not None or kind is not None or values is not None:
+                raise ValueError(
+                    "zone set takes record= or name/kind/values, not both")
+            if isinstance(record, dict):
+                if set(record) - {"name", "kind", "values", "ttl"} \
+                        or not {"name", "kind", "values"} <= set(record):
+                    raise ValueError(f"bad dns record: {record!r}")
+                name, kind, values = (record["name"], record["kind"],
+                                      record["values"])
+                if ttl is None:
+                    ttl = record.get("ttl")
+            else:
+                name, kind, values = record.name, record.kind, record.values
+                if ttl is None:
+                    ttl = record.ttl
+        if ttl is not None and (isinstance(ttl, bool)
+                or not isinstance(ttl, int) or not 0 <= ttl <= 2147483647):
+            raise ValueError("ttl must be an int in 0..2147483647")
         return Zone.from_wire(await self._t.unary("Zone", "Set", {
-            "zone": ref(zone), "name": name,
+            "zone": ref(zone),
+            "name": bounded_str(name, "record name", max_len=253),
             "kind": enum_value(kind, "record_kind"),
-            "values": list(values), "ttl": 300 if ttl is None else ttl}))
+            "values": str_list(values, "record values", max_items=256,
+                               max_len=4096, allow_empty=False),
+            "ttl": 300 if ttl is None else ttl}))
 
     async def unset(self, zone, name, kind):
         return Zone.from_wire(await self._t.unary("Zone", "Unset", {
-            "zone": ref(zone), "name": name,
+            "zone": ref(zone),
+            "name": bounded_str(name, "record name", max_len=253),
             "kind": enum_value(kind, "record_kind")}))
 
     async def remove(self, zone):
@@ -294,7 +321,8 @@ class AsyncIssuers:
         self._t = t
 
     async def get(self, issuer):
-        ans = await self._t.unary("Issuer", "Get", {"issuer": issuer})
+        ans = await self._t.unary("Issuer", "Get",
+                                  {"issuer": bounded_str(issuer, "issuer")})
         return Issuer.from_wire(ans.get("issuer") or ans,
                                 default=ans.get("default") is True)
 
@@ -319,7 +347,10 @@ class AsyncCertificates:
     async def issue(self, *, hostnames, issuer, name=None, labels=None, tags=None):
         return Certificate.from_wire(await self._t.unary("Certificate", "Issue", {
             **describing(name, labels, tags),
-            "hostnames": list(hostnames), "issuer": issuer}))
+            "hostnames": [_hostname_check(h, allow_wildcard=True) for h in
+                          str_list(hostnames, "hostnames", max_items=256,
+                                   max_len=253, allow_empty=False)],
+            "issuer": bounded_str(issuer, "issuer")}))
 
     async def get(self, certificate):
         return Certificate.from_wire(await self._t.unary("Certificate", "Get", {
@@ -329,9 +360,10 @@ class AsyncCertificates:
              tags=None):
         req = matching(name, labels, tags)
         if issuer is not None:
-            req["issuer"] = issuer
+            req["issuer"] = bounded_str(issuer, "issuer")
         if covering is not None:
-            req["covering"] = covering
+            req["covering"] = _hostname_check(covering, "covering",
+                                              allow_wildcard=True)
         ans = await self._t.unary("Certificate", "List", req)
         return [Certificate.from_wire(w) for w in ans.get("certificates") or []]
 
@@ -413,7 +445,8 @@ class AsyncRegistryCredentials:
 
     async def create(self, *, registry, username, password, name=None, labels=None,
                tags=None):
-        req = {"registry": registry, "username": username,
+        req = {"registry": bounded_str(registry, "registry", max_len=1024),
+               "username": bounded_str(username, "username"),
                **password_in(password), **describing(name, labels, tags)}
         return RegistryCredential.from_wire(
             await self._t.unary("RegistryCredential", "Create", req))
@@ -426,7 +459,8 @@ class AsyncRegistryCredentials:
     async def list(self, *, registry=None, name=None, labels=None, tags=None):
         req = matching(name, labels, tags)
         if registry is not None:
-            req["registry"] = registry
+            req["registry"] = bounded_str(registry, "registry",
+                                          max_len=1024)
         ans = await self._t.unary("RegistryCredential", "List", req)
         return [RegistryCredential.from_wire(w)
                 for w in ans.get("credentials") or []]
@@ -435,7 +469,7 @@ class AsyncRegistryCredentials:
                labels=None, tags=None):
         req = {"credential": ref(credential), **describing(name, labels, tags)}
         if username is not None:
-            req["username"] = username
+            req["username"] = bounded_str(username, "username")
         if password is not None:
             req.update(password_in(password))
         return RegistryCredential.from_wire(
@@ -452,7 +486,7 @@ class AsyncGuestServices:
 
     async def get(self, name):
         return GuestService.from_wire(
-            await self._t.unary("GuestService", "Get", {"service": name}))
+            await self._t.unary("GuestService", "Get", {"service": bounded_str(name, "service name")}))
 
     async def list(self):
         ans = await self._t.unary("GuestService", "List", {})
@@ -465,7 +499,7 @@ class AsyncHostServices:
 
     async def get(self, name):
         return HostService.from_wire(
-            await self._t.unary("HostService", "Get", {"service": name}))
+            await self._t.unary("HostService", "Get", {"service": bounded_str(name, "service name")}))
 
     async def list(self):
         ans = await self._t.unary("HostService", "List", {})
@@ -485,10 +519,12 @@ class AsyncAccess:
 
     async def finish(self, attempt, answer):
         return Session.from_wire(await self._t.unary(
-            "Access", "Finish", {"attempt": attempt, "answer": answer}))
+            "Access", "Finish",
+            {"attempt": bounded_str(attempt, "attempt", max_len=4096),
+             "answer": bounded_str(answer, "answer", max_len=16384)}))
 
     async def pairing(self, code):
-        ans = await self._t.unary("Access", "Pairing", {"code": code})
+        ans = await self._t.unary("Access", "Pairing", {"code": bounded_str(code, "code")})
         out = {"since": _time(ans.get("since"))}
         if ans.get("what"):
             out["what"] = ans["what"]
@@ -497,7 +533,7 @@ class AsyncAccess:
     async def pair(self, what=None):
         """Access.Pair (the TS signIn helper's first call): a pairing code
         for a person signed in elsewhere to approve."""
-        req = {} if what is None else {"what": what}
+        req = {} if what is None else {"what": bounded_str(what, "what")}
         ans = await self._t.unary("Access", "Pair", req)
         return {"pairing": ans.get("pairing", ""), "code": ans.get("code", ""),
                 "at": ans.get("at", "")}
@@ -505,7 +541,8 @@ class AsyncAccess:
     async def paired(self, pairing):
         """Access.Paired: waits server-side for approval, answers a session."""
         return Session.from_wire(await self._t.unary(
-            "Access", "Paired", {"pairing": pairing}))
+            "Access", "Paired",
+            {"pairing": bounded_str(pairing, "pairing", max_len=4096)}))
 
     async def me(self):
         ans = await self._t.unary("Access", "Me", {})
@@ -539,7 +576,7 @@ class AsyncAccess:
         await self._t.unary("Access", "RevokeKey", {"key": ref(key)})
 
     async def approve(self, code):
-        await self._t.unary("Access", "Approve", {"code": code})
+        await self._t.unary("Access", "Approve", {"code": bounded_str(code, "code")})
 
 
 class AsyncNodes:
@@ -576,13 +613,17 @@ class AsyncNodes:
             raise fail("invalid", "not-a-node-kind",
                        f"a node joins as worker or ingress, not {kind!r}")
         return Node.member_from_wire(await self._t.unary("Cluster", "Join", {
-            "node": {kind: {"name": name, "at": at}}}))
+            "node": {kind: {"name": bounded_str(name, "node name"),
+                            "at": bounded_str(at, "at", max_len=1024)}}}))
 
     async def drain(self, node, *, wait=True, timeout=None, poll_interval=0.25):
         """Drain, then (unless wait=False) poll node.get until drained.
         TS follows cluster events; polling is the documented fallback."""
+        strict_bool(wait, "wait")
+        timeout, poll_interval = wait_params(timeout, poll_interval)
         draining = Node.member_from_wire(
-            await self._t.unary("Cluster", "Drain", {"node": node}))
+            await self._t.unary("Cluster", "Drain",
+                                {"node": bounded_str(node, "node")}))
         if not wait or draining.membership == "drained":
             return draining
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -645,13 +686,16 @@ class AsyncEvents:
 
     async def watch(self, *, after=None, machine=None, node=None, follow=True):
         """Cluster.Events stream; kinds the TS surface hides are skipped."""
-        req = {"follow": follow}
+        req = {"follow": strict_bool(follow, "follow")}
         if after is not None:
+            if isinstance(after, bool) or not isinstance(after, int) \
+                    or after < 0:
+                raise ValueError("after must be an int >= 0")
             req["after"] = after
         if machine is not None:
             req["machine"] = ref(machine)
         if node is not None:
-            req["node"] = node
+            req["node"] = bounded_str(node, "node")
         async for wire in self._t.server_stream("Cluster", "Events", req):
             event = ClusterEvent.from_wire(wire)
             if event is not None:
@@ -671,6 +715,8 @@ class AsyncLicenses:
         self._t = t
 
     async def install(self, text):
+        if not isinstance(text, str) or not text or len(text) > 1 << 20:
+            raise ValueError("license text must be a string of 1..1MiB")
         return LicenseSeen.from_wire(
             await self._t.unary("License", "Install", {"text": text}))
 

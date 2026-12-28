@@ -61,6 +61,13 @@ class ServedGuestService:
         self._server = server
 
     def close(self, grace: float = 1.0):
+        if isinstance(grace, bool) or not isinstance(grace, (int, float)) \
+                or grace != grace or grace in (float("inf"), float("-inf")) \
+                or not 0 <= grace <= 3600:
+            raise ValueError("grace must be a finite number in 0..3600")
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
         self._server.stop(grace)
 
     def wait(self):
@@ -74,6 +81,9 @@ def serve_guest_service(contract, *, args=None, methods=None,
     for the service's own protocol, exactly like TS."""
     grpc = _grpc()
     argv = list(sys.argv[1:] if args is None else args)
+    if not all(isinstance(a, str) for a in argv):
+        raise fail("invalid", "not-a-guest-service",
+                   "guest service args must be strings")
     socket = argv[-1] if argv else None
     if not socket or socket.startswith("-"):
         raise fail("invalid", "not-a-guest-service",
@@ -92,22 +102,41 @@ def serve_guest_service(contract, *, args=None, methods=None,
                 config = json.loads(config)
             except (ValueError, TypeError):
                 pass  # TS keeps the raw string when it is not JSON
-        why = ("config-changed" if wire.get("why") == "WHY_CONFIG_CHANGED"
-               else "started")
+        why_raw = wire.get("why")
+        if why_raw in (None, "", "WHY_STARTED"):
+            why = "started"
+        elif why_raw == "WHY_CONFIG_CHANGED":
+            why = "config-changed"
+        else:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                          "unknown configure why")
+        if isinstance(config, str) and len(config) > 1 << 20:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                          "config too large")
         try:
             contract.init(config=config, machine=wire.get("machine", ""),
                           why=why)
-        except Exception as error:
-            context.abort(grpc.StatusCode.INTERNAL, str(error))
+        except Exception:
+            # Handler exception text can carry config/secrets; the
+            # caller gets a generic INTERNAL, details stay local.
+            context.abort(grpc.StatusCode.INTERNAL,
+                          "guest service init failed")
         return _from_wire(configure_out, {"configured": True})
 
     def hook(request, context):
         wire = _to_wire(request)
-        moment = _HOOKS.get(wire.get("moment"), "before-capture")
+        moment = _HOOKS.get(wire.get("moment"))
+        if moment is None:
+            # Unknown moment must not silently become
+            # before-capture: the hook would run the wrong
+            # checkpoint logic.
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                          "unknown hook moment")
         try:
             contract.hook(moment=moment)
-        except Exception as error:
-            context.abort(grpc.StatusCode.INTERNAL, str(error))
+        except Exception:
+            context.abort(grpc.StatusCode.INTERNAL,
+                          "guest service hook failed")
         return _from_wire(hook_out, {"done": True})
 
     handlers = {
@@ -120,14 +149,41 @@ def serve_guest_service(contract, *, args=None, methods=None,
             request_deserializer=hook_in.FromString,
             response_serializer=lambda m: m.SerializeToString()),
     }
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=8),
+        options=[("grpc.max_receive_message_length", 16 << 20),
+                 ("grpc.max_send_message_length", 16 << 20)])
     server.add_generic_rpc_handlers(
         (grpc.method_handlers_generic_handler("virtax.init.Guest",
                                               handlers),))
+    if methods is not None and not isinstance(methods, dict):
+        raise fail("invalid", "bad-methods",
+                   "methods must map gRPC paths to callables")
+    seen_services = {"virtax.init.Guest"}
     for path, handle in (methods or {}).items():
+        if not isinstance(path, str) or not path.startswith("/") \
+                or path.count("/") != 2 or not callable(handle):
+            raise fail("invalid", "bad-methods",
+                       f"bad method path/handler: {path!r}")
         service, _, method = path.strip("/").rpartition("/")
+        if not service or not method or service in seen_services:
+            raise fail("invalid", "bad-methods",
+                       f"duplicate/empty service in {path!r}")
+        seen_services.add(service)
+
+        def raw_handler(request, context, h=handle):
+            try:
+                result = h(request)
+            except Exception:
+                context.abort(grpc.StatusCode.INTERNAL,
+                              "guest service method failed")
+            if not isinstance(result, (bytes, bytearray)):
+                context.abort(grpc.StatusCode.INTERNAL,
+                              "guest service method must return bytes")
+            return bytes(result)
+
         raw = {method: grpc.unary_unary_rpc_method_handler(
-            lambda request, context, h=handle: h(request),
+            raw_handler,
             request_deserializer=lambda b: bytes(b),
             response_serializer=lambda b: bytes(b))}
         server.add_generic_rpc_handlers(
@@ -144,9 +200,20 @@ def serve_guest_service(contract, *, args=None, methods=None,
     if str(parent) not in ("", "."):
         parent.mkdir(parents=True, exist_ok=True)
     Path(socket).unlink(missing_ok=True)
-    if server.add_insecure_port(f"unix://{socket}") == 0:
+    # Owner-only socket: with a default umask other local users
+    # could call Configure/Hook/methods on this service.
+    old_umask = os.umask(0o077)
+    try:
+        bound = server.add_insecure_port(f"unix://{socket}")
+    finally:
+        os.umask(old_umask)
+    if bound == 0:
         raise fail("unavailable", "cannot-bind",
                    f"could not bind guest service socket {socket}")
+    try:
+        os.chmod(socket, 0o600)
+    except OSError:
+        pass
     server.start()
     return ServedGuestService(socket, server)
 
@@ -161,6 +228,13 @@ class _HostedTransport:
         self._pool = pool
 
     def unary(self, service, method, request, timeout=10.0):
+        if isinstance(timeout, bool) \
+                or not isinstance(timeout, (int, float)) \
+                or timeout != timeout \
+                or timeout in (float("inf"), float("-inf")) \
+                or not 0 < timeout <= 3600:
+            raise fail("invalid", "bad-timeout",
+                       "timeout must be in (0, 3600]")
         grpc = _grpc()
         in_cls, out_cls = _message_classes(self._pool, service, method)
         call = self._channel.unary_unary(
@@ -199,6 +273,12 @@ class HostServiceRuntime:
 
     def __init__(self, *, listen, config, worker, descriptor_path=None):
         grpc = _grpc()
+        if not isinstance(listen, str) or not listen or len(listen) > 1024:
+            raise fail("invalid", "not-a-host-service",
+                       "listen must be a non-empty string")
+        if not isinstance(worker, str) or not worker or len(worker) > 100:
+            raise fail("invalid", "not-a-host-service",
+                       "worker must be a unix socket path")
         self.listen = listen
         self.config = config
         self._pool = _descriptor_pool(descriptor_path)
@@ -208,6 +288,10 @@ class HostServiceRuntime:
     def who_is(self, address: str, timeout: float = 10.0):
         """The machine on this worker with that address, or None when
         none has it (TS whoIs resolves undefined on missing)."""
+        if not isinstance(address, str) or not address \
+                or len(address) > 256:
+            raise fail("invalid", "bad-address",
+                       "address must be a non-empty string")
         try:
             wire = self._transport.unary("Hosted", "WhoIs",
                                          {"address": address},
@@ -232,16 +316,28 @@ def host_service_runtime(*, args=None,
     the worker started this process with."""
     argv = list(sys.argv[1:] if args is None else args)
 
+    if not all(isinstance(a, str) for a in argv):
+        raise fail("invalid", "not-a-host-service",
+                   "host service args must be strings")
+
     def given(name):
         prefix = f"--{name}="
-        for arg in argv:
-            if arg.startswith(prefix):
-                return arg[len(prefix):]
-        return None
+        found = [arg[len(prefix):] for arg in argv
+                 if arg.startswith(prefix)]
+        if len(found) > 1:
+            raise fail("invalid", "not-a-host-service",
+                       f"duplicate --{name}= argument")
+        return found[0] if found else None
 
     listen, config_path, worker = (given("listen"), given("config"),
                                    given("worker"))
-    if listen is None or config_path is None or worker is None:
+    unknown = [a for a in argv if a.startswith("--")
+               and not a.startswith(("--listen=", "--config=",
+                                     "--worker="))]
+    if unknown:
+        raise fail("invalid", "not-a-host-service",
+                   f"unknown host service arguments: {unknown}")
+    if not listen or not config_path or not worker:
         raise fail("invalid", "not-a-host-service",
                    "a host service is started by its worker with "
                    "--listen=, --config= and --worker=")
@@ -251,7 +347,9 @@ def host_service_runtime(*, args=None,
         if len(raw) > (1 << 20):
             raise ValueError("config too large")
         config = json.loads(raw)
-    except (OSError, ValueError) as error:
+        if not isinstance(config, dict):
+            raise ValueError("config must be a JSON object")
+    except (OSError, ValueError, RecursionError) as error:
         raise fail("invalid", "unreadable-config",
                    f"the config at {config_path} is not JSON that can "
                    "be read") from error

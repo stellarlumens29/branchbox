@@ -66,7 +66,8 @@ def parse_endpoint(endpoint: str) -> Endpoint:
     if endpoint.startswith("https://"):
         host = endpoint[len("https://"):].rstrip("/")
         labels = host.rstrip(".").split(".")
-        ok = (0 < len(host) <= 253 and all(_LABEL.match(x) for x in labels)
+        ok = (0 < len(host) <= 253 and not host.endswith("..")
+              and all(_LABEL.match(x) for x in labels)
               and not all(x.isdigit() for x in labels))
         if not ok:
             raise fail("invalid", "not-an-api",
@@ -95,11 +96,16 @@ def parse_endpoint(endpoint: str) -> Endpoint:
     # else: bare host, IPv4, or bare IPv6 (default port)
     if not 1 <= port <= 65535 or not host:
         raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
+    if "%" in host:
+        # IPv6 zone ids (fe80::1%eth0) are not gRPC targets and
+        # would skip the plaintext warning as link-local.
+        raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
     try:
         ipaddress.ip_address(host)
     except ValueError:
         labels = host.rstrip(".").split(".")
-        if len(host) > 253 or not all(_LABEL.match(x) for x in labels):
+        if len(host) > 253 or host.endswith("..") \
+                or not all(_LABEL.match(x) for x in labels):
             raise fail("invalid", "not-an-api", f"{endpoint!r} is not an API endpoint")
     target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     return Endpoint(target, False, host, port)
@@ -109,9 +115,9 @@ def _check_timeout(timeout):
     if timeout is not None and (isinstance(timeout, bool)
             or not isinstance(timeout, (int, float))
             or timeout != timeout or timeout in (float("inf"), float("-inf"))
-            or timeout <= 0):
+            or timeout <= 0 or timeout > 86400):
         raise fail("invalid", "bad-timeout",
-                   "timeout must be a finite number > 0 or None")
+                   "timeout must be a finite number in (0, 86400] or None")
     return timeout
 
 
@@ -125,7 +131,14 @@ def _warn_plaintext(ep: Endpoint, proof) -> None:
         return
     try:
         addr = ipaddress.ip_address(host)
-        if addr.is_private or addr.is_loopback or addr.is_link_local:
+        # Explicit LAN ranges only: is_private also covers
+        # TEST-NET/documentation/reserved space, which is not a
+        # trusted LAN and must still warn.
+        lan = [ipaddress.ip_network(cidr) for cidr in (
+            "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+            "127.0.0.0/8", "169.254.0.0/16", "::1/128",
+            "fe80::/10", "fc00::/7")]
+        if any(addr.version == net.version and addr in net for net in lan):
             return
     except ValueError:
         pass
@@ -136,12 +149,34 @@ def _warn_plaintext(ep: Endpoint, proof) -> None:
         UserWarning, stacklevel=3)
 
 
+def _check_proof(proof, what):
+    if proof is None:
+        return None
+    if not isinstance(proof, str) or not proof or len(proof) > 8192 \
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127
+                   for c in proof):
+        raise fail("invalid", "bad-proof",
+                   f"{what} must be a non-empty string without "
+                   "whitespace/control characters")
+    return proof
+
+
 def resolve_options(endpoint=None, api_key=None, session=None):
+    if endpoint is not None and (not isinstance(endpoint, str)
+                                 or not endpoint.strip()):
+        raise fail("invalid", "not-an-api",
+                   "endpoint must be a non-empty string")
     endpoint = endpoint or os.environ.get("VIRTAX_API") or None
     if endpoint is None:
         raise fail("invalid", "no-api",
                    "no API was given, and VIRTAX_API is not set")
-    proof = api_key or session or os.environ.get("VIRTAX_API_KEY") or None
+    if api_key is not None and session is not None:
+        raise fail("invalid", "ambiguous-proof",
+                   "pass api_key= or session=, not both")
+    proof = _check_proof(api_key, "api_key") \
+        or _check_proof(session, "session") \
+        or _check_proof(os.environ.get("VIRTAX_API_KEY") or None,
+                        "VIRTAX_API_KEY")
     return endpoint, proof
 
 
@@ -174,6 +209,9 @@ def _descriptor_pool(descriptor_path: str | Path | None):
         Path(__file__).with_name("descriptor.bin"),
     ]
     for cand in candidates:
+        if cand is not None and not isinstance(cand, (str, Path)):
+            raise fail("invalid", "bad-descriptor-path",
+                       "descriptor_path must be a path string")
         if cand and Path(cand).exists():
             pool = descriptor_pool.DescriptorPool()
             with open(cand, "rb") as handle:
@@ -181,12 +219,23 @@ def _descriptor_pool(descriptor_path: str | Path | None):
             if len(blob) > (64 << 20):
                 raise fail("invalid", "descriptor-too-large",
                            "descriptor set exceeds 64 MiB")
-            fds = descriptor_pb2.FileDescriptorSet.FromString(blob)
+            try:
+                fds = descriptor_pb2.FileDescriptorSet.FromString(blob)
+            except Exception as exc:
+                raise fail("invalid", "bad-descriptor",
+                           f"descriptor set does not parse: {exc}") from exc
+            added = skipped = 0
             for f in fds.file:
                 try:
                     pool.Add(f)
+                    added += 1
                 except Exception:
-                    pass  # well-known types already in the default pool
+                    skipped += 1  # well-known types already present
+            if fds.file and not added:
+                raise fail("invalid", "bad-descriptor",
+                           f"no descriptor file could be added "
+                           f"({skipped} skipped); set is conflicting "
+                           "or corrupt")
             return pool
     raise fail("unavailable", "no-descriptor",
                "no virtax descriptor set found: run scripts/generate_protos.py "
@@ -195,9 +244,16 @@ def _descriptor_pool(descriptor_path: str | Path | None):
 
 def _message_classes(pool, service: str, method: str):
     from google.protobuf import message_factory
+    if service not in SERVICE_PACKAGES:
+        raise fail("invalid", "unknown-service",
+                   f"unknown virtax service {service!r}")
     full = f"{SERVICE_PACKAGES[service]}.{service}"
-    svc = pool.FindServiceByName(full)
-    m = svc.methods_by_name[method]
+    try:
+        svc = pool.FindServiceByName(full)
+        m = svc.methods_by_name[method]
+    except (KeyError, Exception) as exc:
+        raise fail("invalid", "unknown-method",
+                   f"descriptor has no {service}.{method}") from exc
     factory = message_factory.MessageFactory(pool)
     get = getattr(factory, "GetPrototype", None) or message_factory.GetMessageClass
     return get(m.input_type), get(m.output_type)
@@ -239,19 +295,30 @@ def _restore_bytes(msg, wire) -> None:
 def _from_wire(cls, data: dict):
     from google.protobuf import json_format
     msg = cls()
-    json_format.ParseDict(_bytes_to_b64(data), msg)
+    try:
+        json_format.ParseDict(_bytes_to_b64(data), msg)
+    except RecursionError as exc:
+        raise fail("invalid", "bad-request",
+                   "request is nested too deeply") from exc
+    except Exception as exc:
+        raise fail("invalid", "bad-request",
+                   f"request does not match the descriptor: {exc}") from exc
     return msg
 
 
-def _bytes_to_b64(data: Any) -> Any:
+def _bytes_to_b64(data: Any, _depth: int = 0) -> Any:
     """json_format wants base64 for bytes fields; wrappers pass raw bytes."""
     import base64
+    if _depth > 64:
+        raise fail("invalid", "bad-request",
+                   "request is nested too deeply")
     if isinstance(data, (bytes, bytearray)):
         return base64.b64encode(bytes(data)).decode()
     if isinstance(data, dict):
-        return {k: _bytes_to_b64(v) for k, v in data.items()}
+        return {k: _bytes_to_b64(v, _depth + 1)
+                for k, v in data.items()}
     if isinstance(data, (list, tuple)):
-        return [_bytes_to_b64(v) for v in data]
+        return [_bytes_to_b64(v, _depth + 1) for v in data]
     return data
 
 
@@ -274,10 +341,15 @@ def _grpc_error(e: Exception, pool=None) -> VirtaxError:
     (errors.failure_of, TS failureOf parity)."""
     if isinstance(e, VirtaxError):
         return e
-    code = getattr(e, "code", lambda: None)()
-    status = code.value[0] if code is not None else 14
-    details = getattr(e, "details", lambda: str(e))() or ""
-    return failure_of(status, details, _status_details_bin(e), pool)
+    status = _status_of(e)
+    try:
+        details = getattr(e, "details", lambda: str(e))() or ""
+    except Exception:
+        details = str(e)
+    if not isinstance(details, str):
+        details = str(details)
+    return failure_of(status, details[:8192],
+                      _status_details_bin(e), pool)
 
 
 # -- leader following (TS internal/wire.ts, bare endpoints only) ----------
@@ -302,6 +374,8 @@ def resolve_all(host: str, port: int) -> list[str]:
         address = info[4][0]
         if address not in out:
             out.append(address)
+            if len(out) >= 64:
+                break
     return out or [host]
 
 
@@ -340,15 +414,15 @@ def choose_leader(nodes_answer: dict, known: list[str], resolve_fn,
     controls = nodes_answer.get("controls")
     if not isinstance(controls, (list, tuple)):
         return None
-    for control in controls:
+    for control in controls[:1024]:
         if not isinstance(control, dict) or control.get("name") != leader:
             continue
         at = control.get("at")
         if not isinstance(at, str) or not at or at != at.strip() \
                 or any(c in at for c in "/@ \t"):
             return None
-        for address in resolve_fn(at) or []:
-            for trusted in known or []:
+        for address in list(resolve_fn(at) or [])[:64]:
+            for trusted in list(known or [])[:64]:
                 if _same_address(address, trusted):
                     return trusted
         return None
@@ -361,6 +435,10 @@ def is_no_leader(details_bin: bytes | None) -> bool:
 
 def no_leader_delays(wait: float = LEADER_WAIT):
     """Retry backoff through an election: 200ms doubling to 1s (TS)."""
+    if isinstance(wait, bool) or not isinstance(wait, (int, float)) \
+            or wait != wait or wait in (float("inf"), float("-inf")) \
+            or not 0 <= wait <= 3600:
+        raise ValueError("wait must be a finite number in 0..3600")
     delay, waited = 0.2, 0.0
     while waited < wait:
         yield delay
@@ -374,7 +452,7 @@ class _LeaderState:
 
     def __init__(self, host: str, port: int, tls: bool):
         self.host, self.port, self.tls = host, port, tls
-        self.known: list[str] = [host] if tls else resolve_all(host, port)
+        self.known: list[str] = [host] if tls else resolve_all(host, port)[:64]
         self.leader: str | None = None
         self._next = 0
 
@@ -412,23 +490,35 @@ class GrpcTransport:
         ep = parse_endpoint(endpoint)
         self.endpoint = ep
         self._timeout = _check_timeout(timeout)
+        _check_proof(proof, "proof")
         _warn_plaintext(ep, proof)
         self._pool = _descriptor_pool(descriptor_path)
         self._state = _LeaderState(ep.host, ep.port, ep.tls)
         self._channels: dict[str, Any] = {}
+        self._closed = False
+        import threading
+        self._channel_lock = threading.Lock()
         self._metadata = ((("authorization", f"Bearer {proof}"),)
                           if proof else ())
 
     def _channel_for(self, address: str):
-        if address not in self._channels:
-            target = self._state.target(address)
-            if self.endpoint.tls:
-                creds = self._grpc.ssl_channel_credentials()
-                self._channels[address] = self._grpc.secure_channel(
-                    target, creds)
-            else:
-                self._channels[address] = self._grpc.insecure_channel(target)
-        return self._channels[address]
+        with self._channel_lock:
+            if self._closed:
+                raise fail("unavailable", "closed",
+                           "transport is closed")
+            if address not in self._channels:
+                if len(self._channels) >= 64:
+                    raise fail("unavailable", "too-many-channels",
+                               "channel cap reached")
+                target = self._state.target(address)
+                if self.endpoint.tls:
+                    creds = self._grpc.ssl_channel_credentials()
+                    self._channels[address] = self._grpc.secure_channel(
+                        target, creds)
+                else:
+                    self._channels[address] = \
+                        self._grpc.insecure_channel(target)
+            return self._channels[address]
 
     def _callable(self, channel, service, method, kind):
         req_cls, res_cls = _message_classes(self._pool, service, method)
@@ -520,14 +610,25 @@ class GrpcTransport:
             raise _grpc_error(e, self._pool) from e
 
     def close(self):
-        for channel in self._channels.values():
-            channel.close()
-        self._channels.clear()
+        with self._channel_lock:
+            self._closed = True
+            channels = list(self._channels.values())
+            self._channels.clear()
+        for channel in channels:
+            try:
+                channel.close()
+            except Exception:
+                pass
 
 
 def _status_of(e: Exception) -> int:
-    code = getattr(e, "code", lambda: None)()
-    return code.value[0] if code is not None else 14
+    try:
+        code = getattr(e, "code", lambda: None)()
+        value = code.value[0] if code is not None else 14
+    except Exception:
+        return 14
+    return value if isinstance(value, int) \
+        and not isinstance(value, bool) and 0 <= value <= 16 else 14
 
 
 class AsyncGrpcTransport:
@@ -544,24 +645,35 @@ class AsyncGrpcTransport:
         ep = parse_endpoint(endpoint)
         self.endpoint = ep
         self._timeout = _check_timeout(timeout)
+        _check_proof(proof, "proof")
         _warn_plaintext(ep, proof)
         self._pool = _descriptor_pool(descriptor_path)
         self._state = _LeaderState(ep.host, ep.port, ep.tls)
         self._channels: dict[str, Any] = {}
+        self._closed = False
+        import threading
+        self._channel_lock = threading.Lock()
         self._metadata = ((("authorization", f"Bearer {proof}"),)
                           if proof else ())
 
     def _channel_for(self, address: str):
-        if address not in self._channels:
-            target = self._state.target(address)
-            if self.endpoint.tls:
-                creds = self._grpc.ssl_channel_credentials()
-                self._channels[address] = self._grpc.aio.secure_channel(
-                    target, creds)
-            else:
-                self._channels[address] = self._grpc.aio.insecure_channel(
-                    target)
-        return self._channels[address]
+        with self._channel_lock:
+            if self._closed:
+                raise fail("unavailable", "closed",
+                           "transport is closed")
+            if address not in self._channels:
+                if len(self._channels) >= 64:
+                    raise fail("unavailable", "too-many-channels",
+                               "channel cap reached")
+                target = self._state.target(address)
+                if self.endpoint.tls:
+                    creds = self._grpc.ssl_channel_credentials()
+                    self._channels[address] = \
+                        self._grpc.aio.secure_channel(target, creds)
+                else:
+                    self._channels[address] = \
+                        self._grpc.aio.insecure_channel(target)
+            return self._channels[address]
 
     def _callable(self, channel, service, method, kind):
         req_cls, res_cls = _message_classes(self._pool, service, method)
@@ -655,6 +767,12 @@ class AsyncGrpcTransport:
             raise _grpc_error(e, self._pool) from e
 
     async def close(self):
-        for channel in self._channels.values():
-            await channel.close()
-        self._channels.clear()
+        with self._channel_lock:
+            self._closed = True
+            channels = list(self._channels.values())
+            self._channels.clear()
+        for channel in channels:
+            try:
+                await channel.close()
+            except Exception:
+                pass  # one bad channel must not strand the rest

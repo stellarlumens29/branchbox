@@ -109,7 +109,12 @@ def _port_intervals(ports):
 # well-known NAT64 prefix. An allow covering either is open v4 egress
 # in IPv6 clothing on stacks that translate them.
 _EMBEDDED_V4 = (ipaddress.ip_network("::ffff:0:0/96"),
-                ipaddress.ip_network("64:ff9b::/96"))
+                ipaddress.ip_network("64:ff9b::/96"),
+                ipaddress.ip_network("64:ff9b:1::/48"))
+# Narrowest prefix that still names at most 256 embedded IPv4
+# addresses, per space (embedded address width differs: /96 spaces
+# embed at bit 96, the local-use NAT64 /48 embeds at bit 48).
+_EMBEDDED_MIN_PREFIX = {96: 121, 48: 73}
 
 def _reject_split_catchall(rules):
     # Reject allow unions that cover every address of a family, however
@@ -127,9 +132,10 @@ def _reject_split_catchall(rules):
             raise ValueError("egress allow rules together cover IPv4-embedded space; name the IPv4 range directly")
 
 def _reject_mapped_v4(network, action):
-    if action=='allow' and network.version==6 and network.prefixlen<=120 \
-            and any(network.overlaps(space) for space in _EMBEDDED_V4):
-        raise ValueError("egress allow rule covers IPv4-embedded space (::ffff:0:0/96 or 64:ff9b::/96); name the IPv4 range directly")
+    if action=='allow' and network.version==6 and any(
+            network.prefixlen < _EMBEDDED_MIN_PREFIX[space.prefixlen]
+            and network.overlaps(space) for space in _EMBEDDED_V4):
+        raise ValueError("egress allow rule covers IPv4-embedded space (::ffff:0:0/96, 64:ff9b::/96 or 64:ff9b:1::/48); name the IPv4 range directly")
 
 def _reject_unclosed_allow(rules):
     # virtax egress is documented default-allow ("traffic no rule
@@ -425,10 +431,24 @@ def _assert_reviewable(left_snap, right_snap) -> None:
 
 
 def _check_approval(winner, review, approved_by) -> None:
-    if not isinstance(approved_by, str) or not approved_by.strip():
+    if not isinstance(approved_by, str) or not approved_by.strip() \
+            or len(approved_by) > 128 \
+            or any(ord(c) < 32 or ord(c) == 127 for c in approved_by):
         raise ValueError("keep_approved needs a named human approver "
                          "(approved_by=...); anonymous approval is not "
                          "a gate")
+    if not isinstance(review, Review) \
+            or not isinstance(review.left, str) \
+            or not isinstance(review.right, str) \
+            or not isinstance(review.root, str) \
+            or not isinstance(review.digest, str) \
+            or len(review.digest) != 64 \
+            or any(c not in "0123456789abcdef" for c in review.digest):
+        raise ValueError("review is not a well-formed Review digest")
+    if review.left == review.right:
+        raise ValueError(
+            "review reference and candidate are the same branch; "
+            "a self-review binds nothing")
     if review.right != winner.name:
         raise ValueError(
             f"review covers branch {review.right!r}, not "
@@ -456,8 +476,8 @@ def _check_entry_unchanged(path, listed, now) -> None:
 
 
 def _entry_path(root: str, entry) -> str:
-    path = entry.path or entry.name
-    if not isinstance(path,str) or "\x00" in path: raise ValueError(f"bad snapshot entry path: {path!r}")
+    path = getattr(entry, "path", None) or getattr(entry, "name", None)
+    if not isinstance(path,str) or not path or len(path) > 4096 or "\x00" in path: raise ValueError(f"bad snapshot entry path: {path!r}")
     if not path.startswith("/"):
         path = root.rstrip("/") + "/" + path
     # Normalise before the root-prefix check: /w/../etc/passwd must not
@@ -494,38 +514,79 @@ def _validate_snapshot_kw(snapshot_kw):
 
 def _validate_ttl(ttl):
     if ttl is not None and (isinstance(ttl,bool) or not isinstance(ttl,(int,float))
-            or ttl!=ttl or ttl in (float('inf'),float('-inf')) or ttl<0):
-        raise ValueError("ttl must be a finite number >= 0")
+            or ttl!=ttl or ttl in (float('inf'),float('-inf')) or ttl<0
+            or ttl > 30 * 86400):
+        # A TTL past 30 days is "never" wearing a number (and
+        # now+ttl overflowed to inf, which never expires).
+        raise ValueError("ttl must be a finite number in 0..2592000 (30d)")
     return ttl
+
+
+def _finite_now(value, what="now"):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or value != value or value in (float("inf"), float("-inf")):
+        raise ValueError(f"{what} must be a finite number")
+    return float(value)
+
+
+def _strict_bool(value, what):
+    if not isinstance(value, bool):
+        raise ValueError(f"{what} must be True or False, not {value!r}")
+    return value
+
+
+def _validate_name(value, what, max_len=64):
+    if not isinstance(value, str) or not value or len(value) > max_len \
+            or not all(c.isascii() and (c.isalnum() or c in "-_")
+                       for c in value) or not value[0].isalnum():
+        raise ValueError(f"bad {what}: {value!r}")
+    return value
 
 def _validate_input(data):
     if data is not None and not isinstance(
             data,(str,bytes,bytearray,memoryview)):
         raise ValueError("exec input must be str or bytes")
+    if data is not None and len(data) > 64 * 1024 * 1024:
+        raise ValueError("exec input over 64MiB")
     return data
 
 def _validate_command(command, *, allow_none=False):
     if command is None and allow_none: return None
     if isinstance(command,(str,bytes)) or not isinstance(command,(list,tuple)) \
-            or not command or not all(isinstance(c,str) and c for c in command):
+            or not command or len(command) > 1024 \
+            or not all(isinstance(c,str) and c and len(c) <= 131072
+                       and "\x00" not in c for c in command):
         raise ValueError("command must be a non-empty list of strings, e.g. ['python3','-V']")
     return list(command)
+
+
+_EXEC_KW = ("input", "cwd", "env", "user", "timeout", "keep", "as_",
+            "terminal", "max_output_bytes")
+
+
+def _validate_exec_kw(exec_kw):
+    """Refuse unknown exec options BEFORE waking/checkpointing: a
+    typo'd kwarg used to surface as TypeError only after the branch
+    was woken (or a transactional checkpoint taken + rolled back)."""
+    unknown = set(exec_kw) - set(_EXEC_KW)
+    if unknown:
+        raise ValueError(f"unknown exec options: {sorted(unknown)}")
+    _validate_input(exec_kw.get("input"))
+    return exec_kw
 
 def _validate_fork(count, ttl, prefix):
     if isinstance(count,bool) or not isinstance(count,int) or not 1<=count<=256:
         raise ValueError("fork count must be an int in 1..256")
     _validate_ttl(ttl)
-    if not isinstance(prefix,str) or not prefix or len(prefix)>64 \
-            or not all(c.isalnum() or c in '-_' for c in prefix) \
-            or not prefix[0].isalnum():
-        raise ValueError(f"bad branch prefix: {prefix!r}")
+    _validate_name(prefix, "branch prefix")
 
 CREATE_TIMEOUT = 300.0  # cold image boot in nested VM outlived 120s
 
 def _validate_create_timeout(value):
     if isinstance(value,bool) or not isinstance(value,(int,float)) \
-            or value != value or value in (float("inf"),) or value <= 0:
-        raise ValueError("create_timeout must be a finite number > 0")
+            or value != value or value in (float("inf"),float("-inf")) \
+            or value <= 0 or value > 3600:
+        raise ValueError("create_timeout must be a finite number in (0, 3600]")
     return float(value)
 
 def _validate_env(env):
@@ -542,8 +603,8 @@ def _validate_env(env):
     out = {}
     for key, value in env.items():
         if not isinstance(key, str) or not key or len(key) > 128 \
-                or not (key[0].isalpha() or key[0] == "_") \
-                or not all(c.isalnum() or c == "_" for c in key):
+                or not (key[0].isascii() and (key[0].isalpha() or key[0] == "_")) \
+                or not all(c.isascii() and (c.isalnum() or c == "_") for c in key):
             raise ValueError(f"bad env name: {key!r}")
         if isinstance(value, str):
             if len(value) > 32768 or "\0" in value:
@@ -571,8 +632,12 @@ def _validate_env(env):
 def _validate_sandbox(image_ref, cpus, memory, command, args, env=None):
     # str OCI ref, or a ready Image (pre-pulled: sandbox-create then
     # cannot die inside the pull, and no second disk is made).
-    if not (isinstance(image_ref,str) and image_ref.strip()) \
-            and not hasattr(image_ref,"disk"):
+    if isinstance(image_ref, str):
+        if not image_ref or len(image_ref) > 1024 \
+                or any(c.isspace() or ord(c) < 32 or ord(c) == 127
+                       for c in image_ref):
+            raise ValueError(f"bad image_ref: {image_ref!r}")
+    elif not hasattr(image_ref, "disk"):
         raise ValueError("image_ref must be a non-empty string or Image")
     if isinstance(cpus,bool) or not isinstance(cpus,int) or not 1<=cpus<=256:
         raise ValueError("cpus must be an int in 1..256")
@@ -580,8 +645,9 @@ def _validate_sandbox(image_ref, cpus, memory, command, args, env=None):
         raise ValueError("memory must be an int byte count in 1..1TiB")
     _validate_command(command, allow_none=True)
     if args is not None and (isinstance(args,(str,bytes))
-            or not isinstance(args,(list,tuple))
-            or not all(isinstance(a,str) for a in args)):
+            or not isinstance(args,(list,tuple)) or len(args) > 1024
+            or not all(isinstance(a,str) and len(a) <= 131072
+                       and "\x00" not in a for a in args)):
         raise ValueError("args must be a list of strings")
     return _validate_env(env)
 
@@ -613,7 +679,11 @@ def _safe_step(step) -> dict:
     if not isinstance(step,dict):
         return {"invalid_step":type(step).__name__}
     try:
-        json.dumps(step,sort_keys=True,allow_nan=False)
+        if len(step) > 64:
+            return {"invalid_step": "too-many-keys"}
+        encoded = json.dumps(step,sort_keys=True,allow_nan=False)
+        if len(encoded) > 65536:
+            return {"invalid_step": "oversized"}
         return dict(step)
     except (TypeError,ValueError,RecursionError):
         return {"invalid_step":"unserialisable",
@@ -675,9 +745,13 @@ class _Base:
             elif isinstance(v,str): clean[k]=v[:200]
         with self._emit_lock:
             self._event_seq=getattr(self,"_event_seq",0)+1
+            now = self.clock()
+            if isinstance(now, bool) or not isinstance(now, (int, float)) \
+                    or now != now or now in (float("inf"), float("-inf")):
+                now = 0.0  # a broken clock must not poison JSON with NaN
             ev={"seq":self._event_seq,"kind":str(kind)[:64],
                 "branch":None if branch_name is None else str(branch_name)[:200],
-                "at":round(self.clock(),3),"wall":round(time.time(),3),
+                "at":round(float(now),3),"wall":round(time.time(),3),
                 "detail":clean}
             log=self._event_log; log.append(ev)
             if len(log)>2000: del log[:len(log)-2000]
@@ -691,8 +765,18 @@ class _Base:
         limit=min(limit,1000)
         with self._emit_lock:
             snapshot=list(self._event_log)
-        return [dict(e,detail=dict(e["detail"]))
-                for e in snapshot if e["seq"]>since][:limit]
+        out = []
+        for e in snapshot:
+            if not isinstance(e, dict) or not isinstance(e.get("seq"), int) \
+                    or isinstance(e.get("seq"), bool):
+                continue  # crafted journal rows never crash readers
+            if e["seq"] > since:
+                detail = e.get("detail")
+                out.append(dict(e, detail=dict(detail)
+                                if isinstance(detail, dict) else {}))
+                if len(out) >= limit:
+                    break
+        return out
     def _unique_name(self, wanted: str) -> str:
         with self._reg_lock:
             if wanted not in self.branches \
@@ -728,7 +812,8 @@ class _Base:
     def _register(self, name, machine, point, egress_label, ttl,
                   parent=None, egress_value=None, network=None,
                   own_network=False) -> Branch:
-        now = self.clock()
+        # A NaN/inf clock would mint a branch that never expires.
+        now = _finite_now(self.clock(), "clock")
         ttl = _validate_ttl(self.default_ttl if ttl is None else ttl)
         branch = Branch(name=name, machine=machine, point=point,
                         egress=egress_label, created_at=now,
@@ -761,6 +846,9 @@ class _Base:
         return branch
 
     def _claim_discard(self, branch, force) -> bool:
+        # force="false" is truthy: it must never bypass the
+        # unverified-branch discard guard.
+        _strict_bool(force, "force")
         """Atomically claim a branch for discard. Two concurrent
         discards used to both pass the check-then-add and both
         remove the machine (second del raised KeyError, or removed
@@ -791,7 +879,19 @@ class _Base:
 
     def marker_sha256(self, point) -> str | None:
         """Checkpoint marker hash for a point made by this box, if known."""
-        return self._markers.get(point.id)
+        point_id = getattr(point, "id", None)
+        return self._markers.get(point_id) if isinstance(point_id, str) else None
+
+    def _remember_marker(self, point_id, digest):
+        # Bounded: a long-lived box checkpointing forever must not
+        # grow the marker map without limit (oldest evicted; its
+        # forks then verify smoke-only, fail-closed).
+        if not isinstance(point_id, str) or not point_id:
+            return
+        markers = self._markers
+        markers[point_id] = digest
+        while len(markers) > 10000:
+            markers.pop(next(iter(markers)))
 
     def adopt_point(self, point, marker_sha256: str) -> None:
         """Register a checkpoint marker hash learned out of band (e.g.
@@ -800,7 +900,10 @@ class _Base:
         if not isinstance(marker_sha256,str) or len(marker_sha256)!=64 \
                 or any(c not in '0123456789abcdef' for c in marker_sha256):
             raise ValueError("marker_sha256 must be 64 lowercase hex chars")
-        self._markers[point.id]=marker_sha256
+        point_id = getattr(point, "id", None)
+        if not isinstance(point_id, str) or not point_id or len(point_id) > 256:
+            raise ValueError("point id must be a non-empty string")
+        self._remember_marker(point_id, marker_sha256)
 
     def _check_live(self, branch: Branch) -> None:
         if branch.expired(self.clock()):
@@ -826,10 +929,13 @@ class _Base:
         return result
 
     def _check_fork_point(self, point, acknowledge_data_disks):
+        _strict_bool(acknowledge_data_disks, "acknowledge_data_disks")
         extra=sorted(set(getattr(point,'disks',{}) or {})-{'boot'})
         if extra and not acknowledge_data_disks:
             raise ValueError(f"point has data disks {extra} that fork does not copy; pass acknowledge_data_disks=True only if losing them is intended")
     def get(self, name: str) -> Branch:
+        if not isinstance(name, str):
+            raise KeyError(f"no branch {name!r}")
         try:
             return self.branches[name]
         except KeyError:
@@ -861,8 +967,13 @@ class _Base:
         Local evidence, not a signature -- pair with review() digest
         for keep gates."""
         self._check_registered(branch)
+        timeline = branch.timeline if isinstance(branch.timeline, list) else []
+        if len(timeline) > 10000:
+            raise ValueError(
+                "timeline over 10000 steps; attestation is bounded "
+                "by design (verify_attestation refuses larger)")
         chain = "0"*64; steps=[]
-        for step in (branch.timeline if isinstance(branch.timeline,list) else []):
+        for step in timeline:
             step=_safe_step(step)
             payload = json.dumps({"prev": chain, "step": step},
                                  sort_keys=True, separators=(",",":"),
@@ -886,6 +997,18 @@ class _Base:
         try:
             if not isinstance(bundle, dict): return False
             if bundle.get("version") != 2: return False
+            # Exact key set (plus the dashboard's own chain_verified
+            # verdict field): extra fields -- a forged
+            # "approved": true riding a valid bundle -- must not
+            # verify. chain_verified itself is never trusted here;
+            # the chain is recomputed below.
+            if set(bundle) - {"chain_verified"} != {
+                    "version", "timeline", "timeline_digest",
+                    *cls._ATTEST_IDENTITY}:
+                return False
+            if "chain_verified" in bundle and not isinstance(
+                    bundle["chain_verified"], bool):
+                return False
             identity = {}
             for field_name in cls._ATTEST_IDENTITY:
                 if field_name not in bundle: return False
@@ -898,7 +1021,9 @@ class _Base:
                     identity["execs"] < 0: return False
             for field_name in ("branch", "machine", "point"):
                 if not isinstance(identity[field_name], str) or \
-                        not identity[field_name]: return False
+                        not identity[field_name] \
+                        or len(identity[field_name]) > 512: return False
+            if identity["execs"] > 10 ** 12: return False
             # Documented labels only: Branch.egress is a
             # normalize_egress label (off/open/allowlist/custom for
             # raw rules) and Branch.state is running|hibernated.
@@ -909,8 +1034,9 @@ class _Base:
             if identity["state"] not in ("running", "hibernated"):
                 return False
             for field_name in ("parent", "network"):
-                if identity[field_name] is not None and \
-                        not isinstance(identity[field_name], str):
+                if identity[field_name] is not None and (
+                        not isinstance(identity[field_name], str)
+                        or len(identity[field_name]) > 512):
                     return False
             marker = identity["marker_sha256"]
             if marker is not None and (not isinstance(marker, str)
@@ -941,18 +1067,47 @@ class _Base:
             return False
     def meter(self) -> dict:
         """Per-branch local metering (not cluster billing)."""
-        now = self.clock()
-        return {name: {"execs": b.execs, "input_bytes": b.input_bytes,
-                       "output_bytes": b.output_bytes,
-                       "wall_seconds": round(b.wall_seconds, 3),
-                       "egress": b.egress, "machine": b.machine.id,
-                       "parent": b.parent, "state": b.state,
-                       "verified": b.verified,
-                       "point": b.point.id,
-                       "ttl_left": (None if b.ttl_left(now) is None
-                                    else round(b.ttl_left(now), 3)),
-                       "last_code": None if b.last is None else b.last.code}
-                for name, b in list(self.branches.items())}
+        try:
+            now = _finite_now(self.clock(), "clock")
+        except ValueError:
+            now = 0.0
+
+        def count(value):
+            return value if isinstance(value, int) \
+                and not isinstance(value, bool) and value >= 0 else 0
+
+        def finite(value):
+            return round(float(value), 3) if isinstance(value, (int, float)) \
+                and not isinstance(value, bool) and value == value \
+                and value not in (float("inf"), float("-inf")) else 0.0
+
+        def text(value):
+            return value[:512] if isinstance(value, str) else None
+
+        out = {}
+        for name, b in list(self.branches.items()):
+            if not isinstance(name, str):
+                continue
+            try:
+                left = b.ttl_left(now)
+            except Exception:
+                left = None
+            out[name] = {
+                "execs": count(b.execs),
+                "input_bytes": count(b.input_bytes),
+                "output_bytes": count(b.output_bytes),
+                "wall_seconds": finite(b.wall_seconds),
+                "egress": text(b.egress), "machine": text(
+                    getattr(b.machine, "id", None)),
+                "parent": text(b.parent), "state": text(b.state),
+                "verified": b.verified is True,
+                "point": text(getattr(b.point, "id", None)),
+                "ttl_left": None if left is None else finite(left),
+                "last_code": None if b.last is None else (
+                    b.last.code if isinstance(
+                        getattr(b.last, "code", None), int)
+                    and not isinstance(b.last.code, bool) else None)}
+        return out
 
     def meter_summary(self) -> dict:
         per = self.meter()
@@ -973,11 +1128,19 @@ class _Base:
         aggregates by egress/state, and the event-journal tail.
         Malformed timeline rows are coerced to safe scalar fields so a
         corrupt branch can never crash (or inject into) the dashboard."""
-        now=self.clock(); per=self.meter(); branches={}
+        try:
+            now=_finite_now(self.clock(), "clock")
+        except ValueError:
+            now=0.0
+        per=self.meter(); branches={}
         by_egress={}; by_state={}; committed=rolled=total_steps=0
         for name,b in list(self.branches.items()):
-            by_egress[b.egress]=by_egress.get(b.egress,0)+1
-            by_state[b.state]=by_state.get(b.state,0)+1
+            if name not in per:
+                continue  # discarded between meter() and here
+            egress_key = b.egress if isinstance(b.egress, str) else "custom"
+            state_key = b.state if isinstance(b.state, str) else "unknown"
+            by_egress[egress_key]=by_egress.get(egress_key,0)+1
+            by_state[state_key]=by_state.get(state_key,0)+1
             steps=[]
             for raw in (b.timeline if isinstance(b.timeline,list) else []):
                 if not isinstance(raw,dict): continue
@@ -990,25 +1153,44 @@ class _Base:
                       "error":bool(raw.get("error"))}
                 steps.append(step); total_steps+=1
                 committed+=step["committed"]; rolled+=step["rolled_back"]
+                if len(steps) > 2000:
+                    # Totals keep counting; only the render tail
+                    # (latest 1000) is retained, so a crafted giant
+                    # timeline cannot grow this snapshot unbounded.
+                    del steps[:1000]
             # Bounded render: totals count every step, the page
             # shows the latest 1000. Attestation verify is capped
             # at 10000 steps by design; past that the dashboard
             # must say unverified, not burn unbounded CPU per poll
             # re-chaining a giant timeline.
-            if len(steps) <= 10000:
+            if len(b.timeline if isinstance(b.timeline, list)
+                   else []) <= 10000:
                 bundle=self.attestation(b)
                 attest={"timeline_digest":bundle["timeline_digest"],
                         "chain_verified":
                             self.verify_attestation(bundle),
-                        "steps":len(steps)}
+                        "steps":len(b.timeline)
+                        if isinstance(b.timeline, list) else 0}
             else:
                 attest={"timeline_digest":"0"*64,
                         "chain_verified":False,
-                        "steps":len(steps)}
+                        "steps":len(b.timeline)
+                        if isinstance(b.timeline, list) else 0}
+
+            def age(value):
+                if isinstance(value, (int, float)) \
+                        and not isinstance(value, bool) \
+                        and value == value \
+                        and value not in (float("inf"), float("-inf")):
+                    return round(max(0.0, now - float(value)), 3)
+                return 0.0
+
             branches[name]={**per[name],
-                "age_seconds":round(max(0.0,now-b.created_at),3),
-                "idle_seconds":round(max(0.0,now-b.last_activity),3),
-                "network":b.network_name,"timeline":steps[-1000:],
+                "age_seconds":age(b.created_at),
+                "idle_seconds":age(b.last_activity),
+                "network":b.network_name[:512]
+                if isinstance(b.network_name, str) else None,
+                "timeline":steps[-1000:],
                 "attestation":attest}
         summary=self.meter_summary()
         return {"generated_at":round(time.time(),3),
@@ -1086,6 +1268,7 @@ class Branchbox(_Base):
 
     # -- setup -----------------------------------------------------------
     def ensure_network(self, name: str = "branchbox"):
+        _validate_name(name, "network name", max_len=128)
         with self._network_lock:
             if self.network is None:
                 self.network = self.client.network.create(name=name)
@@ -1099,6 +1282,8 @@ class Branchbox(_Base):
                 wait: bool = True) -> Machine:
         """Fresh OCI sandbox on its own network, egress off by default.
         image_ref may be a ready Image from a pre-pull."""
+        _validate_name(name, "sandbox name", max_len=64)
+        _strict_bool(isolate, "isolate"); _strict_bool(wait, "wait")
         env = _validate_sandbox(image_ref, cpus, memory, command, args, env)
         create_timeout = _validate_create_timeout(create_timeout)
         label, value = normalize_egress(egress, allow)
@@ -1144,6 +1329,7 @@ class Branchbox(_Base):
             except Exception: pass
 
     def checkpoint(self, machine, *, name: str = "checkpoint") -> Point:
+        _validate_name(name, "checkpoint name", max_len=128)
         token=secrets.token_hex(32).encode()
         try:
             if self.client.machine.fs.stat(machine, MARKER_PATH).is_symlink:
@@ -1152,7 +1338,7 @@ class Branchbox(_Base):
             pass        # absent on a fresh sandbox; write below is the test
         self.client.machine.fs.write(machine, MARKER_PATH, token, mode=0o600)
         point=self.client.machine.capture(machine, name=name, wait=True)
-        self._markers[point.id]=hashlib.sha256(token).hexdigest()
+        self._remember_marker(point.id, hashlib.sha256(token).hexdigest())
         return point
     def _verify_branch(self, branch):
         result=self.client.machine.exec(branch.machine, ["true"])
@@ -1186,6 +1372,12 @@ class Branchbox(_Base):
         feeds any allowlist preset. Partial failure discards the branches
         already made, so a failed fork leaks nothing."""
         _validate_fork(count, ttl, prefix)
+        _strict_bool(isolate, "isolate"); _strict_bool(pin_point, "pin_point")
+        if parent is not None:
+            _validate_name(parent, "parent branch", max_len=200)
+        # Validate the effective TTL before any machine exists
+        # (register-time refusal would strand cleanup on the caller).
+        _validate_ttl(self.default_ttl if ttl is None else ttl)
         create_timeout = _validate_create_timeout(create_timeout)
         if egresses is not None:
             # Bounded: count<=256, so a longer/infinite iterable
@@ -1309,7 +1501,7 @@ class Branchbox(_Base):
                 or idle_seconds in (float("inf"),float("-inf")) \
                 or idle_seconds < 0:
             raise ValueError("idle_seconds must be a finite number >= 0")
-        now = self.clock() if now is None else now
+        now = _finite_now(self.clock() if now is None else now)
         done = []
         for branch in list(self.branches.values()):
             if branch.state == "running" and not branch.expired(now) \
@@ -1338,7 +1530,7 @@ class Branchbox(_Base):
 
     def set_egress(self, branch: Branch, egress, *, allow=None) -> Branch:
         """Change a live branch's egress preset on its main net device."""
-        self._check_registered(branch)
+        self._check_registered(branch); self._check_live(branch)
         label, value = normalize_egress(egress, allow)
         self.client.machine.set_egress(branch.machine, "main", value)
         old=branch.egress; branch.egress = label
@@ -1349,7 +1541,7 @@ class Branchbox(_Base):
     def run(self, branch: Branch, command, **exec_kw) -> ExecResult:
         self._check_registered(branch); self._check_live(branch)
         command=_validate_command(command)
-        _validate_input(exec_kw.get("input"))
+        _validate_exec_kw(exec_kw)
         exec_kw.setdefault("max_output_bytes", self.max_output_bytes)
         self.wake(branch)
         started = self.clock()
@@ -1361,10 +1553,19 @@ class Branchbox(_Base):
         """One command per branch, results in branch order. Sequential by
         default (transport thread-safety is the caller's call); pass
         parallel=True for a thread fan-out, or use AsyncBranchbox."""
-        pairs = list(zip(branches, commands, strict=True))
+        _strict_bool(parallel, "parallel")
+        _validate_exec_kw(exec_kw)
+        if max_workers is not None and (isinstance(max_workers, bool)
+                or not isinstance(max_workers, int)
+                or not 1 <= max_workers <= 64):
+            raise ValueError("max_workers must be an int in 1..64")
+        pairs = list(zip(_bounded_list(branches, 256, "branches"),
+                         _bounded_list(commands, 256, "commands"),
+                         strict=True))
         if not parallel:
             return [self.run(b, c, **exec_kw) for b, c in pairs]
-        with ThreadPoolExecutor(max_workers=max_workers or len(pairs)) as pool:
+        with ThreadPoolExecutor(
+                max_workers=max_workers or min(len(pairs), 64) or 1) as pool:
             return list(pool.map(lambda p: self.run(p[0], p[1], **exec_kw),
                                  pairs))
 
@@ -1378,8 +1579,12 @@ class Branchbox(_Base):
         on the timeline either way for attestation()."""
         self._check_registered(branch); self._check_live(branch)
         command=_validate_command(command)
-        if not isinstance(label,str) or len(label)>200:
-            raise ValueError("label must be a string <= 200 chars")
+        _validate_exec_kw(exec_kw)
+        if not isinstance(label,str) or len(label)>200 \
+                or any(ord(c) < 32 or ord(c) == 127 for c in label):
+            raise ValueError("label must be a string <= 200 chars, no control chars")
+        if isinstance(branch.timeline, list) and len(branch.timeline) >= 10000:
+            raise ValueError("timeline at 10000-step attestation bound")
         self.wake(branch)
         point=self.checkpoint(branch.machine, name=f"{branch.name}-txn")
         try:
@@ -1406,7 +1611,9 @@ class Branchbox(_Base):
         committed step's point), preserving egress preset."""
         self._check_registered(branch)
         if point is None:
-            committed=[s for s in branch.timeline if s.get("committed")]
+            timeline = branch.timeline if isinstance(branch.timeline, list) else []
+            committed=[s for s in timeline
+                       if isinstance(s, dict) and s.get("committed") is True]
             if not committed: raise ValueError(f"branch {branch.name} has no committed transactional step to rewind to")
             # point objects are caller-held; timeline stores ids only
             raise ValueError("pass the Point object to rewind to (timeline stores ids for attestation)")
@@ -1431,6 +1638,7 @@ class Branchbox(_Base):
         wake=False fingerprints a hibernated branch without resuming
         its agent -- the review gate depends on that."""
         self._check_registered(branch)
+        _strict_bool(wake, "wake")
         root=_validate_snapshot_args(root,(max_files,max_dirs,max_depth,max_total_bytes,max_file_bytes,max_hash_bytes))
         if wake: self.wake(branch)
         out={}; seen_dirs=set(); queued_dirs={root}; total=0; files=0; stack=[(root,0)]; listed={}; visited=[]
@@ -1441,8 +1649,9 @@ class Branchbox(_Base):
             seen_dirs.add(current)
             if len(seen_dirs)>max_dirs: raise ValueError(f"snapshot over max_dirs={max_dirs} under {root}")
             visited.append(current)
-            entries=self.client.machine.fs.list(branch.machine, current)
-            if len(entries)>max_files+max_dirs: raise ValueError(f"snapshot listing over bounds under {current}")
+            entries=_bounded_list(
+                self.client.machine.fs.list(branch.machine, current),
+                max_files+max_dirs, "snapshot listing")
             for entry in entries:
                 path=_entry_path(current,entry)
                 if not (path==root or root=='/' or path.startswith(root+'/')): raise ValueError(f"snapshot entry escapes root: {path}")
@@ -1466,6 +1675,8 @@ class Branchbox(_Base):
                 files+=1
                 if isinstance(entry.size,bool) or not isinstance(entry.size,int) or entry.size<0: raise ValueError(f"bad file size: {path}")
                 if entry.type!="file":
+                    total+=entry.size
+                    if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
                     out[path]=FileFingerprint(path,entry.type,entry.size,None,False,_entry_mode(entry)); continue
                 total+=entry.size
                 if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
@@ -1485,7 +1696,9 @@ class Branchbox(_Base):
         # fingerprint mixing two states of the tree.
         relisted={}
         for current in visited:
-            for entry in self.client.machine.fs.list(branch.machine, current):
+            for entry in _bounded_list(
+                    self.client.machine.fs.list(branch.machine, current),
+                    max_files+max_dirs, "snapshot relisting"):
                 path=_entry_path(current,entry)
                 if path in relisted: raise ValueError(f"duplicate snapshot path: {path}")
                 relisted[path]=entry
@@ -1508,6 +1721,10 @@ class Branchbox(_Base):
         any entry is unhashed (truncated/special): a size-only digest
         cannot gate a keep. A hibernated branch is fingerprinted
         without waking its agent."""
+        if left is right or getattr(left, "name", None) == getattr(right, "name", object()):
+            raise ValueError(
+                "review reference and candidate are the same branch; "
+                "a self-review binds nothing")
         snapshot_kw.pop("wake", None)
         _validate_snapshot_kw(snapshot_kw)
         _validate_snapshot_args(root, ())
@@ -1586,7 +1803,8 @@ class Branchbox(_Base):
 
     def reap_expired(self, now: float | None = None) -> list[str]:
         """Discard every branch whose TTL elapsed; returns their names."""
-        now = self.clock() if now is None else now
+        # now=inf would reap (force-discard) every branch.
+        now = _finite_now(self.clock() if now is None else now)
         reaped = []
         for branch in list(self.branches.values()):
             if branch.expired(now) and self.discard(branch, force=True):
@@ -1598,7 +1816,8 @@ class Branchbox(_Base):
         cleared (kept means kept). All discards are attempted even if one
         fails; failures are reported together and those branches stay
         registered so the caller can retry."""
-        if self.branches.get(winner.name) is not winner:
+        if not isinstance(getattr(winner, "name", None), str) \
+                or self.branches.get(winner.name) is not winner:
             raise ValueError(f"winner {winner.name!r} is not a live branch")
         if not winner.verified:
             raise RuntimeError(f"winner {winner.name!r} is unverified; refusing to discard other branches")
@@ -1677,6 +1896,7 @@ class AsyncBranchbox(_Base):
                                  repr=False, compare=False)
 
     async def ensure_network(self, name: str = "branchbox"):
+        _validate_name(name, "network name", max_len=128)
         loop = asyncio.get_running_loop()
         with self._network_lock_guard:
             if self._network_lock is None or \
@@ -1696,6 +1916,8 @@ class AsyncBranchbox(_Base):
                 isolate: bool = True,
                       create_timeout: float = CREATE_TIMEOUT,
                       wait: bool = True) -> Machine:
+        _validate_name(name, "sandbox name", max_len=64)
+        _strict_bool(isolate, "isolate"); _strict_bool(wait, "wait")
         env = _validate_sandbox(image_ref, cpus, memory, command, args, env)
         create_timeout = _validate_create_timeout(create_timeout)
         label, value = normalize_egress(egress, allow)
@@ -1737,6 +1959,7 @@ class AsyncBranchbox(_Base):
             except Exception: pass
 
     async def checkpoint(self, machine, *, name: str = "checkpoint") -> Point:
+        _validate_name(name, "checkpoint name", max_len=128)
         token=secrets.token_hex(32).encode()
         try:
             if (await self.client.machine.fs.stat(machine, MARKER_PATH)).is_symlink:
@@ -1745,7 +1968,7 @@ class AsyncBranchbox(_Base):
             pass
         await self.client.machine.fs.write(machine, MARKER_PATH, token, mode=0o600)
         point=await self.client.machine.capture(machine, name=name, wait=True)
-        self._markers[point.id]=hashlib.sha256(token).hexdigest()
+        self._remember_marker(point.id, hashlib.sha256(token).hexdigest())
         return point
     async def _verify_branch(self, branch):
         result=await self.client.machine.exec(branch.machine, ["true"])
@@ -1776,6 +1999,12 @@ class AsyncBranchbox(_Base):
         """Concurrent fork: all branch machines are created in parallel.
         Partial failure discards the branches that did come up."""
         _validate_fork(count, ttl, prefix)
+        _strict_bool(isolate, "isolate"); _strict_bool(pin_point, "pin_point")
+        if parent is not None:
+            _validate_name(parent, "parent branch", max_len=200)
+        # Validate the effective TTL before any machine exists
+        # (register-time refusal would strand cleanup on the caller).
+        _validate_ttl(self.default_ttl if ttl is None else ttl)
         create_timeout = _validate_create_timeout(create_timeout)
         if egresses is not None:
             # Bounded: count<=256, so a longer/infinite iterable
@@ -1918,7 +2147,7 @@ class AsyncBranchbox(_Base):
                 or idle_seconds in (float("inf"),float("-inf")) \
                 or idle_seconds < 0:
             raise ValueError("idle_seconds must be a finite number >= 0")
-        now = self.clock() if now is None else now
+        now = _finite_now(self.clock() if now is None else now)
         done = []
         for branch in list(self.branches.values()):
             if branch.state == "running" and not branch.expired(now) \
@@ -1953,7 +2182,7 @@ class AsyncBranchbox(_Base):
     async def run(self, branch: Branch, command, **exec_kw) -> ExecResult:
         self._check_registered(branch); self._check_live(branch)
         command=_validate_command(command)
-        _validate_input(exec_kw.get("input"))
+        _validate_exec_kw(exec_kw)
         exec_kw.setdefault("max_output_bytes", self.max_output_bytes)
         await self.wake(branch)
         started = self.clock()
@@ -1976,8 +2205,12 @@ class AsyncBranchbox(_Base):
                                 label: str = "", **exec_kw) -> Transaction:
         self._check_registered(branch); self._check_live(branch)
         command=_validate_command(command)
-        if not isinstance(label,str) or len(label)>200:
-            raise ValueError("label must be a string <= 200 chars")
+        _validate_exec_kw(exec_kw)
+        if not isinstance(label,str) or len(label)>200 \
+                or any(ord(c) < 32 or ord(c) == 127 for c in label):
+            raise ValueError("label must be a string <= 200 chars, no control chars")
+        if isinstance(branch.timeline, list) and len(branch.timeline) >= 10000:
+            raise ValueError("timeline at 10000-step attestation bound")
         await self.wake(branch)
         point=await self.checkpoint(branch.machine, name=f"{branch.name}-txn")
         try:
@@ -2002,7 +2235,9 @@ class AsyncBranchbox(_Base):
         surface silently lacked a sync method)."""
         self._check_registered(branch)
         if point is None:
-            committed=[s for s in branch.timeline if s.get("committed")]
+            timeline = branch.timeline if isinstance(branch.timeline, list) else []
+            committed=[s for s in timeline
+                       if isinstance(s, dict) and s.get("committed") is True]
             if not committed: raise ValueError(f"branch {branch.name} has no committed transactional step to rewind to")
             raise ValueError("pass the Point object to rewind to (timeline stores ids for attestation)")
         fresh=await self.rollback(point, name=branch.name, egress=(branch.egress_value
@@ -2052,6 +2287,8 @@ class AsyncBranchbox(_Base):
                 files+=1
                 if isinstance(entry.size,bool) or not isinstance(entry.size,int) or entry.size<0: raise ValueError(f"bad file size: {path}")
                 if entry.type!="file":
+                    total+=entry.size
+                    if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
                     out[path]=FileFingerprint(path,entry.type,entry.size,None,False,_entry_mode(entry)); continue
                 total+=entry.size
                 if total>max_total_bytes: raise ValueError(f"snapshot over max_total_bytes={max_total_bytes} under {root}")
@@ -2086,6 +2323,10 @@ class AsyncBranchbox(_Base):
 
     async def review(self, left: Branch, right: Branch,
                      root: str = "/workspace", **snapshot_kw) -> Review:
+        if left is right or getattr(left, "name", None) == getattr(right, "name", object()):
+            raise ValueError(
+                "review reference and candidate are the same branch; "
+                "a self-review binds nothing")
         snapshot_kw.pop("wake", None)
         _validate_snapshot_kw(snapshot_kw)
         _validate_snapshot_args(root, ())
@@ -2149,7 +2390,8 @@ class AsyncBranchbox(_Base):
                 self._discarding.discard(branch.name)
 
     async def reap_expired(self, now: float | None = None) -> list[str]:
-        now = self.clock() if now is None else now
+        # now=inf would reap (force-discard) every branch.
+        now = _finite_now(self.clock() if now is None else now)
         reaped = []
         for branch in list(self.branches.values()):
             if branch.expired(now) and await self.discard(branch, force=True):
@@ -2157,7 +2399,8 @@ class AsyncBranchbox(_Base):
         return reaped
 
     async def keep_winner(self, winner: Branch) -> Branch:
-        if self.branches.get(winner.name) is not winner:
+        if not isinstance(getattr(winner, "name", None), str) \
+                or self.branches.get(winner.name) is not winner:
             raise ValueError(f"winner {winner.name!r} is not a live branch")
         if not winner.verified:
             raise RuntimeError(f"winner {winner.name!r} is unverified; refusing to discard other branches")

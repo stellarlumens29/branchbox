@@ -27,6 +27,8 @@ __version__ = "0.2.0"
 class _Ids:
     """id.machine("mch_...") validators, like TS ``id``."""
     def __getattr__(self, kind):
+        if kind.startswith("_"):
+            raise AttributeError(kind)
         return lambda value: _checked(kind, value)
     kind = staticmethod(kind_of)
 

@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Audit round 5 (deep, in-control categories): strict-bool gates
+  everywhere a guard reads a flag (`force="false"`,
+  `recursive="false"`, `acknowledge_data_disks="false"` and kin
+  refused instead of truthy), bare strings never shredded into
+  character lists (tags/command/names), split + IPv4-embedded
+  (incl. NAT64 local-use) catch-all egress refused in the raw SDK
+  too, exec/fs streams fail `cut-short` instead of inventing an
+  exit code or truncating silently (`fs.read` gains
+  `max_bytes=64MiB`), ingress `point(from_=...)` applies the
+  restriction instead of ignoring it, tunnel socket/port
+  exclusivity, `connect(transport=...)` ambiguity refused,
+  proof/endpoint/timeout validation in transport, stream
+  send-after-end refused + async guest unary timeout parity,
+  guest-service socket owner-only + generic handler errors +
+  unknown hook/why refused, dashboard snapshot whitelist
+  normalization (crafted keys/values never reach JSON/metrics),
+  eBPF verifier rejects forged `return 0`/redefined
+  `TC_ACT_SHOT`/comment-parked checks and the compiler bounds
+  dport by IP tot_len with a real UDP header size, pg_isready
+  "not accepting connections" refused, self-review refused,
+  attestation exact-key verification. 622 tests (4 skip without
+  grpcio). Guest/host + Postgres live proof and traction remain
+  external and unclaimed; eBPF current source still needs a
+  fresh live load before its exact sha is claimed loaded.
+
 - Maximize round 3 (in-control categories): dependency security
   floors (grpcio >=1.86.1 excludes CVE-2026-149818 ranges,
   protobuf >=6.33.5 excludes CVE-2026-0994; checker-enforced),

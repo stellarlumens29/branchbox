@@ -13,15 +13,17 @@ from .anamespaces import (AsyncAccess, AsyncCertificates, AsyncCluster,
                           AsyncNodes, AsyncPorts, AsyncRanges,
                           AsyncRegistryCredentials, AsyncSecrets,
                           AsyncUsageReports, AsyncZones)
-from .client import (_as_bytes, _boot_disk_id, _check_disk_size,
-                     _path_bytes, _remove_targets)
+from .client import (_as_bytes, _boot_disk_id, _bounded_str,
+                     _check_disk_size, _deadline, _exec_spec, _hostname,
+                     _image_ref_in, _ip_str, _path_bytes, _remove_targets,
+                     _str_list, _strict_bool, _url_in)
 from .convert import (block_device, bytes_in, create_machine_request,
                       describing,
                       device_in, egress_in, enum_value, environment_in,
                       environment_out, matching, net_device, services_in,
                       services_out)
 from .errors import VirtaxError, fail
-from .ids import ref
+from .ids import checked, ref
 from .models import (Disk, ExecResult, FsEntry, Image, Machine,
                      MoveProgress, Network, Point, judged)
 from .streams import AsyncDuplex, AsyncGuestChannel, AsyncProcess
@@ -35,14 +37,17 @@ class AsyncNetworks:
                      labels=None, tags=None):
         req = {**describing(name, labels, tags)}
         if range is not None:
-            req["range"] = range
+            from .convert import _cidr
+            req["range"] = str(_cidr(range, "network range"))
         if extern is not None:
+            if not isinstance(extern, dict) or len(extern) > 32:
+                raise ValueError("extern must be a dict of at most 32 entries")
             req["extern"] = extern
         return Network.from_wire(await self._t.unary("Network", "Create", req))
 
     async def get(self, network):
         return Network.from_wire(await self._t.unary(
-            "Network", "Get", {"network": ref(network)}))
+            "Network", "Get", {"network": checked("network", ref(network))}))
 
     async def list(self, *, name=None, labels=None, tags=None):
         ans = await self._t.unary("Network", "List", matching(name, labels, tags))
@@ -52,6 +57,8 @@ class AsyncNetworks:
                      extern=None):
         req = {"network": ref(network), **describing(name, labels, tags)}
         if extern is not None:
+            if not isinstance(extern, dict) or len(extern) > 32:
+                raise ValueError("extern must be a dict of at most 32 entries")
             req["extern"] = extern
         return Network.from_wire(await self._t.unary("Network", "Update", req))
 
@@ -60,11 +67,19 @@ class AsyncNetworks:
         out = []
         for m in await machines.list(network=nid):
             for d in m.devices:
-                net = d.get("net") or {}
-                if net.get("network") == nid and net.get("address"):
-                    ip = net["address"]
+                net = d.get("net") if isinstance(d, dict) else None
+                if isinstance(net, dict) and net.get("network") == nid \
+                        and net.get("address"):
+                    import ipaddress as _ipa
+                    try:
+                        addr = _ipa.ip_address(net["address"])
+                    except (ValueError, TypeError):
+                        continue
+                    if addr.version != 4:
+                        continue
+                    ip = str(addr)
                     mac = ":".join(["02", "00"] + [
-                        f"{int(part):02x}" for part in ip.split(".")])
+                        f"{part:02x}" for part in addr.packed])
                     out.append({"machine": m.id, "net": net.get("name", ""),
                                 "ip": ip, "mac": mac})
         return out
@@ -80,7 +95,7 @@ class AsyncDisks:
         """Poll Disk.Get until ready/failed (see sync Disks.ready:
         one Disk.Ready unary is a server-side pull wait a per-RPC
         timeout must not cap)."""
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline, poll_interval = _deadline(timeout, poll_interval)
         while True:
             current = await self.get(disk)
             if current.raw.get("failed"):
@@ -98,32 +113,42 @@ class AsyncDisks:
         disk = Disk.from_wire(await self._t.unary("Disk", "Create", {
             "size": _check_disk_size(size),
             **describing(name, labels, tags)}))
+        _strict_bool(wait, 'wait')
         return await self.ready(disk) if wait else disk
 
     async def copy(self, disk, *, name=None, labels=None, tags=None, wait=False):
         made = Disk.from_wire(await self._t.unary("Disk", "Copy", {
             "disk": ref(disk), **describing(name, labels, tags)}))
+        _strict_bool(wait, 'wait')
         return await self.ready(made) if wait else made
 
     async def from_image(self, image, *, credentials=None, architecture=None,
                          name=None, labels=None, tags=None, wait=False):
-        req = {"image": image, **describing(name, labels, tags)}
+        req = {"image": _image_ref_in(image),
+               **describing(name, labels, tags)}
         if architecture is not None:
             req["architecture"] = enum_value(architecture, "architecture")
         if isinstance(credentials, str) or hasattr(credentials, "id"):
             req["credential"] = ref(credentials)
         elif credentials is not None:
-            pw = credentials["password"]
-            req["credentials"] = {"username": credentials["username"],
-                                  **({"text": pw} if isinstance(pw, str)
-                                     else {"secret": pw})}
+            if not isinstance(credentials, dict) \
+                    or set(credentials) != {"username", "password"}:
+                raise ValueError(
+                    "credentials must be exactly {username, password}")
+            from .convert import password_in
+            req["credentials"] = {
+                "username": _bounded_str(credentials["username"],
+                                         "registry username"),
+                **password_in(credentials["password"])}
         made = Disk.from_wire(await self._t.unary("Disk", "FromImage", req))
+        _strict_bool(wait, 'wait')
         return await self.ready(made) if wait else made
 
     async def from_url(self, url, *, name=None, labels=None, tags=None,
                        wait=False):
         made = Disk.from_wire(await self._t.unary("Disk", "FromUrl", {
-            "url": url, **describing(name, labels, tags)}))
+            "url": _url_in(url), **describing(name, labels, tags)}))
+        _strict_bool(wait, 'wait')
         return await self.ready(made) if wait else made
 
     async def grow(self, disk, *, size):
@@ -133,15 +158,15 @@ class AsyncDisks:
 
     async def get(self, disk):
         return Disk.from_wire(await self._t.unary(
-            "Disk", "Get", {"disk": ref(disk)}))
+            "Disk", "Get", {"disk": checked("disk", ref(disk))}))
 
     async def list(self, *, frozen=None, unused=None, name=None,
                    labels=None, tags=None):
         req = matching(name, labels, tags)
         if frozen is not None:
-            req["frozen"] = frozen
+            req["frozen"] = _strict_bool(frozen, "frozen")
         if unused is not None:
-            req["unused"] = unused
+            req["unused"] = _strict_bool(unused, "unused")
         ans = await self._t.unary("Disk", "List", req)
         return [Disk.from_wire(w) for w in ans.get("disks") or []]
 
@@ -151,7 +176,9 @@ class AsyncDisks:
 
     async def pin(self, disk, *, on=None):
         return Disk.from_wire(await self._t.unary(
-            "Disk", "Pin", {"disk": ref(disk), "on": list(on or [])}))
+            "Disk", "Pin", {"disk": ref(disk),
+                            "on": _str_list(on or [], "on (node names)",
+                                            max_items=256)}))
 
     async def unpin(self, disk):
         return Disk.from_wire(await self._t.unary(
@@ -166,7 +193,7 @@ class AsyncPoints:
 
     async def get(self, point):
         return Point.from_wire(await self._t.unary(
-            "Point", "Get", {"point": ref(point)}))
+            "Point", "Get", {"point": checked("point", ref(point))}))
 
     async def list(self, *, of=None, name=None, labels=None, tags=None):
         req = matching(name, labels, tags)
@@ -177,7 +204,7 @@ class AsyncPoints:
 
     async def ready(self, point, *, timeout=None, poll_interval=2.0):
         """Poll Point.Get until ready/failed (see sync Points.ready)."""
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline, poll_interval = _deadline(timeout, poll_interval)
         while True:
             current = await self.get(point)
             if current.failed:
@@ -196,7 +223,9 @@ class AsyncPoints:
 
     async def pin(self, point, *, on=None):
         return Point.from_wire(await self._t.unary(
-            "Point", "Pin", {"point": ref(point), "on": list(on or [])}))
+            "Point", "Pin", {"point": ref(point),
+                             "on": _str_list(on or [], "on (node names)",
+                                             max_items=256)}))
 
     async def unpin(self, point):
         return Point.from_wire(await self._t.unary(
@@ -211,13 +240,16 @@ class AsyncImages:
         self._disks, self._points = disks, points
 
     async def oci(self, from_, *, timeout=None, **options) -> Image:
+        _deadline(timeout)
         if isinstance(from_, str) and not from_.startswith("dsk_"):
             ready = await self._disks.ready(
                 await self._disks.from_image(from_, **options),
                 timeout=timeout)
         else:
             ready = await self._disks.ready(from_, timeout=timeout)
-        says = ready.raw.get("says") or {}
+        says = ready.raw.get("says")
+        if not isinstance(says, dict):
+            says = {}
         return Image(kind="oci", disk=ready.id, reference=says.get("image"),
                      digest=says.get("digest"),
                      defaults={"command": says.get("command") or [],
@@ -225,13 +257,17 @@ class AsyncImages:
                                "env": says.get("env") or {}})
 
     async def efi(self, from_, *, timeout=None, **options) -> Image:
-        if isinstance(from_, dict) and "url" in from_:
+        _deadline(timeout)
+        if isinstance(from_, dict):
+            if set(from_) != {"url"}:
+                raise ValueError("efi dict source must be exactly {'url': ...}")
             made = await self._disks.from_url(from_["url"], **options)
             return Image(kind="efi", disk=(
                 await self._disks.ready(made, timeout=timeout)).id)
         return Image(kind="efi", disk=ref(from_))
 
     async def point(self, point, *, disk=None, timeout=None) -> Image:
+        _deadline(timeout)
         ready = await self._points.ready(point, timeout=timeout)
         if disk is None and not (ready.disks or {}).get("boot"):
             raise fail("invalid", "no-boot-disk",
@@ -249,30 +285,56 @@ class AsyncMachineFs:
     async def read_stream(self, machine, path, *, offset=None, length=None,
                           user=None):
         req = {"machine": ref(machine), "path": _path_bytes(path)}
-        if offset is not None:
-            req["offset"] = offset
-        if length is not None:
-            req["length"] = length
+        for field_name, value in (("offset", offset), ("length", length)):
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, int) \
+                        or value < 0:
+                    raise ValueError(f"{field_name} must be an int >= 0")
+                req[field_name] = value
         if user is not None:
-            req["user"] = user
+            req["user"] = _bounded_str(user, "user", max_len=128)
         received = 0
+        ended = False
         async for item in self._t.server_stream("Fs", "Read", req):
+            if not isinstance(item, dict):
+                raise fail("unavailable", "bad-response",
+                           "file stream item is not an object")
             if "bytes" in item:
                 chunk = _as_bytes(item["bytes"])
                 received += len(chunk)
+                if length is not None and received > length:
+                    raise fail("unavailable", "too-large",
+                               "file stream sent more than the "
+                               "requested length",
+                               received=received, length=length)
                 yield chunk
             elif "end" in item:
-                sent = int((item["end"] or {}).get("sent", received))
-                if sent != received:
+                ended = True
+                end = item["end"] if isinstance(item["end"], dict) else {}
+                sent = end.get("sent", received)
+                if isinstance(sent, bool) or not isinstance(sent, int) \
+                        or sent != received:
                     raise fail("unavailable", "cut-short",
                                "the file stream ended early",
                                sent=sent, received=received)
+        if not ended:
+            raise fail("unavailable", "cut-short",
+                       "the file stream ended without its end marker",
+                       received=received)
 
     async def read(self, machine, path, *, offset=None, length=None,
-                   user=None) -> bytes:
-        chunks = []
+                   user=None, max_bytes=64 * 1024 * 1024) -> bytes:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) \
+                or max_bytes < 0:
+            raise ValueError("max_bytes must be an int >= 0")
+        chunks, total = [], 0
         async for chunk in self.read_stream(
                 machine, path, offset=offset, length=length, user=user):
+            total += len(chunk)
+            if total > max_bytes:
+                raise fail("unavailable", "too-large",
+                           f"file over max_bytes={max_bytes}; "
+                           "use read_stream", received=total)
             chunks.append(chunk)
         return b"".join(chunks)
 
@@ -293,9 +355,12 @@ class AsyncMachineFs:
         start = {"machine": ref(machine), "path": _path_bytes(path),
                  "size": len(raw)}
         if mode is not None:
+            if isinstance(mode, bool) or not isinstance(mode, int) \
+                    or not 0 <= mode <= 0o7777:
+                raise ValueError("mode must be an int in 0..0o7777")
             start["mode"] = mode
-        if user:
-            start["user"] = user
+        if user is not None:
+            start["user"] = _bounded_str(user, "user", max_len=128)
 
         async def requests():
             yield {"start": start}
@@ -308,31 +373,39 @@ class AsyncMachineFs:
 
     async def stat(self, machine, path, *, user=None):
         req = {"machine": ref(machine), "path": _path_bytes(path)}
-        if user:
-            req["user"] = user
+        if user is not None:
+            req["user"] = _bounded_str(user, "user", max_len=128)
         return FsEntry.from_wire(await self._t.unary("Fs", "Stat", req))
 
     async def list(self, machine, path, *, user=None):
         req = {"machine": ref(machine), "path": _path_bytes(path)}
-        if user:
-            req["user"] = user
-        return [FsEntry.from_wire(w)
-                async for w in self._t.server_stream("Fs", "List", req)]
+        if user is not None:
+            req["user"] = _bounded_str(user, "user", max_len=128)
+        out = []
+        async for w in self._t.server_stream("Fs", "List", req):
+            if len(out) >= 100_000:
+                raise fail("unavailable", "too-large",
+                           "directory listing over 100000 entries")
+            out.append(FsEntry.from_wire(w))
+        return out
 
     async def mkdir(self, machine, path, *, mode=None, user=None):
         req = {"machine": ref(machine), "path": _path_bytes(path)}
         if mode is not None:
+            if isinstance(mode, bool) or not isinstance(mode, int) \
+                    or not 0 <= mode <= 0o7777:
+                raise ValueError("mode must be an int in 0..0o7777")
             req["mode"] = mode
         if user is not None:
-            req["user"] = user
+            req["user"] = _bounded_str(user, "user", max_len=128)
         await self._t.unary("Fs", "Mkdir", req)
 
     async def remove(self, machine, path, *, recursive=None, user=None):
         req = {"machine": ref(machine), "path": _path_bytes(path)}
         if recursive is not None:
-            req["recursive"] = recursive
+            req["recursive"] = _strict_bool(recursive, "recursive")
         if user is not None:
-            req["user"] = user
+            req["user"] = _bounded_str(user, "user", max_len=128)
         await self._t.unary("Fs", "Remove", req)
 
     async def rename(self, machine, from_path, to_path, *, overwrite=None,
@@ -340,15 +413,15 @@ class AsyncMachineFs:
         req = {"machine": ref(machine), "from": _path_bytes(from_path),
                "to": _path_bytes(to_path)}
         if overwrite is not None:
-            req["overwrite"] = overwrite
+            req["overwrite"] = _strict_bool(overwrite, "overwrite")
         if user is not None:
-            req["user"] = user
+            req["user"] = _bounded_str(user, "user", max_len=128)
         return FsEntry.from_wire(await self._t.unary("Fs", "Rename", req))
 
     async def realpath(self, machine, path, *, user=None) -> str:
         req = {"machine": ref(machine), "path": _path_bytes(path)}
         if user is not None:
-            req["user"] = user
+            req["user"] = _bounded_str(user, "user", max_len=128)
         ans = await self._t.unary("Fs", "Realpath", req)
         return _as_bytes(ans.get("path", b"")).decode(
             errors="surrogateescape")
@@ -375,14 +448,18 @@ class AsyncMachines:
     async def _device_state(self, machine, kind, name):
         current = await self.get(machine)
         for device in current.devices:
-            body = device.get(kind)
+            body = device.get(kind) if isinstance(device, dict) else None
             if body and body.get("name") == name:
                 state = {"kind": kind, **body}
                 if kind == "net" and body.get("address"):
-                    octets = body["address"].split(".")
-                    if len(octets) == 4:
+                    import ipaddress as _ipa
+                    try:
+                        addr = _ipa.ip_address(body["address"])
+                    except (ValueError, TypeError):
+                        addr = None
+                    if addr is not None and addr.version == 4:
                         state["mac"] = "02:00:" + ":".join(
-                            f"{int(o):02x}" for o in octets)
+                            f"{o:02x}" for o in addr.packed)
                 return state
         raise fail("missing", "no-such-device",
                    f"the machine has no {kind} device named {name}",
@@ -394,6 +471,8 @@ class AsyncMachines:
 
     async def create(self, *, from_, wait=False, arrival=False,
                      timeout=None, **options):
+        _strict_bool(wait, "wait"); _strict_bool(arrival, "arrival")
+        _deadline(timeout)
         machine = Machine.from_wire(await self._t.unary(
             "Machine", "Create",
             create_machine_request(from_=from_, **options)))
@@ -405,7 +484,7 @@ class AsyncMachines:
 
     async def get(self, machine):
         return Machine.from_wire(await self._t.unary(
-            "Machine", "Get", {"machine": ref(machine)}))
+            "Machine", "Get", {"machine": checked("machine", ref(machine))}))
 
     async def list(self, *, on=None, phase=None, kind=None, network=None,
                    disk=None, name=None, labels=None, tags=None):
@@ -454,6 +533,8 @@ class AsyncMachines:
 
     async def _wanted(self, rpc, machine, extra=None, wait_phase=None,
                       asked=None, wait=False, arrival=False, timeout=None):
+        _strict_bool(wait, "wait"); _strict_bool(arrival, "arrival")
+        _deadline(timeout)
         ans = await self._t.unary(
             "Machine", rpc, {"machine": ref(machine), **(extra or {})})
         if arrival or wait:
@@ -472,8 +553,11 @@ class AsyncMachines:
                    arrival=False, timeout=None):
         extra = {}
         if force is not None:
-            extra["force"] = force
+            extra["force"] = _strict_bool(force, "force")
         if grace is not None:
+            if isinstance(grace, bool) or not isinstance(grace, int) \
+                    or not 0 <= grace <= 86400:
+                raise ValueError("grace must be an int in 0..86400")
             extra["grace"] = grace
         return await self._wanted("Stop", machine, extra,
                                   wait_phase="stopped", wait=wait,
@@ -518,15 +602,22 @@ class AsyncMachines:
                       wait=False):
         point = Point.from_wire(await self._t.unary("Machine", "Capture", {
             "machine": ref(machine), **describing(name, labels, tags)}))
+        _strict_bool(wait, "wait")
         return await self._points.ready(point) if wait else point
 
     async def move(self, machine, *, to=None, held_still_at_most=None,
                    wait=False, arrival=False, timeout=None):
+        _strict_bool(wait, "wait"); _strict_bool(arrival, "arrival")
+        _deadline(timeout)
         before = await self.get(machine) if (wait or arrival) else None
         req = {"machine": ref(machine)}
         if to is not None:
-            req["to"] = to
+            req["to"] = _bounded_str(to, "to (node name)")
         if held_still_at_most is not None:
+            if isinstance(held_still_at_most, bool) \
+                    or not isinstance(held_still_at_most, int) \
+                    or held_still_at_most < 0:
+                raise ValueError("held_still_at_most must be an int >= 0")
             req["held_still_at_most"] = held_still_at_most
         ans = await self._t.unary("Machine", "Move", req)
         if wait or arrival:
@@ -541,14 +632,22 @@ class AsyncMachines:
     async def back(self, machine, *, silent=None):
         req = {"machine": ref(machine)}
         if silent is not None:
-            req["silent"] = silent
+            req["silent"] = _strict_bool(silent, "silent")
         return Machine.from_wire(await self._t.unary("Machine", "Back", req))
 
     async def resize(self, machine, *, cpus=None, memory=None):
+        if cpus is None and memory is None:
+            raise ValueError("resize needs cpus= and/or memory=")
         req = {"machine": ref(machine)}
         if cpus is not None:
+            if isinstance(cpus, bool) or not isinstance(cpus, int) \
+                    or not 1 <= cpus <= 1024:
+                raise ValueError("cpus must be an int in 1..1024")
             req["cpus"] = cpus
         if memory is not None:
+            if isinstance(memory, bool) or not isinstance(memory, int) \
+                    or not 1 <= memory <= 16 * 1024 ** 4:
+                raise ValueError("memory must be an int byte count in 1..16TiB")
             req["memory"] = memory
         return Machine.from_wire(await self._t.unary("Machine", "Resize", req))
 
@@ -567,20 +666,28 @@ class AsyncMachines:
 
     async def remove_device(self, machine, name):
         return Machine.from_wire(await self._t.unary("Machine", "Unplug", {
-            "machine": ref(machine), "name": name}))
+            "machine": ref(machine),
+            "name": _bounded_str(name, "device name", max_len=128)}))
 
     async def set_egress(self, machine, net, egress):
         return Machine.from_wire(await self._t.unary("Machine", "Egress", {
-            "machine": ref(machine), "net": net,
+            "machine": ref(machine),
+            "net": _bounded_str(net, "net name", max_len=128),
             "egress": egress_in(egress)}))
 
     async def set_names(self, machine, net, names):
         return Machine.from_wire(await self._t.unary("Machine", "Names", {
-            "machine": ref(machine), "net": net, "names": list(names)}))
+            "machine": ref(machine),
+            "net": _bounded_str(net, "net name", max_len=128),
+            "names": [_hostname(n, "net name") for n in
+                      _str_list(names, "names", max_items=128,
+                                max_len=253)]}))
 
     async def until(self, machine, phase, *, timeout=None,
                     poll_interval=0.25):
-        deadline = None if timeout is None else time.monotonic() + timeout
+        if phase not in ("stopped", "running", "paused", "hibernated"):
+            raise ValueError(f"bad phase: {phase!r}")
+        deadline, poll_interval = _deadline(timeout, poll_interval)
         while True:
             current = await self.get(machine)
             if current.phase == phase:
@@ -597,7 +704,7 @@ class AsyncMachines:
                             moved_from=None, move_known=False, asked=None,
                             timeout=None, poll_interval=0.25,
                             want_arrival=False):
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline, poll_interval = _deadline(timeout, poll_interval)
         seen_switched = seen_current = False
 
         def judge(current):
@@ -655,6 +762,10 @@ class AsyncMachines:
             await asyncio.sleep(poll_interval)
 
     async def watch(self, machine, *, refollow=True, after=None):
+        _strict_bool(refollow, "refollow")
+        if after is not None and (isinstance(after, bool)
+                or not isinstance(after, int) or after < 0):
+            raise ValueError("after must be an int >= 0")
         machine_id = ref(machine)
         current = await self.get(machine_id)
         import copy
@@ -668,10 +779,15 @@ class AsyncMachines:
             try:
                 async for event in self._t.server_stream(
                         "Cluster", "Events", req):
-                    if isinstance(event.get("at"), int):
+                    if not isinstance(event, dict):
+                        continue
+                    if isinstance(event.get("at"), int) \
+                            and not isinstance(event.get("at"), bool):
                         cursor = event["at"]
                     what = event.get("what")
-                    body = event.get(what) or {} if what else {}
+                    body = event.get(what) if what else {}
+                    if not isinstance(body, dict):
+                        body = {}
                     if what == "machine_removed" and \
                             body.get("machine") == machine_id:
                         return
@@ -706,26 +822,15 @@ class AsyncMachines:
     async def spawn(self, machine, command, *, cwd=None, env=None,
                     user=None, terminal=None, timeout=None, keep=None,
                     as_=None) -> AsyncProcess:
-        spec: dict = {"command": list(command)}
-        if cwd is not None:
-            spec["cwd"] = cwd
-        if env is not None:
-            spec["env"] = dict(env)
-        if user is not None:
-            spec["user"] = user
-        if terminal is not None:
-            spec["terminal"] = {"columns": terminal[0], "rows": terminal[1]}
-        if timeout is not None:
-            spec["timeout"] = timeout
-        if keep is not None:
-            spec["keep"] = keep
-        if as_ is not None:
-            spec["as"] = as_
+        spec = _exec_spec(command, cwd=cwd, env=env, user=user,
+                          timeout=timeout, keep=keep, as_=as_,
+                          terminal=terminal)
         return AsyncProcess(self._t, "Exec",
                             {"start": {"machine": ref(machine),
                                        "exec": spec}})
 
     async def join(self, machine, as_) -> AsyncProcess:
+        as_ = _bounded_str(as_, "as (exec name)")
         return AsyncProcess(self._t, "Join",
                             {"start": {"machine": ref(machine),
                                        "exec": as_}})
@@ -737,19 +842,26 @@ class AsyncMachines:
 
     async def tunnel(self, machine, port=None, *, address=None,
                      socket=None) -> AsyncDuplex:
+        if socket is not None and (port is not None or address is not None):
+            raise ValueError("tunnel takes socket= or port=/address=, not both")
         start: dict = {"machine": ref(machine)}
         if socket is not None:
-            start["socket"] = socket
+            start["socket"] = _bounded_str(socket, "socket path",
+                                           max_len=4096)
         else:
+            if isinstance(port, bool) or not isinstance(port, int) \
+                    or not 1 <= port <= 65535:
+                raise ValueError("tunnel port must be an int in 1..65535")
             target = {"port": port}
             if address is not None:
-                target["address"] = address
+                target["address"] = _ip_str(address, "tunnel address")
             start["port"] = target
         return AsyncDuplex(self._t, "Inside", "Tunnel", [start],
                            field="chunk")
 
     async def service(self, machine, service) -> AsyncGuestChannel:
-        return AsyncGuestChannel(self._t, machine, service)
+        return AsyncGuestChannel(self._t, machine,
+                                 _bounded_str(service, "service name"))
 
     async def set_environment(self, machine, environment):
         return Machine.from_wire(await self._t.unary(
@@ -758,6 +870,7 @@ class AsyncMachines:
              "environment": environment_in(environment)}))
 
     async def set_env(self, machine, name, value):
+        name = _bounded_str(name, "env name", max_len=256)
         current = await self.get(machine)
         environment = environment_out(current.raw.get("inside"))
         if value is None:
@@ -817,37 +930,15 @@ class AsyncMachines:
     async def exec(self, machine, command, *, input=None, cwd=None,
                    env=None, user=None, timeout=None, keep=None, as_=None,
                    terminal=None, max_output_bytes=None) -> ExecResult:
-        if not isinstance(command, (str, bytes)):
-            try:
-                command = list(command)
-            except TypeError:
-                command = []
-        if isinstance(command, (str, bytes)) or not command \
-                or not all(isinstance(c, str) and c for c in command):
-            raise fail("invalid", "bad-command",
-                       "command must be a non-empty list of strings")
         if max_output_bytes is not None and (
                 isinstance(max_output_bytes, bool)
                 or not isinstance(max_output_bytes, int)
                 or max_output_bytes < 0):
             raise fail("invalid", "bad-max-output",
                        "max_output_bytes must be an int >= 0 or None")
-        exec_req = {"command": list(command)}
-        if cwd is not None:
-            exec_req["cwd"] = cwd
-        if env is not None:
-            exec_req["env"] = dict(env)
-        if user is not None:
-            exec_req["user"] = user
-        if timeout is not None:
-            exec_req["timeout"] = timeout
-        if keep is not None:
-            exec_req["keep"] = keep
-        if as_ is not None:
-            exec_req["as"] = as_
-        if terminal is not None:
-            exec_req["terminal"] = {"columns": terminal[0],
-                                    "rows": terminal[1]}
+        exec_req = _exec_spec(command, cwd=cwd, env=env, user=user,
+                              timeout=timeout, keep=keep, as_=as_,
+                              terminal=terminal)
 
         async def requests():
             yield {"start": {"machine": ref(machine), "exec": exec_req}}
@@ -855,29 +946,49 @@ class AsyncMachines:
                 yield {"typed": {"bytes": bytes_in(input, "exec input")}}
             yield {"typed": {"end": True}}
 
-        output, errors, code = [], [], 128
+        output, errors, code = [], [], None
         received = 0
         async for item in self._t.bidi("Inside", "Exec", requests()):
-            if "output" in item or "errors" in item:
-                chunk = _as_bytes(item["output"] if "output" in item
-                                  else item["errors"])
-                received += len(chunk)
-                if max_output_bytes is not None and received > max_output_bytes:
-                    raise fail("unavailable", "output-too-large",
-                               f"exec output exceeded {max_output_bytes} bytes",
-                               received=received)
-                (output if "output" in item else errors).append(chunk)
-            elif "exited" in item:
-                exited = item["exited"] or {}
-                code = int(exited["code"]) if "code" in exited else 128
+            if not isinstance(item, dict):
+                raise fail("unavailable", "bad-response",
+                           "exec stream item is not an object")
+            for field_name, sink in (("output", output),
+                                     ("errors", errors)):
+                if field_name in item:
+                    chunk = _as_bytes(item[field_name])
+                    received += len(chunk)
+                    if max_output_bytes is not None \
+                            and received > max_output_bytes:
+                        raise fail(
+                            "unavailable", "output-too-large",
+                            f"exec output exceeded {max_output_bytes} bytes",
+                            received=received)
+                    sink.append(chunk)
+            if "exited" in item:
+                exited = item["exited"] if isinstance(
+                    item["exited"], dict) else {}
+                raw_code = exited.get("code", 128)
+                if isinstance(raw_code, bool) \
+                        or not isinstance(raw_code, int) \
+                        or not 0 <= raw_code <= 255:
+                    raise fail("unavailable", "bad-response",
+                               f"exec exit code is not an int in 0..255: {raw_code!r}")
+                code = raw_code
+        if code is None:
+            raise fail("unavailable", "cut-short",
+                       "exec stream ended without an exit status",
+                       received=received)
         return ExecResult(code=code, output=b"".join(output),
                           errors=b"".join(errors))
 
     async def logs(self, machine, *, follow=None, tail=None):
         req = {"machine": ref(machine)}
         if follow is not None:
-            req["follow"] = follow
+            req["follow"] = _strict_bool(follow, "follow")
         if tail is not None:
+            if isinstance(tail, bool) or not isinstance(tail, int) \
+                    or tail < 0:
+                raise ValueError("tail must be an int >= 0")
             req["tail"] = tail
         async for item in self._t.server_stream("Inside", "Logs", req):
             yield item
@@ -931,6 +1042,12 @@ def aconnect(endpoint=None, *, api_key=None, session=None,
              transport: AsyncTransport | None = None,
              descriptor_path=None, timeout=None) -> AsyncClient:
     if transport is not None:
+        if endpoint is not None or api_key is not None \
+                or session is not None or descriptor_path is not None \
+                or timeout is not None:
+            raise ValueError(
+                "aconnect(transport=...) takes no endpoint/api_key/"
+                "session/descriptor_path/timeout")
         return AsyncClient(transport)
     endpoint, proof = resolve_options(endpoint, api_key, session)
     return AsyncClient(AsyncGrpcTransport(endpoint, proof, descriptor_path,
@@ -956,6 +1073,11 @@ async def asign_in(endpoint=None, *, descriptor_path=None,
                    transport=None, timeout=None) -> AsyncSignIn:
     """Async sign_in(): pairing with no proof, TS signIn parity."""
     if transport is not None:
+        if endpoint is not None or descriptor_path is not None \
+                or timeout is not None:
+            raise ValueError(
+                "asign_in(transport=...) takes no endpoint/"
+                "descriptor_path/timeout")
         client = AsyncClient(transport)
     else:
         if endpoint is None:
@@ -968,6 +1090,10 @@ async def asign_in(endpoint=None, *, descriptor_path=None,
                                                 timeout=timeout))
     try:
         pairing = await client.access.pair()
+        if not all(isinstance(pairing.get(k), str) and pairing[k]
+                   for k in ("code", "at", "pairing")):
+            raise fail("unavailable", "bad-response",
+                       "pairing answer is missing code/at/pairing")
     except BaseException:
         await client.close()
         raise

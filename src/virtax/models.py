@@ -5,6 +5,8 @@ never breaks an older SDK, mirroring the TS SDK's forward-compat stance.
 """
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -13,12 +15,24 @@ Phase = Literal["stopped", "running", "paused", "hibernated"]
 Kind = Literal["oci", "efi"]
 
 
+def _unit(n, what):
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        raise ValueError(f"{what}(n) needs an int n >= 0, not {n!r}")
+    return n
+
+
 def MiB(n: int) -> int:
-    return n * 1024 ** 2
+    return _unit(n, "MiB") * 1024 ** 2
 
 
 def GiB(n: int) -> int:
-    return n * 1024 ** 3
+    return _unit(n, "GiB") * 1024 ** 3
+
+
+def _bool(value) -> bool:
+    """Wire bool, exactly: the string "false" is truthy and must
+    never read as ready/frozen/delegated."""
+    return value is True
 
 
 def _word(value: Any, prefix: str) -> str:
@@ -30,13 +44,24 @@ def _word(value: Any, prefix: str) -> str:
 
 
 def _point_disks(value: Any) -> dict[str, str]:
-    """Real wire: [{name, disk}, ...]; tolerate a plain {name: disk} map."""
-    if isinstance(value, dict):
-        return dict(value)
+    """Real wire: [{name, disk}, ...]; tolerate a plain {name: disk} map.
+    Malformed/duplicate entries degrade to skipped, never overwrite
+    the boot disk identity with a later duplicate."""
     out: dict[str, str] = {}
-    for entry in value or []:
-        if isinstance(entry, dict) and entry.get("name"):
-            out[entry["name"]] = entry.get("disk") or entry.get("id") or ""
+    if isinstance(value, dict):
+        items = list(value.items())[:256]
+        for name, disk in items:
+            if isinstance(name, str) and name and name not in out \
+                    and isinstance(disk, str):
+                out[name] = disk
+        return out
+    if not isinstance(value, list):
+        return out
+    for entry in value[:256]:
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str) \
+                and entry["name"] and entry["name"] not in out:
+            disk = entry.get("disk") or entry.get("id") or ""
+            out[entry["name"]] = disk if isinstance(disk, str) else ""
     return out
 
 
@@ -44,10 +69,13 @@ def _described(wire: dict) -> dict:
     out: dict[str, Any] = {}
     if isinstance(wire.get("name"), str) and wire["name"]:
         out["name"] = wire["name"]
-    if wire.get("labels"):
-        out["labels"] = dict(wire["labels"])
-    if wire.get("tags"):
-        out["tags"] = list(wire["tags"])
+    labels = wire.get("labels")
+    if isinstance(labels, dict) and labels:
+        out["labels"] = {k: v for k, v in list(labels.items())[:128]
+                         if isinstance(k, str) and isinstance(v, str)}
+    tags = wire.get("tags")
+    if isinstance(tags, list) and tags:
+        out["tags"] = [t for t in tags[:128] if isinstance(t, str)]
     return out
 
 
@@ -86,8 +114,8 @@ class Disk:
     def from_wire(cls, w: dict) -> "Disk":
         arch = w.get("architecture")
         return cls(
-            id=w["id"], size=int(w.get("size", 0)), ready=bool(w.get("ready")),
-            frozen=bool(w.get("frozen")), waiting=w.get("waiting") or None,
+            id=w["id"], size=_int(w.get("size")), ready=_bool(w.get("ready")),
+            frozen=_bool(w.get("frozen")), waiting=w.get("waiting") or None,
             doubtful=w.get("doubtful") or None,
             architecture=_word(arch, "architecture") if arch else None,
             pinned=w.get("pinned"), raw=w, **_described(w))
@@ -109,10 +137,10 @@ class Point:
 
     @classmethod
     def from_wire(cls, w: dict) -> "Point":
-        shape = w.get("shape") or {}
+        shape = w.get("shape") if isinstance(w.get("shape"), dict) else {}
         return cls(
             id=w["id"], of=w.get("of", ""), kind=_word(shape.get("kind", "oci"), "kind"),
-            disks=_point_disks(w.get("disks")), ready=bool(w.get("ready")),
+            disks=_point_disks(w.get("disks")), ready=_bool(w.get("ready")),
             failed=w.get("failed") or None, shape=shape, raw=w, **_described(w))
 
 
@@ -158,20 +186,26 @@ class Machine:
 
     @classmethod
     def from_wire(cls, w: dict) -> "Machine":
-        shape = w.get("shape") or {}
-        inside = w.get("inside") or {}
-        run = inside.get("run") or {}
+        shape = w.get("shape") if isinstance(w.get("shape"), dict) else {}
+        inside = w.get("inside") if isinstance(w.get("inside"), dict) else {}
+        run = inside.get("run") if isinstance(inside.get("run"), dict) else {}
         env = {}
-        for name, value in ((inside.get("environment") or {}).get("env")
-                            or {}).items():
+        raw_env = (inside.get("environment") or {}).get("env") \
+            if isinstance(inside.get("environment"), dict) else None
+        for name, value in (raw_env.items()
+                            if isinstance(raw_env, dict) else []):
             if isinstance(value, str):
                 env[name] = value
-            elif isinstance(value, dict) and "secret" in value:
+            elif isinstance(value, dict) and isinstance(
+                    value.get("secret"), dict):
                 env[name] = dict(value["secret"])
             elif isinstance(value, dict):
                 env[name] = value.get("value", "")
         services = []
-        for used in inside.get("services") or []:
+        raw_services = inside.get("services")
+        for used in raw_services[:256] if isinstance(raw_services, list) else []:
+            if not isinstance(used, dict):
+                continue
             entry = {"service": used.get("service", "")}
             if "config" in used:
                 cfg = used["config"]
@@ -193,7 +227,7 @@ class Machine:
             id=w["id"], kind=_word(shape.get("kind", "oci"), "kind"),
             phase=_word(w.get("phase", "stopped"), "phase"),
             wanted=_word(w.get("wanted", "stopped"), "phase"),
-            cpus=int(shape.get("cpus", 1)), memory=int(shape.get("memory", 0)),
+            cpus=_int(shape.get("cpus"), 1), memory=_int(shape.get("memory")),
             on=w.get("on", ""), devices=list(shape.get("devices") or []),
             command=list(run.get("command") or []), args=list(run.get("args") or []),
             waiting=w.get("waiting") or None,
@@ -251,8 +285,7 @@ class FsEntry:
         modified = None
         ts = w.get("modified")
         if isinstance(ts, dict) and "seconds" in ts:
-            modified = datetime.fromtimestamp(
-                int(ts["seconds"]) + int(ts.get("nanos", 0)) / 1e9, tz=timezone.utc)
+            modified = _time(ts)
         elif isinstance(ts, str):
             try:
                 modified = datetime.fromisoformat(ts.replace("Z", "+00:00"))
@@ -261,8 +294,8 @@ class FsEntry:
         return cls(
             name=text(w.get("name")), path=text(w.get("path")),
             type=_word(w.get("type", "file"), "entry_type"),
-            size=int(w.get("size", 0)), mode=int(w.get("mode", 0)),
-            uid=int(w.get("uid", 0)), gid=int(w.get("gid", 0)),
+            size=max(0, _int(w.get("size"))), mode=_int(w.get("mode")),
+            uid=_int(w.get("uid")), gid=_int(w.get("gid")),
             symlink=text(w["symlink"]) if w.get("symlink") else None,
             modified=modified, raw=w)
 
@@ -274,11 +307,23 @@ def _time(value):
     if isinstance(value, datetime):
         return value
     if isinstance(value, dict) and "seconds" in value:
-        return datetime.fromtimestamp(
-            int(value["seconds"]) + int(value.get("nanos", 0)) / 1e9,
-            tz=timezone.utc)
+        seconds = _int(value["seconds"], None)
+        nanos = _int(value.get("nanos", 0), None)
+        if seconds is None or nanos is None \
+                or not 0 <= nanos <= 999_999_999:
+            return None
+        try:
+            return datetime.fromtimestamp(seconds + nanos / 1e9,
+                                          tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, bool):
+        return None
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, tz=timezone.utc)
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     if isinstance(value, str):
         try:
             return datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -288,10 +333,20 @@ def _time(value):
 
 
 def _int(value, default=0):
-    try:
-        return int(value)
-    except (TypeError, ValueError):
+    """Wire int, tolerant but never coercive: bool, float-with-
+    fraction, and non-digit strings degrade to the default instead
+    of int(True)==1 / int(1.9)==1 / int(" 12 ")==12 inventions.
+    Proto JSON carries int64 as a digit string, so that stays."""
+    if isinstance(value, bool):
         return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value == int(value) and abs(value) < 2 ** 63 \
+            else default
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,19}", value):
+        return int(value)
+    return default
 
 
 @dataclass
@@ -420,9 +475,9 @@ class Host:
                    to=({"machine": to.get("machine", ""), "port": _int(to.get("port"))} if to else None),
                    certificate=w.get("certificate") or None,
                    from_=list(w["from"]) if w.get("from") else None,
-                   proxy_protocol=(bool(w["proxy_protocol"]) if "proxy_protocol" in w else None),
-                   wakes=bool(w.get("wakes")), dns=dns,
-                   resolves=bool(w.get("resolves")), ready=bool(w.get("ready")),
+                   proxy_protocol=(_bool(w["proxy_protocol"]) if "proxy_protocol" in w else None),
+                   wakes=_bool(w.get("wakes")), dns=dns,
+                   resolves=_bool(w.get("resolves")), ready=_bool(w.get("ready")),
                    made=_time(w.get("made")), raw=w, **_described(w))
 
 
@@ -458,7 +513,7 @@ class Zone:
     def from_wire(cls, w):
         return cls(id=w["id"], domain=w.get("domain", ""),
                    name_servers=list(w.get("name_servers") or []),
-                   delegated=bool(w.get("delegated")),
+                   delegated=_bool(w.get("delegated")),
                    records=[DnsRecord.from_wire(r) for r in w.get("records") or []],
                    raw=w, **_described(w))
 

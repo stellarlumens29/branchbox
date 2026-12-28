@@ -46,6 +46,8 @@ def _wire_fields(data: bytes):
                 raise ValueError("truncated varint")
             byte = data[i]
             i += 1
+            if shift == 63 and byte & 0x7E:
+                raise ValueError("varint overflows 64 bits")
             result |= (byte & 0x7F) << shift
             if not byte & 0x80:
                 return result
@@ -87,7 +89,10 @@ def _check_descriptor():
     """
     import virtax
     path = Path(virtax.__file__).with_name("descriptor.bin")
-    data = path.read_bytes()
+    with open(path, "rb") as handle:
+        data = handle.read((64 << 20) + 1)
+    if len(data) > (64 << 20):
+        return False, "descriptor set exceeds 64 MiB"
     names = []
     for field, blob in _wire_fields(data):
         if field != 1 or not isinstance(blob, bytes):
@@ -147,6 +152,9 @@ def _check_attestation():
     bundle = box.attestation(branch)
     if Branchbox.verify_attestation(bundle) is not True:
         return False, "fresh attestation bundle does not verify"
+    if Branchbox.verify_attestation({**bundle, "approved": True}) \
+            is not False:
+        return False, "tampered bundle with forged approved field still verifies"
     for field, forged in (("branch", "other"), ("egress", "open"),
                           ("verified", False), ("machine", "m-other")):
         tampered = {**bundle, field: forged}
@@ -169,8 +177,14 @@ def _check_ebpf():
         return False, f"compiler accepted {bad[0]!r} (must refuse)"
     if "frag_off" not in src:
         return False, "classifier lacks the fragment-offset guard"
+    forged = src.replace("    return TC_ACT_SHOT; /* default deny */",
+                         "    return 0;\n"
+                         "    return TC_ACT_SHOT; /* default deny */")
+    if verify_ebpf_source(forged)["passed"]:
+        return False, "verifier accepted unconditional return 0"
     return True, ("default-deny + fragment guard verifies; IPv6, "
-                  "catch-all, float port and int CIDR refused")
+                  "catch-all, float port, int CIDR and forged "
+                  "return 0 refused")
 
 
 def _check_dashboard():
@@ -202,7 +216,13 @@ def _check_systems_evidence():
         wal_replayed=True, lsn="0/16B3748", select_one=True)
     if not honest["passed"]:
         return False, f"honest evidence legs did not pass: {honest['legs']}"
-    return True, "evidence legs exactly-True; wal_replayed='false' refused"
+    negated = plan.evidence(
+        pg_isready_out="host:5432 - not accepting connections",
+        wal_replayed=True, lsn="0/16B3748", select_one=True)
+    if negated["passed"]:
+        return False, "evidence passed on 'not accepting connections'"
+    return True, ("evidence legs exactly-True; wal_replayed='false' "
+                  "and 'not accepting connections' refused")
 
 
 def _check_dashboard_malformed():

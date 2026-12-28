@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import time
 
-from .convert import (address_blocks_in, certificate_choice_in, describing,
-                      publish_from_in,
+from .convert import (address_blocks_in, bounded_str, certificate_choice_in,
+                      describing, hostname as _hostname_check, ip_address_str, publish_from_in,
                       enum_value, host_target_in, matching, password_in,
                       port_or_range_in, secret_ref_in, secret_value_in,
-                      secrets_in, target_in, timestamp_in)
+                      secrets_in, str_list, strict_bool, target_in,
+                      timestamp_in, wait_params)
 from .errors import fail
 from .ids import checked, ref
 from .models import (ApiKey, Certificate, ClusterEvent, ClusterVersion,
@@ -24,6 +25,31 @@ from .models import (ApiKey, Certificate, ClusterEvent, ClusterVersion,
                      Pool, PublicPort, PublicRange, RegistryCredential,
                      Reporting, Secret, SecretRef, SecretStore, Session,
                      LicenseSeen, SshGateway, SshKey, Totals, Zone, _time)
+
+
+def _bounded_keys(keys):
+    if keys is None:
+        return []
+    if isinstance(keys, (str, bytes, dict)) or not hasattr(keys, "__iter__"):
+        raise ValueError("keys must be a list of {key, users?, name?}")
+    out = []
+    for key in keys:
+        if len(out) >= 256:
+            raise ValueError("too many gateway keys (max 256)")
+        out.append(key)
+    return out
+
+
+def _gateway_key(k):
+    if not isinstance(k, dict) or set(k) - {"key", "users", "name"} \
+            or "key" not in k:
+        raise ValueError(f"bad gateway key entry: {k!r}")
+    wire = {"key": bounded_str(k["key"], "ssh key", max_len=16384),
+            "users": str_list(k.get("users") or [], "users",
+                              max_items=256, max_len=128)}
+    if k.get("name") is not None:
+        wire["name"] = bounded_str(k["name"], "key name")
+    return wire
 
 
 class Ranges:
@@ -44,10 +70,13 @@ class Ports:
 
     def allocate(self, *, range, protocol, address=None, port=None, to=None,
                  from_=None, name=None, labels=None, tags=None):
-        req = {**describing(name, labels, tags), "range": range,
+        if protocol not in ("tcp", "udp"):
+            raise ValueError(f"bad protocol: {protocol!r} (want tcp or udp)")
+        req = {**describing(name, labels, tags),
+               "range": bounded_str(range, "range"),
                "protocol": enum_value(protocol, "protocol")}
         if address is not None:
-            req["address"] = address
+            req["address"] = ip_address_str(address)
         if port is not None:
             req["port"] = port_or_range_in(port)
         if to is not None:
@@ -62,7 +91,7 @@ class Ports:
     def list(self, *, range=None, machine=None, name=None, labels=None, tags=None):
         req = matching(name, labels, tags)
         if range is not None:
-            req["range"] = range
+            req["range"] = bounded_str(range, "range")
         if machine is not None:
             req["machine"] = ref(machine)
         ans = self._t.unary("Port", "List", req)
@@ -77,10 +106,13 @@ class Ports:
         # allocate(to=...) with no from_: require explicit blocks
         # (applied first, so a failure leaves it unpublished), or
         # an existing restriction read back from the cluster.
+        if from_ is not None:
+            # Applied even without to=: from_ alone is a restriction
+            # change, never silently ignored while an existing
+            # publish stays open to everyone.
+            self.allow(port, from_)
         if to is not None:
-            if from_ is not None:
-                self.allow(port, from_)
-            elif not self.get(port).from_:
+            if from_ is None and not self.get(port).from_:
                 raise ValueError(
                     "point(to=...) publishes ingress: pass "
                     "from_=[cidr, ...] (everyone is "
@@ -109,12 +141,11 @@ class Gateways:
 
     def create(self, *, range, address=None, port=None, to=None, from_=None,
                keys=None, name=None, labels=None, tags=None):
-        req = {**describing(name, labels, tags), "range": range,
-               "keys": [{"key": k["key"], "users": list(k.get("users") or []),
-                         **({"name": k["name"]} if k.get("name") is not None else {})}
-                        for k in keys or []]}
+        req = {**describing(name, labels, tags),
+               "range": bounded_str(range, "range"),
+               "keys": [_gateway_key(k) for k in _bounded_keys(keys)]}
         if address is not None:
-            req["address"] = address
+            req["address"] = ip_address_str(address)
         if port is not None:
             req["port"] = port_or_range_in(port)
         if to is not None:
@@ -129,7 +160,7 @@ class Gateways:
     def list(self, *, range=None, machine=None, name=None, labels=None, tags=None):
         req = matching(name, labels, tags)
         if range is not None:
-            req["range"] = range
+            req["range"] = bounded_str(range, "range")
         if machine is not None:
             req["machine"] = ref(machine)
         ans = self._t.unary("Gateway", "List", req)
@@ -140,10 +171,10 @@ class Gateways:
             "gateway": ref(gateway), **describing(name, labels, tags)}))
 
     def point(self, gateway, to=None, from_=None):
+        if from_ is not None:
+            self.allow(gateway, from_)
         if to is not None:
-            if from_ is not None:
-                self.allow(gateway, from_)
-            elif not self.get(gateway).from_:
+            if from_ is None and not self.get(gateway).from_:
                 raise ValueError(
                     "point(to=...) publishes ingress: pass "
                     "from_=[cidr, ...] (everyone is "
@@ -165,7 +196,10 @@ class Gateways:
     def authorize(self, gateway, key, *, users=None, name=None, labels=None,
                   tags=None):
         return SshKey.from_wire(self._t.unary("Gateway", "Authorize", {
-            "gateway": ref(gateway), "key": key, "users": list(users or []),
+            "gateway": ref(gateway),
+            "key": bounded_str(key, "ssh key", max_len=16384),
+            "users": str_list(users or [], "users", max_items=256,
+                              max_len=128),
             **describing(name, labels, tags)}))
 
     def revoke(self, gateway, key):
@@ -183,7 +217,8 @@ class Hosts:
     def create(self, *, hostname, mode=None, to=None, certificate=None,
                from_=None, proxy_protocol=None, wakes=None, name=None,
                labels=None, tags=None):
-        req = {**describing(name, labels, tags), "hostname": hostname}
+        req = {**describing(name, labels, tags),
+               "hostname": _hostname_check(hostname, allow_wildcard=True)}
         if mode is not None:
             req["mode"] = enum_value(mode, "mode")
         if to is not None:
@@ -192,9 +227,10 @@ class Hosts:
             req["certificate"] = certificate_choice_in(certificate)
         req.update(publish_from_in(to, from_))
         if proxy_protocol is not None:
-            req["proxy_protocol"] = proxy_protocol
+            req["proxy_protocol"] = strict_bool(proxy_protocol,
+                                                "proxy_protocol")
         if wakes is not None:
-            req["wakes"] = wakes
+            req["wakes"] = strict_bool(wakes, "wakes")
         return Host.from_wire(self._t.unary("Host", "Create", req))
 
     def get(self, host):
@@ -216,10 +252,10 @@ class Hosts:
             "host": ref(host), **describing(name, labels, tags)}))
 
     def point(self, host, to=None, from_=None):
+        if from_ is not None:
+            self.allow(host, from_)
         if to is not None:
-            if from_ is not None:
-                self.allow(host, from_)
-            elif not self.get(host).from_:
+            if from_ is None and not self.get(host).from_:
                 raise ValueError(
                     "point(to=...) publishes ingress: pass "
                     "from_=[cidr, ...] (everyone is "
@@ -243,8 +279,9 @@ class Hosts:
         return Host.from_wire(self._t.unary("Host", "Allow", req))
 
     def proxy_protocol(self, host, on):
+        # bool("false") is True: a string must never enable it.
         return Host.from_wire(self._t.unary("Host", "ProxyProtocol", {
-            "host": ref(host), "on": bool(on)}))
+            "host": ref(host), "on": strict_bool(on, "on")}))
 
     def ready(self, host):
         """Host.Ready: the API itself waits until the name resolves and the
@@ -261,7 +298,8 @@ class Zones:
 
     def create(self, *, domain, name=None, labels=None, tags=None):
         return Zone.from_wire(self._t.unary("Zone", "Create", {
-            "domain": domain, **describing(name, labels, tags)}))
+            "domain": _hostname_check(domain, "domain"),
+            **describing(name, labels, tags)}))
 
     def get(self, zone):
         return Zone.from_wire(self._t.unary(
@@ -278,19 +316,36 @@ class Zones:
     def set(self, zone, record=None, *, name=None, kind=None, values=None,
             ttl=None):
         if record is not None:
-            name = record["name"] if isinstance(record, dict) else record.name
-            kind = record["kind"] if isinstance(record, dict) else record.kind
-            values = record["values"] if isinstance(record, dict) else record.values
-            if ttl is None:
-                ttl = record.get("ttl") if isinstance(record, dict) else record.ttl
+            if name is not None or kind is not None or values is not None:
+                raise ValueError(
+                    "zone set takes record= or name/kind/values, not both")
+            if isinstance(record, dict):
+                if set(record) - {"name", "kind", "values", "ttl"} \
+                        or not {"name", "kind", "values"} <= set(record):
+                    raise ValueError(f"bad dns record: {record!r}")
+                name, kind, values = (record["name"], record["kind"],
+                                      record["values"])
+                if ttl is None:
+                    ttl = record.get("ttl")
+            else:
+                name, kind, values = record.name, record.kind, record.values
+                if ttl is None:
+                    ttl = record.ttl
+        if ttl is not None and (isinstance(ttl, bool)
+                or not isinstance(ttl, int) or not 0 <= ttl <= 2147483647):
+            raise ValueError("ttl must be an int in 0..2147483647")
         return Zone.from_wire(self._t.unary("Zone", "Set", {
-            "zone": ref(zone), "name": name,
+            "zone": ref(zone),
+            "name": bounded_str(name, "record name", max_len=253),
             "kind": enum_value(kind, "record_kind"),
-            "values": list(values), "ttl": 300 if ttl is None else ttl}))
+            "values": str_list(values, "record values", max_items=256,
+                               max_len=4096, allow_empty=False),
+            "ttl": 300 if ttl is None else ttl}))
 
     def unset(self, zone, name, kind):
         return Zone.from_wire(self._t.unary("Zone", "Unset", {
-            "zone": ref(zone), "name": name,
+            "zone": ref(zone),
+            "name": bounded_str(name, "record name", max_len=253),
             "kind": enum_value(kind, "record_kind")}))
 
     def remove(self, zone):
@@ -302,7 +357,8 @@ class Issuers:
         self._t = t
 
     def get(self, issuer):
-        ans = self._t.unary("Issuer", "Get", {"issuer": issuer})
+        ans = self._t.unary("Issuer", "Get",
+                            {"issuer": bounded_str(issuer, "issuer")})
         return Issuer.from_wire(ans.get("issuer") or ans,
                                 default=ans.get("default") is True)
 
@@ -327,7 +383,10 @@ class Certificates:
     def issue(self, *, hostnames, issuer, name=None, labels=None, tags=None):
         return Certificate.from_wire(self._t.unary("Certificate", "Issue", {
             **describing(name, labels, tags),
-            "hostnames": list(hostnames), "issuer": issuer}))
+            "hostnames": [_hostname_check(h, allow_wildcard=True) for h in
+                          str_list(hostnames, "hostnames", max_items=256,
+                                   max_len=253, allow_empty=False)],
+            "issuer": bounded_str(issuer, "issuer")}))
 
     def get(self, certificate):
         return Certificate.from_wire(self._t.unary("Certificate", "Get", {
@@ -337,9 +396,10 @@ class Certificates:
              tags=None):
         req = matching(name, labels, tags)
         if issuer is not None:
-            req["issuer"] = issuer
+            req["issuer"] = bounded_str(issuer, "issuer")
         if covering is not None:
-            req["covering"] = covering
+            req["covering"] = _hostname_check(covering, "covering",
+                                       allow_wildcard=True)
         ans = self._t.unary("Certificate", "List", req)
         return [Certificate.from_wire(w) for w in ans.get("certificates") or []]
 
@@ -421,7 +481,8 @@ class RegistryCredentials:
 
     def create(self, *, registry, username, password, name=None, labels=None,
                tags=None):
-        req = {"registry": registry, "username": username,
+        req = {"registry": bounded_str(registry, "registry", max_len=1024),
+               "username": bounded_str(username, "username"),
                **password_in(password), **describing(name, labels, tags)}
         return RegistryCredential.from_wire(
             self._t.unary("RegistryCredential", "Create", req))
@@ -434,7 +495,8 @@ class RegistryCredentials:
     def list(self, *, registry=None, name=None, labels=None, tags=None):
         req = matching(name, labels, tags)
         if registry is not None:
-            req["registry"] = registry
+            req["registry"] = bounded_str(registry, "registry",
+                                          max_len=1024)
         ans = self._t.unary("RegistryCredential", "List", req)
         return [RegistryCredential.from_wire(w)
                 for w in ans.get("credentials") or []]
@@ -443,7 +505,7 @@ class RegistryCredentials:
                labels=None, tags=None):
         req = {"credential": ref(credential), **describing(name, labels, tags)}
         if username is not None:
-            req["username"] = username
+            req["username"] = bounded_str(username, "username")
         if password is not None:
             req.update(password_in(password))
         return RegistryCredential.from_wire(
@@ -460,7 +522,8 @@ class GuestServices:
 
     def get(self, name):
         return GuestService.from_wire(
-            self._t.unary("GuestService", "Get", {"service": name}))
+            self._t.unary("GuestService", "Get",
+                          {"service": bounded_str(name, "service name")}))
 
     def list(self):
         ans = self._t.unary("GuestService", "List", {})
@@ -473,7 +536,8 @@ class HostServices:
 
     def get(self, name):
         return HostService.from_wire(
-            self._t.unary("HostService", "Get", {"service": name}))
+            self._t.unary("HostService", "Get",
+                          {"service": bounded_str(name, "service name")}))
 
     def list(self):
         ans = self._t.unary("HostService", "List", {})
@@ -493,10 +557,13 @@ class Access:
 
     def finish(self, attempt, answer):
         return Session.from_wire(self._t.unary(
-            "Access", "Finish", {"attempt": attempt, "answer": answer}))
+            "Access", "Finish",
+            {"attempt": bounded_str(attempt, "attempt", max_len=4096),
+             "answer": bounded_str(answer, "answer", max_len=16384)}))
 
     def pairing(self, code):
-        ans = self._t.unary("Access", "Pairing", {"code": code})
+        ans = self._t.unary("Access", "Pairing",
+                            {"code": bounded_str(code, "code")})
         out = {"since": _time(ans.get("since"))}
         if ans.get("what"):
             out["what"] = ans["what"]
@@ -505,7 +572,7 @@ class Access:
     def pair(self, what=None):
         """Access.Pair (the TS signIn helper's first call): a pairing code
         for a person signed in elsewhere to approve."""
-        req = {} if what is None else {"what": what}
+        req = {} if what is None else {"what": bounded_str(what, "what")}
         ans = self._t.unary("Access", "Pair", req)
         return {"pairing": ans.get("pairing", ""), "code": ans.get("code", ""),
                 "at": ans.get("at", "")}
@@ -513,7 +580,8 @@ class Access:
     def paired(self, pairing):
         """Access.Paired: waits server-side for approval, answers a session."""
         return Session.from_wire(self._t.unary(
-            "Access", "Paired", {"pairing": pairing}))
+            "Access", "Paired",
+            {"pairing": bounded_str(pairing, "pairing", max_len=4096)}))
 
     def me(self):
         ans = self._t.unary("Access", "Me", {})
@@ -547,7 +615,8 @@ class Access:
         self._t.unary("Access", "RevokeKey", {"key": ref(key)})
 
     def approve(self, code):
-        self._t.unary("Access", "Approve", {"code": code})
+        self._t.unary("Access", "Approve",
+                      {"code": bounded_str(code, "code")})
 
 
 class Nodes:
@@ -584,13 +653,17 @@ class Nodes:
             raise fail("invalid", "not-a-node-kind",
                        f"a node joins as worker or ingress, not {kind!r}")
         return Node.member_from_wire(self._t.unary("Cluster", "Join", {
-            "node": {kind: {"name": name, "at": at}}}))
+            "node": {kind: {"name": bounded_str(name, "node name"),
+                            "at": bounded_str(at, "at", max_len=1024)}}}))
 
     def drain(self, node, *, wait=True, timeout=None, poll_interval=0.25):
         """Drain, then (unless wait=False) poll node.get until drained.
         TS follows cluster events; polling is the documented fallback."""
+        strict_bool(wait, "wait")
+        timeout, poll_interval = wait_params(timeout, poll_interval)
         draining = Node.member_from_wire(
-            self._t.unary("Cluster", "Drain", {"node": node}))
+            self._t.unary("Cluster", "Drain",
+                          {"node": bounded_str(node, "node")}))
         if not wait or draining.membership == "drained":
             return draining
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -653,13 +726,16 @@ class Events:
 
     def watch(self, *, after=None, machine=None, node=None, follow=True):
         """Cluster.Events stream; kinds the TS surface hides are skipped."""
-        req = {"follow": follow}
+        req = {"follow": strict_bool(follow, "follow")}
         if after is not None:
+            if isinstance(after, bool) or not isinstance(after, int) \
+                    or after < 0:
+                raise ValueError("after must be an int >= 0")
             req["after"] = after
         if machine is not None:
             req["machine"] = ref(machine)
         if node is not None:
-            req["node"] = node
+            req["node"] = bounded_str(node, "node")
         for wire in self._t.server_stream("Cluster", "Events", req):
             event = ClusterEvent.from_wire(wire)
             if event is not None:
@@ -682,6 +758,9 @@ class Licenses:
         self._t = t
 
     def install(self, text):
+        if not isinstance(text, str) or not text or len(text) > 1 << 20:
+            # Never echo the text: it is the license itself.
+            raise ValueError("license text must be a string of 1..1MiB")
         return LicenseSeen.from_wire(
             self._t.unary("License", "Install", {"text": text}))
 

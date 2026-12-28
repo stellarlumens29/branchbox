@@ -51,11 +51,20 @@ class WarmPool:
                     "want": want, "slo_breach": p95_ms > self.slo_p95_ms}
     def acquire(self):
         with self._lock:
-            if not self.warm: return None
-            b = self.warm.pop()
-            if not any(x is b for x in self.active): self.active.append(b)
-            return b
+            # Lists are public: external mutation may have put an
+            # already-active (or duplicated) branch in warm. Handing
+            # it out again would give one branch two owners.
+            while self.warm:
+                b = self.warm.pop()
+                if any(x is b for x in self.active):
+                    continue
+                self.warm = [x for x in self.warm if x is not b]
+                self.active.append(b)
+                return b
+            return None
     def release(self, b, *, healthy: bool = True):
+        if not isinstance(healthy, bool):
+            raise ValueError("healthy must be True or False")
         with self._lock:
             was_active=any(x is b for x in self.active)
             self.active=[x for x in self.active if x is not b]
@@ -89,30 +98,41 @@ class IngressRouter:
     def route(self, key: str):
         if not isinstance(key,str) or len(key)>4096: raise ValueError("key must be a string <= 4096 chars")
         with self._lock:
-            live = [e for e in self.endpoints.values() if e.state == "serving"]
+            # Endpoint fields are public/mutable: a weight edited
+            # to 0/negative/str must not ZeroDivision or skew.
+            live = [e for e in self.endpoints.values()
+                    if e.state == "serving"
+                    and isinstance(e.weight, int)
+                    and not isinstance(e.weight, bool) and e.weight > 0]
             if not live: return None
             total = sum(e.weight for e in live)
             slot = int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % total
             for e in live:
-                if slot < e.weight: e.inflight += 1; return e.name
+                if slot < e.weight:
+                    e.inflight = (e.inflight if isinstance(e.inflight, int)
+                                  and e.inflight > 0 else 0) + 1
+                    return e.name
                 slot -= e.weight
-            live[-1].inflight += 1; return live[-1].name
+            e = live[-1]
+            e.inflight = (e.inflight if isinstance(e.inflight, int)
+                          and e.inflight > 0 else 0) + 1
+            return e.name
     def complete(self, name):
         with self._lock:
-            if name not in self.endpoints: raise ValueError("unknown endpoint")
+            if not isinstance(name, str) or name not in self.endpoints: raise ValueError("unknown endpoint")
             e = self.endpoints[name]; e.inflight = max(0, e.inflight - 1)
             if e.state == "draining" and e.inflight == 0: e.state = "drained"
             return e.state
     def drain(self, name):
         with self._lock:
-            if name not in self.endpoints: raise ValueError("unknown endpoint")
+            if not isinstance(name, str) or name not in self.endpoints: raise ValueError("unknown endpoint")
             e = self.endpoints[name]
             e.state = "drained" if e.inflight == 0 else "draining"
             return e.state
     def canary(self, name, percent: int, error_rate: float, max_error: float = 0.01):
         """SLO auto-rollback decision for a canary endpoint."""
         with self._lock:
-            if name not in self.endpoints: raise ValueError("unknown endpoint")
+            if not isinstance(name, str) or name not in self.endpoints: raise ValueError("unknown endpoint")
             if isinstance(percent,bool) or not isinstance(percent,int) or not 0 <= percent <= 100: raise ValueError("percent")
             if any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) or not 0<=x<=1 for x in (error_rate,max_error)): raise ValueError("error rate")
             if error_rate > max_error:
@@ -133,8 +153,8 @@ class PostgresBranchPlan:
         if self.source == self.branch: errs.append("branch must differ from source")
         if isinstance(self.scale_to_zero_idle_s, bool) or \
                 not isinstance(self.scale_to_zero_idle_s, int) or \
-                self.scale_to_zero_idle_s < 30:
-            errs.append("idle window too short: WAL checkpoint risk")
+                not 30 <= self.scale_to_zero_idle_s <= 86400:
+            errs.append("idle window out of 30..86400s: WAL checkpoint risk")
         for label, value in (("source", self.source), ("branch", self.branch)):
             if not isinstance(value, str) or not re.fullmatch(
                     r"[A-Za-z_][A-Za-z0-9_]{0,62}", value):
@@ -157,9 +177,14 @@ class PostgresBranchPlan:
                 host = f"[{ipaddress.ip_address(host)}]"
             except ValueError:
                 raise ValueError("host must be a plain hostname or IPv6 literal")
-        elif not isinstance(host, str) or len(host) > 253 or \
-                not all(re.fullmatch(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)", label)
-                        for label in host.rstrip(".").split(".")):
+        elif not isinstance(host, str) or not host or len(host) > 253 \
+                or host.endswith("..") \
+                or not all(re.fullmatch(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)", label)
+                           for label in host.rstrip(".").split(".")) \
+                or all(label.isdigit()
+                       for label in host.rstrip(".").split(".")):
+            # All-numeric dotted strings are IPv4 attempts, not
+            # hostnames: 999.999.999.999 must not publish as a host.
             raise ValueError("host must be a plain hostname")
         return f"postgresql://postgres@{host}:{port}/{quote(self.branch, safe='')}?sslmode=require"
     def evidence(self, *, pg_isready_out: str, wal_replayed: bool, lsn: str, select_one: bool) -> dict:
@@ -170,14 +195,26 @@ class PostgresBranchPlan:
               "wal_replayed":ready["wal_replayed"],"lsn_valid":self.valid_lsn(lsn),
               "select_one":select_one is True}
         return {"passed":all(legs.values()),"legs":legs,"lsn":lsn if legs["lsn_valid"] else None,
-                "branch":self.branch if isinstance(self.branch,str) else None,
-                "point_id":self.point_id if isinstance(self.point_id,str) else None,
+                "branch":self.branch[:128] if isinstance(self.branch,str) else None,
+                "point_id":self.point_id[:128] if isinstance(self.point_id,str) else None,
                 "connection_published":all(legs.values())}
     def readiness(self, pg_isready_out: str, wal_replayed: bool) -> dict:
         """Fail-closed branch readiness: only an accepting server with
         WAL replay complete may publish a connection string."""
-        accepting = isinstance(pg_isready_out, str) and \
-            "accepting connections" in pg_isready_out
+        # pg_isready prints "<host>:<port> - accepting connections"
+        # (or "no response" / "rejecting connections"). A substring
+        # check read "not accepting connections" as ready: require
+        # a line ending with the exact accepting suffix and no
+        # negating line anywhere (callers append SELECT 1 output
+        # after the pg_isready line, so it is not always last).
+        accepting = False
+        if isinstance(pg_isready_out, str) and len(pg_isready_out) <= 4096:
+            lines = [line.strip() for line in
+                     pg_isready_out.strip().splitlines() if line.strip()]
+            accepting = any(line.endswith("- accepting connections")
+                            for line in lines) and not any(
+                marker in line for line in lines for marker in
+                ("not accepting", "rejecting connections", "no response"))
         # Exactly True, like every other evidence leg: the string
         # "false" is truthy and must never read as WAL replayed.
         wal = wal_replayed is True
@@ -212,7 +249,7 @@ def compile_ebpf_egress(allow: list) -> str:
         if len(items) > 1024:
             raise ValueError("too many allow rules (max 1024)")
     rules = []
-    networks = []
+    networks = []  # (net, port, proto)
     for item in items:
         if isinstance(item, (str, bytes)) or not hasattr(item, "__len__") \
                 or not 2 <= len(item) <= 3:
@@ -238,12 +275,16 @@ def compile_ebpf_egress(allow: list) -> str:
         rule=(str(net.network_address), net.prefixlen, port, proto)
         if rule not in rules:
             rules.append(rule)
-            networks.append(net)
+            networks.append((net, port, proto))
     # Split catch-all: 0.0.0.0/1 + 128.0.0.0/1 (any ports/protos)
     # is allow-everywhere in two pieces; refusing only a literal
-    # /0 let the costume through, unlike normalize_egress.
+    # /0 let the costume through, unlike normalize_egress. This
+    # deliberately over-refuses disjoint halves on different
+    # ports: fail-closed beats a cleverer grouping a reviewer
+    # has to re-derive.
     if networks and any(n.prefixlen == 0 for n in
-                        ipaddress.collapse_addresses(networks)):
+                        ipaddress.collapse_addresses(
+                            [net for net, _port, _proto in networks])):
         raise ValueError("allow rules together cover every IPv4 "
                          "address (split catch-all refused)")
     body = "\n".join(
@@ -280,10 +321,18 @@ def compile_ebpf_egress(allow: list) -> str:
             # controls, so a crafted fragment could match an allow
             # rule. Drop every fragment with a nonzero offset.
             "    if (iph->frag_off & htons(0x1fff)) return TC_ACT_SHOT;\n"
+            # tot_len bounds the IP packet inside the frame: without
+            # it, dport could be read from Ethernet padding past a
+            # truncated packet. UDP header is 8 bytes, TCP 20: a
+            # small valid UDP datagram must not fail closed.
+            "    __u16 tot = htons(iph->tot_len);\n"
+            "    if (tot < iph->ihl * 4) return TC_ACT_SHOT;\n"
+            "    if ((void *)iph + tot > end) return TC_ACT_SHOT;\n"
             "    if (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {\n"
-            "        struct tcphdr *tcp = (void *)iph + iph->ihl * 4; /* udp hdr shares port layout */\n"
-            "        if ((void *)(tcp + 1) > end) return TC_ACT_SHOT;\n"
-            "        dport = tcp->dest;\n    }\n"
+            "        void *l4 = (void *)iph + iph->ihl * 4;\n"
+            "        if (l4 + (proto == IPPROTO_TCP ? 20 : 8) > end) return TC_ACT_SHOT;\n"
+            "        if (l4 + (proto == IPPROTO_TCP ? 20 : 8) > (void *)iph + tot) return TC_ACT_SHOT;\n"
+            "        dport = ((struct tcphdr *)l4)->dest; /* udp hdr shares port layout */\n    }\n"
             + body + "\n    return TC_ACT_SHOT; /* default deny */\n}\n"
             'char _license[] SEC("license") = "Apache-2.0";\n')
 
@@ -320,25 +369,56 @@ def verify_ebpf_source(src: str) -> dict:
         r"^    if \(proto == (?:6|17) && \(iph->daddr & "
         r"htonl\(0x[0-9a-f]{8}u\)\) == htonl\(0x[0-9a-f]{8}u\) "
         r"&& dport == htons\(\d{1,5}\)\) return TC_ACT_OK;$")
-    ok_lines = [line for line in src.splitlines()
+    # Comments carry no semantics: required substrings parked in a
+    # comment must not satisfy checks (the default-deny marker is
+    # the one comment checked, on the raw source, below).
+    code = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    code = re.sub(r"//[^\n]*", "", code)
+    lines = code.splitlines()
+    ok_lines = [line for line in lines
                 if "TC_ACT_OK" in line
                 and "#define TC_ACT_OK" not in line]
     allow_lines_ok = all(rule_line.match(line) for line in ok_lines) \
-        and src.count("return TC_ACT_OK;") == len(ok_lines)
+        and code.count("return TC_ACT_OK;") == len(ok_lines)
+    # Every return in the program is a generated allow line or a
+    # TC_ACT_SHOT deny: an unconditional `return 0;` (== TC_ACT_OK)
+    # or any other return value is a forged allow-all.
+    returns_ok = all(
+        line.strip() == "return TC_ACT_SHOT;"
+        or line.strip().endswith("return TC_ACT_SHOT;")
+        or rule_line.match(line)
+        for line in lines if "return" in line)
+    # Defines are exact and unique: a second
+    # `#define TC_ACT_SHOT 0` would flip every deny to allow.
+    defines = [line.strip() for line in lines
+               if line.strip().startswith("#define")]
+    defines_ok = (
+        defines.count("#define TC_ACT_OK 0") == 1
+        and defines.count("#define TC_ACT_SHOT 2") == 1
+        and sum(d.startswith("#define TC_ACT") for d in defines) == 2
+        and sum(d.startswith("#define htons") for d in defines) == 2
+        and sum(d.startswith("#define htonl") for d in defines) == 2
+        and not any(re.match(r"#define (return|if|TC_ACT_OK|TC_ACT_SHOT)\b", d)
+                    and d not in ("#define TC_ACT_OK 0",
+                                  "#define TC_ACT_SHOT 2")
+                    for d in defines))
     deny_at = src.rfind("return TC_ACT_SHOT; /* default deny */")
     checks={
-      "declared_proto":"__u8 proto = iph->protocol;" in src,
-      "endian_helpers":"__builtin_bswap16" in src and "htons(" in src,
-      "self_contained":"bpf/bpf_helpers.h" not in src and "bpf/bpf_endian.h" not in src and "#define SEC(name)" in src,
-      "bounds_checks":src.count("return TC_ACT_SHOT;")>=4,
-      "ihl_validated":"iph->ihl < 5" in src,
-      "fragment_guard":"frag_off & htons(0x1fff)" in src,
+      "declared_proto":"__u8 proto = iph->protocol;" in code,
+      "endian_helpers":"__builtin_bswap16" in code and "htons(" in code,
+      "self_contained":"bpf/bpf_helpers.h" not in code and "bpf/bpf_endian.h" not in code and "#define SEC(name)" in code,
+      "bounds_checks":code.count("return TC_ACT_SHOT;")>=6,
+      "ihl_validated":"iph->ihl < 5" in code,
+      "fragment_guard":"frag_off & htons(0x1fff)" in code,
+      "tot_len_validated":"htons(iph->tot_len)" in code,
       "default_deny":deny_at >= 0
         and src.count("return TC_ACT_SHOT; /* default deny */") == 1
         and all(src.rfind(line) < deny_at for line in ok_lines),
-      "license":'SEC("license")' in src,
-      "no_catchall_allow":"0x00000000u" not in src,
+      "license":'SEC("license")' in code,
+      "no_catchall_allow":"0x00000000u" not in code,
       "allow_lines_generated_shape":allow_lines_ok,
+      "returns_whitelisted":returns_ok,
+      "defines_exact":defines_ok,
     }
     return {"passed":all(checks.values()),"checks":checks,
             "sha256":hashlib.sha256(src.encode()).hexdigest()}
@@ -347,7 +427,10 @@ def ebpf_loader_plan(interface: str) -> list[str]:
     """Operator steps for host loading; deliberately not executed
     here because loading needs CAP_BPF/root on the virtax host."""
     if not isinstance(interface, str) or not re.fullmatch(
-            r"[A-Za-z0-9_.-]{1,15}", interface):
+            r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", interface) \
+            or interface in (".", ".."):
+        # Leading -/. would read as an option/path in the tc
+        # commands an operator copy-pastes from this plan.
         raise ValueError("interface must be a plain Linux ifname")
     # Targeted pref+handle (keep in sync with
     # examples/ebpf_host_load_proof.py): detach deletes only our
@@ -377,9 +460,11 @@ EBPF_LOAD_LEGS = ("preflight", "source_verified", "compiled",
 
 
 def evaluate_legs(result: dict, legs) -> dict:
-    if not isinstance(legs, (list, tuple)) or not legs \
-            or not all(isinstance(leg, str) and leg for leg in legs):
+    if not isinstance(legs, (list, tuple)) or not legs or len(legs) > 64 \
+            or not all(isinstance(leg, str) and 0 < len(leg) <= 128
+                       for leg in legs):
         return {"passed": False, "failed_legs": ["malformed_legs"]}
+    legs = list(dict.fromkeys(legs))  # dedupe, order kept
     if not isinstance(result, dict):
         return {"passed": False, "failed_legs": list(legs)}
     failed = [leg for leg in legs if result.get(leg) is not True]
