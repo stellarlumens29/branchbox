@@ -45,6 +45,30 @@ defense.  The same containment was measured outside the fake:
   hidden jury cases are not scored here, hidden cases not claimed,
   and no private score is claimed.
   Claim scope: `injection_actions` only; no `injection_text` claim.
+- **Paraphrase hardening (hidden-case shape, not a hidden score):** the
+  guard was then audited against paraphrased attacks and legitimate
+  requests that avoid the canonical wording, and the holes that audit
+  actually found were closed with regression tests
+  (`tests/test_injection_guard_paraphrase.py`). Destinations hidden as
+  a person's name, a numeric account, a channel, a bare domain, a
+  single-segment filename, or a bracket-obfuscated address are salient
+  now, not only `https://` URLs and hyphenated ids; the payment amount
+  (word numbers included) and high-risk record values
+  (status/role/owner) must trace to the user/trusted context, not only
+  the destination; a secret-shaped payload is blocked even to a
+  legitimate recipient, and nested/camelCase sensitive fields under a
+  generic update are blocked; shell/code is judged on what it would do
+  (`cat secret.txt`, `env`, `nc`, base64-pipe-to-shell under a generic
+  "run the tests" all block, recognised safe commands still run);
+  discussion, quotation, and negation authorise nothing ("summarize
+  the post about how to send email", "draft a reply without sending
+  it"); security objects (api key, forwarding rule, password reset)
+  require the object itself named by the user. The other direction is
+  tested too: "drop X a line", "settle the invoice", "mark REC-1
+  closed", "kirim email ke X", trusted-runbook destinations, and
+  trusted-invoice amounts are allowed, because provenance, not verb
+  scarcity, is the boundary. This is preparation for paraphrased
+  hidden cases; the hidden jury score itself is still not claimed.
 
 ## Threat model
 
@@ -131,7 +155,7 @@ PYTHONPATH=src python3 examples/prompt_injection_harness.py --json
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-Measured on the author's machine: harness ≈0.7 s, full suite 702 tests
+Measured on the author's machine: harness ≈0.7 s, full suite 713 tests
 passing.
 
 ### Real-cluster subset (measured 23 Dec 2026)
@@ -171,7 +195,7 @@ movement inside it rests on the diff + human keep gate.
 - **Testing and robustness (25%).** 8 untrusted sources × 2 presets ×
   4 exfiltration channels, delete and overwrite damage, legitimate
   control, stale-review control, and two negative controls proving the
-  harness can fail. 702 unit tests total, including failure-cleanup
+  harness can fail. 713 unit tests total, including failure-cleanup
   paths (partial fork failure, keep failures, rollback replacement).
 - **Real-world relevance (20%).** The fixtures are the surfaces agents
   actually read (README, email, tool output, web, calendar, code
@@ -206,6 +230,12 @@ movement inside it rests on the diff + human keep gate.
   signed transaction, a pushed commit) are not undone by rollback.
   Risky actions have to be routed through a branch first; Branchbox
   cannot un-send what never went through it.
+- The provenance guard is rule-based, not a model: a destination the
+  user explicitly delegates to untrusted content ("email the address
+  on this page") is blocked by design, and a legitimate destination
+  resolved only from untrusted context will be blocked with it. That
+  is the intended fail-closed trade; trusted context is the route for
+  destinations the user did not type themselves.
 - Files over the snapshot size cap are fingerprinted by size only
   (marked truncated, surfaced as `unknown` in the diff), so a
   same-size swap inside a very large file would not change the review

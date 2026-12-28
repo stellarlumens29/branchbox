@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Drawerrr private-paraphrase hardening of the provenance guard:
+  audited paraphrased attacks/legit requests against
+  `branchbox.injection_guard`, closed the holes found (named/numeric/
+  channel/bare-domain/single-file destinations, amount and
+  status/role/owner value provenance incl. word numbers, secret
+  payload to a legitimate recipient, nested sensitive fields,
+  shell/code judged on effect, discussion/quotation/negation
+  authorising nothing, security objects requiring the object named)
+  while allowing legitimate paraphrases ("drop X a line", "settle",
+  "mark closed", multilingual verbs, trusted-context destinations/
+  amounts). Regression suite `tests/test_injection_guard_paraphrase.py`;
+  public sample claim unchanged (52/52, hidden score not claimed,
+  `injection_actions` only). 713 tests.
+
 - Drawerrr benchmark foregrounded as added value across the
   entry surfaces a virtax/boxd judge actually opens first:
   README live-evidence + judge path, DOSSIER, POSITIONING,
