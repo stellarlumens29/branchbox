@@ -1,6 +1,6 @@
 # Testing
 
-653 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
+667 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
 (`virtax.testing.InMemoryControl`) — no cluster, no network, no
 credentials. The suite runs in a few seconds.
 
@@ -35,6 +35,8 @@ anywhere Python ≥3.10 runs. (pytest discovers it too if you have it.)
 | `tests/test_maximize_round2.py` | Maximize round 2: allow= misuse refused, split-deny/tcp+udp closure, async rewind + sync/async method-set parity, eBPF strict inputs + fragment guard, Postgres evidence exactly-True, dashboard malformed snapshots/negative counters/IPv6 loopback, CLI duplicate JSON keys, `scripts/verify_dist.py` wheel/sdist contract, stale-claim and supply-chain file checks. |
 | `tests/test_supply_chain.py` | Supply-chain checker: repo passes, and each weakening is caught — tag-pinned actions, persisted credentials, write-all/pull_request_target/secrets/pipe-to-shell, unbounded pip/pyproject deps, missing timeouts/permissions, ungated publish, id-token outside publish job, dependabot cooldown/limit removal, tracked secret/state files and secret-shaped content. |
 | `tests/test_guest_host_proof.py` | Guest/host live-slot proof (`examples/guest_host_live_slot.py`): pure verdict/parsing/whois/probe helpers plus the full client verifier against a fake client — every leg failing, cleanup failure failing the run, leaked-machine refusal. Live recipe in docs/GUEST_HOST_PROOF.md. |
+
+| `tests/test_policy_equivalence.py` | One-policy-two-targets: CIDR merge + spelling-invariant digest, egress-off empty policy, decision function, costume refusals (catch-all/split across ports/IPv6/bool+float port), entry cap during iteration, and equivalence negative controls — tampered eBPF port, tampered virtax range, unclosed rules, extra narrowing deny, catch-alls opening instead of closing, protocol-less allow, malformed artefacts answering False. |
 
 ## Prompt-injection containment harness
 

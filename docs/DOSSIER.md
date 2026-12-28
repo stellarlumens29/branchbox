@@ -1,7 +1,7 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (653 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   (667 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
    Layout + design rules: docs/TESTING.md.
 2. Prompt-injection harness (fake, no cluster):
    `PYTHONPATH=src python3 examples/prompt_injection_harness.py`
@@ -43,7 +43,12 @@
    crane/registry (never /tmp) and short-line capture:
    `python3 examples/live_proof_runner.py`
    (docs/LIVE_PROOF_RUNNER.md).
-10. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
+10. One policy, two targets: `python3 examples/policy_proof.py`
+    (canonical EgressPolicy compiled to virtax rules + eBPF
+    classifier, both artefacts read back and proven to enforce
+    exactly the canonical allow set; tampered port and unclosed
+    rules rejected; tests/test_policy_equivalence.py).
+11. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
 
 28 Dec live update: cluster on virtax 0.1.25, eBPF leg passed again
 in live-proof runs, proof image slimmed 224 MB to 40.8 MB, guest echo

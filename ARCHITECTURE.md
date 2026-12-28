@@ -93,7 +93,7 @@ interfaces (overloads deduped, property-style methods included) gives
   License 3, Machine Console/Moving, Inside Join/Tunnel/Call/
   Environment/Services now covered).
 - Tests: 129 at that recount; the suite has since grown to
-  **653 tests** (`PYTHONPATH=src python3 -m unittest discover
+  **667 tests** (`PYTHONPATH=src python3 -m unittest discover
   -s tests`, 4 skip without grpcio). No cluster/network/credentials
   needed for the suite.
 
@@ -174,8 +174,9 @@ Still not proven:
    established later on boxd, virtax 0.1.19 re-verified 0.1.21 —
    docs/BOXD_PROOF.md); a live-LLM injection run for susceptibility
    numbers. Bug-hunt v3 cases await a real-cluster rerun.
-2. Activate the prepared CI/publish workflows in `docs/workflows/`
-   with a workflow-scope credential (pending; not active CI yet),
-   and cut the next PyPI release from the hardened tree.
+2. CI is active and green on the remote (unit workflow created via
+   the web UI 28 Dec 2026; prepared copies stay in `docs/workflows/`
+   as the reviewed source). Cut the next PyPI release from the
+   hardened tree when the maintainer approves a publish.
 3. License/watch/spawn smoke against a real cluster; until() push
    instead of poll.

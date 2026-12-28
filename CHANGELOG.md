@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- One policy, two targets, proven equivalent: `EgressPolicy`
+  canonicalises an IPv4 allowlist once (CIDR merge per
+  port+protocol, spelling-invariant sha256 digest), compiles it to
+  virtax egress rules and the default-deny eBPF classifier through
+  the existing validators, and reads both artefacts back to prove
+  they enforce exactly the canonical allow set (tampered port,
+  unclosed rules, extra narrowing deny, protocol-less allow all
+  fail; IPv6 refused, never dropped). Judge-runnable
+  `examples/policy_proof.py`, new `branchbox doctor` check
+  (10 checks), 667 tests. Positioning refreshed for the late field
+  (blackout/RewindLens/dryfork/pgvx/.NET SDK) and CI stated active
+  and green; host probe + Postgres fork remain pending, unclaimed.
+
 - Audit round 6 (medium/low, in-control): crafted-input hardening
   across the SDK and scripts -- huge-int/surrogate values degrade
   instead of crashing dashboard/CLI state/metrics, attestation

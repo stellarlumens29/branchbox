@@ -13,6 +13,10 @@ labelled as a gap, not dressed up.
 | virtax source changes (OoJae) | Upstream-level fixes/features. | Direct upstream value; reviewers can merge it. |
 | Same-name transactional sandbox (gyubinh001/branchbox, 26 Dec) | Transactional `run` with rewind, fork/snapshot/sleep/wake, HTTP API + dashboard + Prometheus metrics, 16 tests, on the official Python SDK. | Sleep/wake as first-class CLI; dashboard/metrics/HTTP API now shipped read-only in branchbox.server. |
 | Official virtax Python SDK (PyPI, from 0.1.19) | The SDK gap Branchbox originally filled is now filled officially. | Canonical, versioned with the cluster, maintained upstream. |
+| blackout (DB power-cut fault injection) | Freeze a database cluster, cut power in combinations, count confirmed lost writes; faults reproduced and fixes rerun on newer virtax. | Live fault-injection depth on one hard problem; the strongest visible entry. |
+| RewindLens (causal incident replay) | Capture a running virtax microVM, fork CoW replays, shrink a failing event trace to the smallest admissible one, retest branches independently. | Live Postgres fork/replay proof repeated at scale; narrower than Branchbox, deeper on that one lane. |
+| dryfork / pgvx (Postgres fork tooling) | Fork a running Postgres to test migrations against locks/open transactions (dryfork, live); warm-RAM branching proxy (pgvx, live proof not yet run at last check). | A live Postgres fork demonstration Branchbox still labels pending. |
+| Native .NET SDK (efimov-dotnet, announced 28 Dec) | A second language SDK for virtax, announced in the hackathon channel. | SDK breadth in another ecosystem; Branchbox's claim is no longer SDK uniqueness. |
 | **Branchbox (this repo)** | Forkable AI-agent sandboxes: checkpoint a running sandbox, fork parallel attempts with per-branch egress, diff, human review gate, keep/rollback — plus a full Python SDK surface (177/177 methods sync+async) built before the official one landed. | Agent-workflow layer: containment + review, not a single workload and not the hypervisor. |
 
 ## Gaps we closed locally (this revision)
@@ -40,14 +44,19 @@ labelled as a gap, not dressed up.
 - **CLI parity**: `review --hold`, `keep-approved --digest`,
   `hibernate`/`wake`/`discard`/`rollback`, atomic owner-only state files,
   marker re-verification before any keep/discard from state.
-- **CI (prepared, pending activation)**: unit workflow on push/PR
-  (Python 3.10–3.13) plus a test-gated publish workflow are prepared
-  and test-validated in `docs/workflows/`, but **not active on the
-  remote yet** — the available push token has no workflow scope.
-  Until an owner activates them, the gate is the local suite +
-  `branchbox doctor` + `scripts/verify_dist.py`. Claiming active CI
-  before that would be exactly the kind of label this page refuses.
+- **CI active and green**: the unit workflow was created on the
+  remote via the web UI on 28 Dec 2026 (the push token has no
+  workflow scope, so the prepared copies in `docs/workflows/` stay
+  the reviewed source) and runs on push/PR; the local suite +
+  `branchbox doctor` + `scripts/verify_dist.py` remain the offline
+  gate a judge can run without GitHub.
 
+- **One policy, two targets, proven equivalent** (28 Dec):
+  `EgressPolicy` canonicalises an allowlist once, compiles it to
+  virtax rules and the eBPF classifier, and reads both artefacts
+  back to prove they enforce exactly the same allow set. The two
+  enforcement layers cannot drift into different policies without
+  the proof failing; tamper/unclosed negative controls pin that.
 - **Transactional steps + attestation** (26 Dec, parity+): 
   `run_transactional()` checkpoint->run->commit|rewind sync+async,
   egress preset preserved on rewind, timeline recorded either way;

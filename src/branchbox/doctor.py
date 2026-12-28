@@ -242,6 +242,31 @@ def _check_dashboard_malformed():
     return True, "malformed snapshots render; negative counters clamped"
 
 
+def _check_policy_equivalence():
+    """One policy, both targets: virtax rules and the eBPF classifier
+    read back to exactly the canonical allow set; tampering either
+    artefact fails instead of riding the generator's reputation."""
+    from .policy import EgressPolicy, policy_equivalence
+    policy = EgressPolicy.from_entries(
+        [("203.0.113.0/25", 443), ("203.0.113.128/25", 443),
+         ("198.51.100.0/24", 53, "udp")])
+    verdict = policy.equivalence()
+    if not verdict["passed"]:
+        return False, f"compiled targets drift from canonical: {verdict}"
+    forged = policy.to_ebpf_source().replace("htons(443)", "htons(444)")
+    if policy_equivalence(policy, policy.to_virtax_rules(),
+                          forged)["passed"]:
+        return False, "tampered eBPF port still proves equivalent"
+    unclosed = [r for r in policy.to_virtax_rules()
+                if r["action"] == "allow"]
+    if policy_equivalence(policy, unclosed,
+                          policy.to_ebpf_source())["passed"]:
+        return False, "unclosed virtax allow rules still prove equivalent"
+    return True, ("virtax rules + eBPF classifier read back to the "
+                  "canonical allow set; tampered port and unclosed "
+                  "rules refused")
+
+
 CHECKS = (
     ("python_version", _check_python),
     ("package_version", _check_package_version),
@@ -252,6 +277,7 @@ CHECKS = (
     ("dashboard_defaults", _check_dashboard),
     ("systems_evidence", _check_systems_evidence),
     ("dashboard_malformed_snapshot", _check_dashboard_malformed),
+    ("policy_equivalence", _check_policy_equivalence),
 )
 
 
