@@ -1,8 +1,21 @@
 # Postgres fork live proof
 
-Status: proof package ready and unit-tested against a fake
-Branchbox; live run pending on a real cluster. Until a run
-below exits 0 there, do not claim a live Postgres fork.
+Status: **PASSED live once** — boxd virtax 0.1.25 cluster,
+29 Dec 2026 00:46 WIB, exit 0:
+`POSTGRES-FORK-RESULT passed=true failed=none lsn=0/1538970 cleanup=true`
+with branch_ready, checkpoint, fork_created, marker_present,
+divergence_isolated and evidence all true; machine stopped,
+cleanup true. Route that got there (each step a changed
+variable, never a repeated failed one): mirror
+`postgres:17-alpine` to a local registry + pre-pull disk +
+pool cleanup (source finally ready after layer-incomplete),
+bounded fork retry only on `unavailable/cut-short`
+(file stream ended early), and checkpoint-marker verification
+via exec `sha256sum` when `fs.read_stream` cut-short — the
+retry + marker fallback are now in this repo
+(`examples/postgres_fork_live.py`, `src/branchbox/core.py`,
+`tests/test_host_probe_v2.py`). Honest bound: ONE captured
+run, not yet 3x consecutive; claim exactly that.
 
 ## What it proves (one virtax point, database lane)
 

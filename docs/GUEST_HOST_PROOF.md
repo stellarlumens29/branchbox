@@ -1,7 +1,19 @@
 # Guest/host live-slot proof
 
-Status: proof package ready and unit-tested; live run pending on a
-cluster whose config declares the two services below. The runtimes
+Status: proof package ready and unit-tested; live run pending.
+Guest and host both report `serving` live (28 Dec, guest
+attempts=2, host attempts=59) but the host_probe leg has not
+passed. Probe v2 (29 Dec, this repo, awaiting live run) changes
+the variable instead of retrying the same door: it enumerates
+every own IPv4 candidate (UDP-route source, hostname, `ip addr`
+global scope), asks /whois about each on the declared AND
+fallback (8080) ports, and the verifier accepts only a
+candidate with found=true, exact address echo, and exactly this
+machine id — a fallback-port pass is labelled
+`host_via=fallback` in the short line, never declared. The host
+service now also serves real whois on the fallback port (same
+service address, no wider bind) when the declared privileged
+port cannot be bound, instead of /diag-only 503 forever. The runtimes
 themselves are unit-tested over real unix-socket gRPC round trips
 (`tests/test_runtime_signin.py`), and the verifier's pass/fail logic
 is unit-tested against a fake client (`tests/test_guest_host_proof.py`) — this proof is the remaining step: exercising both

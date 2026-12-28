@@ -311,7 +311,7 @@ def short_result(result: dict) -> str:
              f"passed={str(result.get('passed') is True).lower()}",
              "failed=" + (",".join(failed) if failed else "none")]
     for key in ("guest_stage", "guest_reason", "host_stage",
-                "host_reason"):
+                "host_reason", "host_via"):
         if result.get(key):
             parts.append(f"{key}={sanitize_token(result[key])}")
     for key in ("guest_attempts", "host_attempts"):
@@ -480,62 +480,159 @@ def whois_response(path: str, who_is) -> tuple[int, bytes]:
 
 
 def probe_script(host_ip: str, host_port: int, timeout: float) -> str:
-    """In-machine probe code. It learns the machine's own source
-    address toward the host service (UDP connect picks the route,
-    sends nothing), asks /whois about that exact address, and
-    prints one JSON envelope {self, whois} so the verifier can
-    bind the answer to this machine. host_ip is re-validated here:
-    it is interpolated into code, so only an IP literal may pass."""
+    """In-machine probe code, v2 (29 Dec 2026 jalan baru).
+
+    v1 asked whois about ONE address -- the UDP-route source --
+    on ONE port, and the client re-exec'd it 59 times against
+    the same door. Two measured failure shapes that can never
+    heal that way: (a) the route source is not the address
+    who_is registered for this machine (multi-homed guest:
+    NAT/default interface vs the virtax network interface), so
+    every retry asks about the wrong address and gets
+    found=false / another machine; (b) the host service could
+    not bind its declared privileged port and only served
+    /diag on the fallback port, so every retry to the declared
+    port is refused while a whois-capable fallback exists.
+
+    v2 enumerates every own IPv4 candidate (UDP-route source
+    first, then hostname addresses, then `ip -o -4 addr` global
+    scope when iproute2 exists), asks /whois about EACH
+    candidate on the declared port AND the fallback port, and
+    returns all answers as {self, candidates:[{self,port,
+    whois|error}]}. The verifier -- which knows the expected
+    machine id, the probe does not -- accepts only a candidate
+    whose whois found=true, echoes that candidate address, and
+    names exactly this machine. Collecting all candidates
+    (never stopping at the first found=true) means a shared-NAT
+    candidate naming another machine cannot mask the real one.
+    Per-request timeout is capped at 2s so 16 candidates x 2
+    ports cannot outlive the exec budget; the client retry
+    loop remains the readiness mechanism. host_ip is
+    re-validated here: it is interpolated into code, so only
+    an IP literal may pass."""
     ip, _ = parse_host_at(host_ip)
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError(f"bad probe timeout {timeout!r}")
     if not 1 <= int(host_port) <= 65535:
         raise ValueError(f"bad host port {host_port!r}")
-    # Errors print a JSON envelope {self, error} and exit 0: the
-    # verifier detail then says connection-refused / timed-out /
-    # HTTP 500 verbatim instead of a bare "probe exited 1".
+    per_request = min(float(timeout), 2.0)
     return (
-        "import json,socket,urllib.request,urllib.error;"
-        "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);"
-        f"s.connect(({ip!r},{int(host_port)}));"
-        "me=s.getsockname()[0];s.close();"
-        "out={'self':me};"
-        "exec(\"try:\\n"
-        f" body=urllib.request.urlopen('http://{ip}:{int(host_port)}"
-        "/whois?address='+me,"
-        f"timeout={float(timeout)!r}).read().decode()\\n"
-        " out['whois']=json.loads(body)\\n"
-        "except Exception as e:\\n"
-        " out['error']=type(e).__name__+': '+str(e)[:300]\\n\");"
-        "print(json.dumps(out))"
+        "import ipaddress,json,socket,subprocess,"
+        "urllib.request,urllib.error\n"
+        "cands=[]\n"
+        "def add(a):\n"
+        " try:\n"
+        "  ip=ipaddress.IPv4Address(a)\n"
+        " except Exception:\n"
+        "  return\n"
+        " if ip.is_loopback or ip.is_unspecified or "
+        "ip.is_link_local or ip.is_multicast:\n"
+        "  return\n"
+        " if str(ip) not in cands and len(cands)<16:\n"
+        "  cands.append(str(ip))\n"
+        "try:\n"
+        " s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+        f" s.connect(({ip!r},{int(host_port)}))\n"
+        " add(s.getsockname()[0]);s.close()\n"
+        "except Exception:\n"
+        " pass\n"
+        "try:\n"
+        " for info in socket.getaddrinfo(socket.gethostname(),"
+        "None,socket.AF_INET):\n"
+        "  add(info[4][0])\n"
+        "except Exception:\n"
+        " pass\n"
+        "try:\n"
+        " out=subprocess.run(['ip','-o','-4','addr','show',"
+        "'scope','global'],capture_output=True,text=True,"
+        "timeout=3).stdout\n"
+        " for line in out.splitlines():\n"
+        "  parts=line.split()\n"
+        "  if 'inet' in parts:\n"
+        "   add(parts[parts.index('inet')+1].split('/')[0])\n"
+        "except Exception:\n"
+        " pass\n"
+        f"ports=tuple(dict.fromkeys(({int(host_port)},"
+        f"{DIAG_FALLBACK_PORT})))\n"
+        "seen=[]\n"
+        "for me in cands:\n"
+        " for port in ports:\n"
+        "  entry={'self':me,'port':port}\n"
+        "  try:\n"
+        f"   body=urllib.request.urlopen('http://{ip}:'"
+        "+str(port)+'/whois?address='+me,"
+        f"timeout={per_request!r}).read().decode()\n"
+        "   entry['whois']=json.loads(body)\n"
+        "  except Exception as e:\n"
+        "   entry['error']=type(e).__name__+': '+str(e)[:200]\n"
+        "  seen.append(entry)\n"
+        "print(json.dumps({'self':cands[0] if cands else None,"
+        "'candidates':seen}))\n"
     )
 
 
-def parse_probe_reply(text: str, *, expected_machine: str):
+def _strict_whois(own, whois, expected_machine):
+    if not isinstance(own, str) or not own:
+        return False
+    try:
+        addr = ipaddress.IPv4Address(own)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_unspecified:
+        return False
+    if not isinstance(whois, dict):
+        return False
+    return (whois.get("found") is True
+            and whois.get("machine") == expected_machine
+            and whois.get("address") == own)
+
+
+def parse_probe_reply(text: str, *, expected_machine: str,
+                      declared_port: int | None = None):
     """Strict verdict on the probe envelope. Returns the parsed
     envelope only when whois found the machine, names exactly the
     machine the client created, and echoes the address the machine
     probed for itself. Anything else -- found=false, another
     machine, a mismatched echo, non-JSON, extra prose -- is None.
-    (The old check, '"found"' in output, passed on found=false.)"""
+    (The old check, '"found"' in output, passed on found=false.)
+
+    v2 candidate envelopes: any ONE candidate may pass, but it
+    must pass the same strict binding; candidates naming another
+    machine, loopback candidates, oversized candidate lists, and
+    non-integer ports never pass. The returned envelope records
+    which port answered and whether it was the fallback port, so
+    a fallback pass is labelled, never dressed as declared-port.
+    """
     try:
         envelope = json.loads((text or "").strip())
     except ValueError:
         return None
     if not isinstance(envelope, dict):
         return None
-    whois = envelope.get("whois")
-    own = envelope.get("self")
-    if not isinstance(whois, dict) or not isinstance(own, str) \
-            or not own:
+    candidates = envelope.get("candidates")
+    if candidates is not None:
+        if not isinstance(candidates, list) \
+                or not 1 <= len(candidates) <= 32:
+            return None
+        for entry in candidates:
+            if not isinstance(entry, dict):
+                continue
+            port = entry.get("port")
+            if isinstance(port, bool) or not isinstance(port, int) \
+                    or not 1 <= port <= 65535:
+                continue
+            if _strict_whois(entry.get("self"), entry.get("whois"),
+                             expected_machine):
+                return {"self": entry["self"],
+                        "whois": entry["whois"], "port": port,
+                        "via_fallback": bool(
+                            declared_port is not None
+                            and port != declared_port)}
         return None
-    if whois.get("found") is not True:
-        return None
-    if whois.get("machine") != expected_machine:
-        return None
-    if whois.get("address") != own:
-        return None
-    return envelope
+    if _strict_whois(envelope.get("self"), envelope.get("whois"),
+                     expected_machine):
+        return envelope
+    return None
 
 
 def diag_script(host_ip: str, host_port: int) -> str:
@@ -838,13 +935,49 @@ def run_host(argv):
         except OSError:
             return 1
         state["bound_port"] = DIAG_FALLBACK_PORT
+        # Jalan baru (29 Dec 2026): a declared-port bind failure
+        # (privileged port / address race exhausted) used to
+        # serve /diag only and 503 every /whois, so the probe
+        # leg could never pass no matter how often it retried.
+        # The fallback bind is the SAME service address, only a
+        # different port, so serving the real whois there does
+        # not widen exposure -- and the client labels a pass
+        # via this port host_via=fallback, never declared.
+        # Runtime failure still fails closed: /diag + 503.
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
         try:
-            server.serve_forever()
+            from virtax.runtime import host_service_runtime
+            state["runtime"] = host_service_runtime(args=argv)
+        except Exception as error:  # noqa: BLE001 - diag serves
+            state["reason"] = startup_reason(
+                "import-runtime", error)
+            write_diag("host", "failed", state["reason"], 1)
+            try:
+                thread.join()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server.shutdown()
+                server.server_close()
+            return 1
+        state["stage"] = "serving-fallback"
+        write_diag("host", "serving-fallback", state["reason"])
+        print(json.dumps({"host": "serving-fallback",
+                          "listen": listen,
+                          "bound": f"{bound}:{DIAG_FALLBACK_PORT}",
+                          "reason": state["reason"]}),
+              flush=True)
+        try:
+            thread.join()
         except KeyboardInterrupt:
             pass
         finally:
+            server.shutdown()
             server.server_close()
-        return 1
+            state["runtime"].close()
+        return 0
     state["bound_port"] = port
     state["stage"] = "import-runtime"
     write_diag("host", "bound")
@@ -1246,10 +1379,17 @@ def _run_machine_legs(client, settings, result, deadline, *,
             if isinstance(errors, bytes):
                 errors = errors.decode(errors="replace")
             return False, f"probe exited {probe.code}: {errors[:300]}"
-        envelope = parse_probe_reply(out, expected_machine=machine_id)
+        envelope = parse_probe_reply(
+            out, expected_machine=machine_id,
+            declared_port=settings["host_port"])
         if envelope is None:
             return False, f"unacceptable whois reply: {out.strip()[:300]}"
         result["machine_address"] = envelope["self"]
+        if isinstance(envelope.get("port"), int):
+            result["host_port_used"] = envelope["port"]
+            result["host_via"] = ("fallback"
+                                  if envelope.get("via_fallback")
+                                  else "declared")
         return True, out.strip()
 
     ready_by = min(deadline, now() + settings["ready_timeout"])

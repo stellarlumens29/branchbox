@@ -93,7 +93,7 @@ interfaces (overloads deduped, property-style methods included) gives
   License 3, Machine Console/Moving, Inside Join/Tunnel/Call/
   Environment/Services now covered).
 - Tests: 129 at that recount; the suite has since grown to
-  **667 tests** (`PYTHONPATH=src python3 -m unittest discover
+  **678 tests** (`PYTHONPATH=src python3 -m unittest discover
   -s tests`, 4 skip without grpcio). No cluster/network/credentials
   needed for the suite.
 
@@ -153,10 +153,13 @@ Implemented since, with proof level stated:
   examples/prompt_injection_real.py docstring.
 
 Still not proven:
-- Guest/host runtimes inside live service slots and the live
-  Postgres fork: proof packages ready and fake-tested, live runs
-  pending — not claimed (docs/GUEST_HOST_PROOF.md,
-  docs/POSTGRES_FORK_PROOF.md). eBPF nested-guest veth lane passed
+- Guest/host runtimes inside live service slots: proof package
+  ready, guest+host serving live, host_probe leg pending —
+  probe v2 candidate enumeration awaiting live run, not
+  claimed (docs/GUEST_HOST_PROOF.md). Live Postgres fork
+  PASSED once 29 Dec 2026 on boxd 0.1.25
+  (`passed=true lsn=0/1538970 cleanup=true`, not yet 3x
+  consecutive; docs/POSTGRES_FORK_PROOF.md). eBPF nested-guest veth lane passed
   live twice 27 Dec 2026 on the pre-fragment-guard source;
   production-host loading and the current source sha are not
   claimed loaded.
@@ -169,8 +172,8 @@ Still not proven:
 
 ## Remaining work, prioritised
 
-1. Guest/host runtimes inside live service slots + live Postgres
-   fork, on a real cluster (positive egress control itself was
+1. Guest/host host_probe leg (probe v2) + Postgres fork 3x
+   consecutive, on a real cluster (positive egress control itself was
    established later on boxd, virtax 0.1.19 re-verified 0.1.21 —
    docs/BOXD_PROOF.md); a live-LLM injection run for susceptibility
    numbers. Bug-hunt v3 cases await a real-cluster rerun.

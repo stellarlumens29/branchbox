@@ -37,6 +37,36 @@ EGRESS_PRESETS = ("off", "allowlist", "open")
 MARKER_PATH = "/var/tmp/.branchbox-checkpoint-marker"
 
 
+def _is_cut_short(error) -> bool:
+    """True only for the transient stream-truncation class
+    (virtax unavailable/cut-short, "file stream ended early",
+    measured live 28-29 Dec 2026 on fork marker read_stream).
+    Hash mismatch / permission / missing are NOT cut-short and
+    must never be retried into a pass."""
+    if getattr(error, "code", None) == "cut-short":
+        return True
+    text = str(error or "").lower()
+    return "cut-short" in text or "file stream ended early" in text
+
+
+def _parse_sha256sum(text) -> str | None:
+    """Digest from `sha256sum <path>` output, or None. Strict:
+    first field exactly 64 lowercase hex; anything else (error
+    text, uppercase, truncated) is not a digest."""
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode(errors="replace")
+    if not isinstance(text, str):
+        return None
+    fields = text.strip().split()
+    if not fields:
+        return None
+    digest = fields[0]
+    if len(digest) == 64 and all(
+            c in "0123456789abcdef" for c in digest):
+        return digest
+    return None
+
+
 class BranchExpired(TimeoutError):
     """Raised when running in a branch whose TTL has elapsed."""
 
@@ -1372,12 +1402,43 @@ class Branchbox(_Base):
         if result.code != 0: raise RuntimeError(f"fork smoke exec failed for {branch.name}: code {result.code}")
         expected=self._markers.get(branch.point.id)
         if expected:
-            h=hashlib.sha256(); size=0
-            for chunk in self.client.machine.fs.read_stream(branch.machine, MARKER_PATH):
-                size+=len(chunk)
-                if size>4096: raise RuntimeError(f"fork marker oversized for {branch.name}")
-                h.update(chunk)
-            if h.hexdigest()!=expected: raise RuntimeError(f"fork marker hash mismatch for {branch.name}; point disk may be empty/corrupt")
+            digest=None
+            # Jalan baru (29 Dec 2026): read_stream cut-short on
+            # a just-resumed branch is transient -- retry it
+            # bounded (3x, 1s/2s), then fall back to hashing
+            # inside the machine via exec sha256sum, which does
+            # not ride the file-stream lane at all (the exact
+            # route that passed live on boxd). Only cut-short
+            # retries/falls back; mismatch/oversized/missing
+            # fail immediately, never retried into a pass.
+            for attempt in range(3):
+                try:
+                    h=hashlib.sha256(); size=0
+                    for chunk in self.client.machine.fs.read_stream(branch.machine, MARKER_PATH):
+                        size+=len(chunk)
+                        if size>4096: raise RuntimeError(f"fork marker oversized for {branch.name}")
+                        h.update(chunk)
+                    digest=h.hexdigest(); break
+                except Exception as error:
+                    # Oversized/mismatch RuntimeErrors are not
+                    # cut-short, so they re-raise here unchanged;
+                    # a cut-short may itself be a RuntimeError.
+                    if not _is_cut_short(error):
+                        raise
+                    if attempt<2:
+                        time.sleep(1.0*(attempt+1))
+            if digest is None:
+                result=self.client.machine.exec(
+                    branch.machine, ["sha256sum", MARKER_PATH])
+                out=getattr(result,"text","") or ""
+                digest=_parse_sha256sum(out) \
+                    if getattr(result,"code",None)==0 else None
+                if digest is None:
+                    raise RuntimeError(
+                        f"fork marker unreadable for {branch.name}: "
+                        "read_stream cut-short and sha256sum exec "
+                        f"failed code={getattr(result,'code',None)}")
+            if digest!=expected: raise RuntimeError(f"fork marker hash mismatch for {branch.name}; point disk may be empty/corrupt")
             branch.marker_sha256=expected
         # No known marker (external point) = smoke-exec only. That is
         # NOT content verification, so the branch stays unverified and
@@ -2025,13 +2086,37 @@ class AsyncBranchbox(_Base):
         if result.code != 0: raise RuntimeError(f"fork smoke exec failed for {branch.name}: code {result.code}")
         expected=self._markers.get(branch.point.id)
         if expected:
-            h=hashlib.sha256()
-            size=0
-            async for chunk in self.client.machine.fs.read_stream(branch.machine, MARKER_PATH):
-                size+=len(chunk)
-                if size>4096: raise RuntimeError(f"fork marker oversized for {branch.name}")
-                h.update(chunk)
-            if h.hexdigest()!=expected: raise RuntimeError(f"fork marker hash mismatch for {branch.name}; point disk may be empty/corrupt")
+            digest=None
+            # Async twin of the sync cut-short retry + exec
+            # sha256sum fallback; same fail-closed rules.
+            for attempt in range(3):
+                try:
+                    h=hashlib.sha256(); size=0
+                    async for chunk in self.client.machine.fs.read_stream(branch.machine, MARKER_PATH):
+                        size+=len(chunk)
+                        if size>4096: raise RuntimeError(f"fork marker oversized for {branch.name}")
+                        h.update(chunk)
+                    digest=h.hexdigest(); break
+                except Exception as error:
+                    # Oversized/mismatch RuntimeErrors are not
+                    # cut-short, so they re-raise here unchanged;
+                    # a cut-short may itself be a RuntimeError.
+                    if not _is_cut_short(error):
+                        raise
+                    if attempt<2:
+                        await asyncio.sleep(1.0*(attempt+1))
+            if digest is None:
+                result=await self.client.machine.exec(
+                    branch.machine, ["sha256sum", MARKER_PATH])
+                out=getattr(result,"text","") or ""
+                digest=_parse_sha256sum(out) \
+                    if getattr(result,"code",None)==0 else None
+                if digest is None:
+                    raise RuntimeError(
+                        f"fork marker unreadable for {branch.name}: "
+                        "read_stream cut-short and sha256sum exec "
+                        f"failed code={getattr(result,'code',None)}")
+            if digest!=expected: raise RuntimeError(f"fork marker hash mismatch for {branch.name}; point disk may be empty/corrupt")
             branch.marker_sha256=expected
         # No known marker (external point) = smoke-exec only. That is
         # NOT content verification, so the branch stays unverified and

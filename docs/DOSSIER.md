@@ -1,7 +1,7 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (667 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   (678 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
    Layout + design rules: docs/TESTING.md.
 2. Prompt-injection harness (fake, no cluster):
    `PYTHONPATH=src python3 examples/prompt_injection_harness.py`
@@ -36,8 +36,8 @@
    `examples/ebpf_host_load_proof.py --dry-run` anywhere /
    `--confirm-attach` on a host (docs/EBPF_HOST_PROOF.md);
    eBPF live nested-guest veth lane **PASSED twice, 27 Dec 2026 11:16 and 11:32 WIB**: `EBPF-LOAD-RESULT passed=true dry_run=false failed=none sha256=da02e0e319abaeed cleanup=true` (real attach, positive-control probes, targeted detach in the nested guest; production-host loading still not claimed, fragment guard added after that run so current source needs a fresh live run);
-   live PG fork / guest-host slot still pending, labelled, never
-   claimed from the local proof. Offline invariant check:
+   live PG fork PASSED once 29 Dec 2026 (below); guest-host
+   slot still pending, labelled, never claimed locally. Offline invariant check:
    `branchbox doctor --json` (no network/credentials/cluster).
    One command drives all three live legs with persistent
    crane/registry (never /tmp) and short-line capture:
@@ -52,8 +52,18 @@
 
 28 Dec live update: cluster on virtax 0.1.25, eBPF leg passed again
 in live-proof runs, proof image slimmed 224 MB to 40.8 MB, guest echo
-serving (attempts=2), Postgres guest init row=42; host probe and
-Postgres fork still pending, not claimed. CI active and green.
+serving (attempts=2), Postgres guest init row=42. CI active/green.
+29 Dec live update: **Postgres fork PASSED** 00:46 WIB on boxd
+0.1.25 — `POSTGRES-FORK-RESULT passed=true failed=none
+lsn=0/1538970 cleanup=true`, branch_ready/checkpoint/fork_created/
+marker_present/divergence_isolated/evidence all true, exit 0,
+machine stopped after. Route: local mirror registry + pre-pull +
+pool cleanup (source finally ready), bounded cut-short fork retry,
+marker verified via exec sha256sum when read_stream cut-short —
+all now in this repo with regression tests. One captured run,
+not yet 3x consecutive. Host probe still pending: probe v2
+(all own-address candidates x declared+fallback port, strict
+binding, fallback labelled) awaits its live run.
 
 Honest gaps: guest/host runtimes not yet proven in live service
 slots (unix-socket round-trip proven, live slot not yet); bug-hunt

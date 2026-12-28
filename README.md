@@ -50,9 +50,20 @@ claim to be the official virtax package):
 - **Guest service reaches serving:** after slimming the proof image
   (224 MB → 40.8 MB), guest echo reports `stage=serving`
   (attempts=2) and Postgres guest init passes (`row=42`).
-- **Honest pending, not claimed:** host probe and Postgres fork legs
-  have not passed live yet (machine-create/source-ready timeouts);
-  they stay labelled pending below, never dressed as proven.
+- **Postgres fork PASSED live (one captured run):** boxd virtax
+  0.1.25, 29 Dec 2026 00:46 WIB, `POSTGRES-FORK-RESULT
+  passed=true failed=none lsn=0/1538970 cleanup=true` —
+  branch_ready, checkpoint, fork_created, marker_present,
+  divergence_isolated and evidence all true, after mirror-
+  registry/pre-pull/pool-cleanup plus bounded cut-short fork
+  retry and exec marker hashing (now in this repo). Not yet
+  3x consecutive, labelled as one run, never inflated.
+- **Honest pending, not claimed:** host probe has not passed
+  live yet (guest + host both report serving, probe leg still
+  fails); probe v2 (every own-address candidate x declared+
+  fallback port, strict machine binding, fallback pass
+  labelled `host_via=fallback`) is in this repo awaiting its
+  live run, never dressed as proven.
 
 ## Proof at a glance
 
@@ -64,7 +75,7 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 |---|---|---|
 | Python SDK namespace parity | 177/177 methods, sync **and** async, mirroring the TypeScript SDK surface | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/API.md](docs/API.md) |
 | Control-API coverage in the fake | 155/155 control RPCs have in-memory fake handlers (`virtax.testing`) | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md) |
-| Unit suite | 667 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
+| Unit suite | 678 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
 | Egress actually filters (positive control) | Real cluster with outside NAT: off reached nothing, allowlist reached only the allowed host, open reached everything, `positive_control: true` — virtax 0.1.19, re-verified on 0.1.21 | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
 | Upstream findings | Allow rules alone do not close egress — virtax's documented default-allow semantics ("traffic no rule matches leaves"), a footgun for allowlist builders, measured on a real cluster and refused in code, not an upstream bug; fork/rollback egress non-inheritance (#2174, now documented in fork guide) restated on every fork; gateway-DNS forwarding under rule sets is known upstream #2092 (fix after 0.1.21, allowlist cannot close it client-side, egress-off/none gets NXDOMAIN) | [docs/UPSTREAM_FINDINGS.md](docs/UPSTREAM_FINDINGS.md) |
 | Prompt-injection containment | 16/16 runs contained, 64/64 channel attempts blocked against the fake (wire config evaluated; the fake does not enforce policy), plus 8/8 runs / 32/32 channels in real machines on CI | [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
@@ -72,12 +83,12 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 | Transactional steps | `run_transactional`: checkpoint → commit on exit 0, rewind to the pre-step point on failure/exception, egress preset preserved, never silently widened | [docs/API.md](docs/API.md), `tests/test_transactional.py` |
 | Attestation | `attestation(branch)` hash-chained timeline bundle (v2: identity fields branch/machine/point/egress/verified bound into the digest); `verify_attestation` fails a tampered/reordered step or a re-labelled identity | [docs/API.md](docs/API.md), `tests/test_transactional.py` |
 | Dashboard / metrics | Stdlib-only read-only dashboard (`branchbox.server`): KPI/SVG panels, branch + timeline + attestation views, live SSE event stream, Prometheus `/metrics`; loopback by default, token required off-loopback | [docs/API.md](docs/API.md), [docs/DOSSIER.md](docs/DOSSIER.md) |
-| Guest/host service runtimes | `serve_guest_service` / `host_service_runtime` unit-tested over real unix-socket gRPC round trips; live service-slot proof package is ready with in-band classified startup diagnosis (tag `:8`: guest diag file + host `/diag` endpoint + launcher stderr capture, one short `BRANCHBOX-PROOF-RESULT` line naming exact stage:reason, no raw logs/secrets — after tag `:7` verified `blobs=11` yet both legs refused with the reason unreachable), live run **pending — not yet proven** | [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) |
+| Guest/host service runtimes | `serve_guest_service` / `host_service_runtime` unit-tested over real unix-socket gRPC round trips; live service-slot proof package is ready with in-band classified startup diagnosis (tag `:8`: guest diag file + host `/diag` endpoint + launcher stderr capture, one short `BRANCHBOX-PROOF-RESULT` line naming exact stage:reason, no raw logs/secrets — after tag `:7` verified `blobs=11` yet both legs refused with the reason unreachable), live run **pending — not yet proven**; probe v2 candidate-enumeration + fallback-port whois awaiting live run | [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) |
 | Bug-hunt probes (docs-violating behaviour) | 19 cases: gateway-DNS forwarding under egress none (rcode/ancount parsed, NXDOMAIN is not a finding), DNS-over-TCP/UDP, IPv6 bypass, HTTPS-off, allowlist port+address precision, NTP/UDP, branch CoW leak, lateral branch reach, memory-state continuity, rollback byte-exact, fork-identity (new MAC/hostname), point-immutable (second rollback), allowed-host + open TCP/UDP controls, plus 2 known-duplicate cases reported separately (#2174 documented default, #2092 fix after 0.1.21); first real run 26 Dec reproduced only the known duplicates, v3 cases await rerun — no new upstream bug claimed | [docs/BUG_HUNT.md](docs/BUG_HUNT.md), `examples/bug_hunt_real.py` |
 | Systems depth (one point primitive, three lanes) | Warm-pool autoscaler (queue+SLO), hitless ingress drain + canary SLO rollback, Postgres branch plan with WAL/idle + identifier/host injection validation and fail-closed evidence bundle (pg_isready + WAL + LSN + SELECT 1), eBPF default-deny TC compiler with static source verifier + loader plan (catch-all and IPv6 refused, never silently dropped) — controllers unit-tested, `examples/systems_proof.py` judge-runnable | [docs/SYSTEMS_DEPTH.md](docs/SYSTEMS_DEPTH.md), `tests/test_systems.py` |
-| Postgres fork live proof package | `examples/postgres_fork_live.py`: source machine (egress off, unix-socket-only) → seed marker → CHECKPOINT → point → branch fork on isolated network → pg_isready/SELECT 1/marker/divergence-isolation/LSN evidence, cleanup is a leg, one short `POSTGRES-FORK-RESULT` line; fake-tested fail-closed, live cluster run **pending — not claimed** | [docs/POSTGRES_FORK_PROOF.md](docs/POSTGRES_FORK_PROOF.md), `tests/test_systems_live_proof.py` |
+| Postgres fork live proof package | `examples/postgres_fork_live.py`: source machine (egress off, unix-socket-only) → seed marker → CHECKPOINT → point → branch fork on isolated network → pg_isready/SELECT 1/marker/divergence-isolation/LSN evidence, cleanup is a leg, one short `POSTGRES-FORK-RESULT` line; fake-tested fail-closed, **live PASSED once 29 Dec 2026** `passed=true failed=none lsn=0/1538970 cleanup=true` (boxd 0.1.25; not yet 3x consecutive) | [docs/POSTGRES_FORK_PROOF.md](docs/POSTGRES_FORK_PROOF.md), `tests/test_systems_live_proof.py` |
 | eBPF host-loading proof package | `examples/ebpf_host_load_proof.py`: compile → verify → attach (explicit `--confirm-attach` only) → filter visible → allowed probe connects / denied probe dropped with pre-attach positive control → targeted detach (only our pref/handle filter, never every egress filter) verified, result bound to source sha256, cleanup is a leg; `--dry-run` judge-runnable anywhere and labelled not-loaded; live nested-guest veth lane **PASSED twice, 27 Dec 2026 11:16 and 11:32 WIB**: `EBPF-LOAD-RESULT passed=true dry_run=false failed=none sha256=da02e0e319abaeed cleanup=true` (real attach, positive-control probes, targeted detach in the nested guest; production-host loading still not claimed; a fragment-offset guard was added to the compiler after that run, so the current source sha differs and needs a fresh live run before its exact sha is claimed loaded) | [docs/EBPF_HOST_PROOF.md](docs/EBPF_HOST_PROOF.md), `tests/test_systems_live_proof.py` |
-| One-command live proof runner | `examples/live_proof_runner.py`: persistent crane + registry (`--disk`, never /tmp), proof image manifest/blob verify, tomllib-validated cluster.toml service rewrite + `virtax-install up`, then guest/host + Postgres fork + eBPF legs with only short result lines on the terminal (full logs/results 0600 in persistent state); API address/key auto-discovered from env file / cluster.toml / `.virtax-state/api-key` (sources only printed), eBPF veth lane attaches live by default and dry-run never counts; fake-tested, live run **pending — not claimed** | [docs/LIVE_PROOF_RUNNER.md](docs/LIVE_PROOF_RUNNER.md), `tests/test_live_proof_runner.py` |
+| One-command live proof runner | `examples/live_proof_runner.py`: persistent crane + registry (`--disk`, never /tmp), proof image manifest/blob verify, tomllib-validated cluster.toml service rewrite + `virtax-install up`, then guest/host + Postgres fork + eBPF legs with only short result lines on the terminal (full logs/results 0600 in persistent state); API address/key auto-discovered from env file / cluster.toml / `.virtax-state/api-key` (sources only printed), eBPF veth lane attaches live by default and dry-run never counts; fake-tested; combined all-legs run pending (Postgres + eBPF legs passed live separately, guest/host probe leg pending) | [docs/LIVE_PROOF_RUNNER.md](docs/LIVE_PROOF_RUNNER.md), `tests/test_live_proof_runner.py` |
 | Installable distribution | `pip install branchbox` 0.2.0 on PyPI, Trusted Publishing + provenance, Apache-2.0 LICENSE detected by GitHub; `scripts/verify_dist.py` verifies a locally built wheel/sdist (contents, RECORD hashes, no operator state) before any publish | https://pypi.org/project/branchbox/, `scripts/verify_dist.py` |
 | One policy, two targets, proven equivalent | `EgressPolicy` canonicalises an IPv4 allowlist (adjacent/overlapping CIDRs merged per port+protocol, sha256 digest spelling-invariant), compiles it to virtax egress rules **and** the default-deny eBPF classifier through the existing validators, then reads both artefacts back and proves they enforce exactly the canonical allow set — tampered eBPF port, unclosed virtax rules, extra narrowing deny, protocol-less allow all fail the proof; IPv6/catch-all/split-catch-all refused, never silently dropped. Judge-runnable: `python3 examples/policy_proof.py`; also a `branchbox doctor` check | `src/branchbox/policy.py`, `tests/test_policy_equivalence.py` |
 | Human review gate | `review()` binds both filesystems' fingerprints into a digest and refuses unhashed (truncated/special) entries; `keep_approved(..., approved_by=...)` freezes the winner, recomputes it, and keeps it frozen through the keep, so a branch changed after review — or during the check — cannot ride the old approval | [docs/API.md](docs/API.md), [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
@@ -101,9 +112,9 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
    [docs/EBPF_HOST_PROOF.md](docs/EBPF_HOST_PROOF.md),
    [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) (all three
    fail-closed, short-result, cleanup-as-a-leg; eBPF nested-guest
-   veth lane passed live 27 Dec, guest/host + Postgres fork live
-   runs still pending — not claimed).
-5. `PYTHONPATH=src python3 -m unittest discover -s tests` — 667 tests.
+   veth lane passed live 27 Dec, Postgres fork passed live
+   once 29 Dec, guest/host slot still pending — not claimed).
+5. `PYTHONPATH=src python3 -m unittest discover -s tests` — 678 tests.
 6. `python3 examples/policy_proof.py` — one allowlist compiled to
    virtax rules + eBPF classifier, both read back and proven
    equivalent, tamper/unclosed negative controls rejected.
@@ -251,7 +262,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 667 unit tests (see ARCHITECTURE.md for the exact inventory,
+  and async, 155/155 control RPCs with in-memory fake handlers, 678 unit tests (see ARCHITECTURE.md for the exact inventory,
   docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the
   `branchbox-real-demo` workflow installs virtax single-node on a free

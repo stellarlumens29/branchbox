@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Postgres fork PASSED live once (boxd virtax 0.1.25, 29 Dec
+  2026 00:46 WIB, `passed=true failed=none lsn=0/1538970
+  cleanup=true`); the winning route is now in-repo: bounded
+  cut-short fork retry (outcome-unknown never retried),
+  checkpoint-marker read_stream cut-short retry + exec
+  sha256sum fallback (sync + async, mismatch never retried).
+  Host probe v2 jalan baru: probe enumerates every own IPv4
+  candidate x declared+fallback port with strict machine
+  binding, fallback pass labelled `host_via=fallback`; host
+  service serves real whois on fallback port (same address)
+  when declared privileged port cannot bind. Host probe live
+  run still pending, unclaimed. 678 tests.
+
 - One policy, two targets, proven equivalent: `EgressPolicy`
   canonicalises an IPv4 allowlist once (CIDR merge per
   port+protocol, spelling-invariant sha256 digest), compiles it to
