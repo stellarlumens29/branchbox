@@ -125,7 +125,7 @@ def serve_guest_service(contract, *, args=None, methods=None,
 
     def hook(request, context):
         wire = _to_wire(request)
-        moment = _HOOKS.get(wire.get("moment"))
+        moment = _HOOKS.get(wire.get("moment") or "HOOK_BEFORE_CAPTURE")
         if moment is None:
             # Unknown moment must not silently become
             # before-capture: the hook would run the wrong
