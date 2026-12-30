@@ -1206,7 +1206,11 @@ def _wait_machine_running(client, machine_id, deadline, *,
         except Exception as error:  # noqa: BLE001 - leg failure
             return False, startup_reason("machine-get", error)
         phase = getattr(got, "phase", None)
-        if phase in (None, "running", "started"):
+        # Phase None/unknown is NOT running (30 Dec 2026 bedah):
+        # treating a missing phase as booted started add_service
+        # against an init that had not answered yet, and the
+        # single-shot attach then failed the guest leg for good.
+        if phase in ("running", "started"):
             return True, "running"
         if phase in ("stopped", "failed"):
             ended = getattr(got, "ended", None) or {}
@@ -1248,6 +1252,68 @@ def _wait_machine_running(client, machine_id, deadline, *,
             return False, sanitize_token(
                 f"timed-out:phase-{phase or 'unknown'}")
         sleep(min(2.0, max(0.0, deadline - now())))
+
+
+def _init_exec_preflight(client, machine_id, deadline, *, now, sleep):
+    """Blueprint step 2, integrated: exec true 5/5 BEFORE any
+    guest-service attach. Init may lag phase=running; a single
+    add_service into a not-yet-answering init failed guest_echo
+    permanently even when init recovered seconds later (the
+    30 Dec unreachable shape). Five CONSECUTIVE successes --
+    a failure resets the streak, so a flapping init never
+    passes -- inside the readiness window. Absolute /bin/true:
+    init does not resolve bare names (measured 26 Dec).
+    Returns (ok, attempts, streak, last_detail)."""
+    attempts = streak = 0
+    detail = "not-run"
+    while True:
+        attempts += 1
+        try:
+            probe = client.machine.exec(
+                machine_id, ["/bin/true"], timeout=15)
+            if getattr(probe, "code", None) == 0:
+                streak += 1
+                detail = "exec-ok"
+                if streak >= 5:
+                    return True, attempts, streak, detail
+                continue  # progress: next probe now, no pause
+            else:
+                streak = 0
+                detail = f"exec-exit-{getattr(probe, 'code', None)}"
+        except Exception as error:  # noqa: BLE001 - retry/fail
+            streak = 0
+            detail = _err(error)
+        remaining = deadline - now()
+        if remaining <= 0:
+            return False, attempts, streak, detail
+        sleep(min(2.0, remaining))
+
+
+def _attach_guest_service(client, machine_id, deadline, *,
+                          now, sleep):
+    """add_service with readiness retry (was single-shot).
+    An ambiguous timeout may have attached anyway, so an
+    already/in-use answer counts as attached -- the echo leg
+    still has to prove the exact reply, nothing is waived.
+    Returns (ok, attempts, last_detail)."""
+    attempts = 0
+    detail = "not-run"
+    while True:
+        attempts += 1
+        try:
+            client.machine.add_service(
+                machine_id, GUEST_NAME, config={"proof": True})
+            return True, attempts, "attached"
+        except Exception as error:  # noqa: BLE001 - retry/fail
+            detail = _err(error)
+            low = detail.lower()
+            if any(k in low for k in (
+                    "already", "in-use", "in use", "name-in-use")):
+                return True, attempts, "already-attached"
+        remaining = deadline - now()
+        if remaining <= 0:
+            return False, attempts, detail
+        sleep(min(2.0, remaining))
 
 
 def _run_machine_legs(client, settings, result, deadline, *,
@@ -1332,14 +1398,39 @@ def _run_machine_legs(client, settings, result, deadline, *,
         result["host_reason"] = result["guest_reason"]
         return machine_id, network_id
 
-    try:
-        client.machine.add_service(machine_id, GUEST_NAME,
-                                   config={"proof": True})
-    except Exception as error:  # noqa: BLE001 - leg failure
-        result["errors"]["guest_echo"] = \
-            f"add_service failed: {_err(error)}"
+    init_ok, init_attempts, init_streak, init_detail = \
+        _init_exec_preflight(
+            client, machine_id,
+            min(deadline, now() + settings["ready_timeout"]),
+            now=now, sleep=sleep)
+    result["init_exec_attempts"] = init_attempts
+    result["init_exec_streak"] = init_streak
+    result["init_exec"] = init_ok
+    if not init_ok:
+        # Blueprint: whois through a dead init is UNTESTED, not
+        # failed -- and attaching a guest service into it only
+        # wedges the next run. Fail closed, capture logs, clean.
+        result["errors"]["guest_echo"] = (
+            f"init exec preflight {init_streak}/5 in "
+            f"{init_attempts} attempt(s); last: {init_detail!r}")
         result["guest_reason"] = startup_reason(
-            "add-service", error)
+            "init-exec", init_detail)
+        result["errors"]["host_probe"] = (
+            "untested: init unreachable, whois runs through exec")
+        result["host_reason"] = "probe:untested-init-unreachable"
+        _capture_diag(client, machine_id, settings, result)
+        return machine_id, network_id
+    attached, attach_attempts, attach_detail = \
+        _attach_guest_service(
+            client, machine_id,
+            min(deadline, now() + settings["ready_timeout"]),
+            now=now, sleep=sleep)
+    result["guest_attach_attempts"] = attach_attempts
+    if not attached:
+        result["errors"]["guest_echo"] = \
+            f"add_service failed: {attach_detail}"
+        result["guest_reason"] = startup_reason(
+            "add-service", attach_detail)
     else:
         def echo_attempt():
             try:

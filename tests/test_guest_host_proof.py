@@ -290,6 +290,12 @@ class FakeClient:
                     ("machine.add_service", machine, service, config))
                 if outer.knobs.get("add_service_error"):
                     raise RuntimeError("guest service refused")
+                fails = outer.knobs.get("add_service_failures", 0)
+                if fails:
+                    outer.knobs["add_service_failures"] = fails - 1
+                    raise RuntimeError(
+                        "the machine's worker, or init in the "
+                        "machine, does not answer")
 
             def service(self, machine, service):
                 outer.calls.append(("machine.service", machine, service))
@@ -317,6 +323,15 @@ class FakeClient:
                                     timeout))
                 if outer.knobs.get("exec_error"):
                     raise RuntimeError("exec channel closed")
+                if command == ["/bin/true"]:
+                    fails = outer.knobs.get("init_exec_failures", 0)
+                    if fails:
+                        outer.knobs["init_exec_failures"] = fails - 1
+                        raise RuntimeError(
+                            "the machine's worker, or init in "
+                            "the machine, does not answer")
+                    return SimpleNamespace(code=0, text="",
+                                           errors=b"")
                 # The diag reader is a second, distinct exec: it
                 # gets the diag envelope, never the whois one.
                 if len(command) > 2 and \
@@ -349,7 +364,7 @@ class FakeClient:
                 outer.calls.append(("machine.get", machine))
                 if machine in outer.removed_ids and not outer.knobs.get("still_there"):
                     raise RuntimeError("missing")
-                return SimpleNamespace(id=machine)
+                return SimpleNamespace(id=machine, phase="running")
 
         class NetworkNS:
             def create(self, name=None):
@@ -417,7 +432,7 @@ class ClientVerifierTests(unittest.TestCase):
         # Bounded per attempt so a still-starting guest retries
         # inside the readiness window instead of hanging it.
         self.assertEqual(client.called("unary")[0][3], 15)
-        script = client.called("machine.exec")[0][2][2]
+        script = [c for c in client.called("machine.exec") if len(c[2])>2][0][2][2]
         self.assertIn("10.64.0.10", script)
         self.assertTrue(client.called("machine.stop"))
         self.assertTrue(client.called("machine.remove"))
@@ -450,7 +465,7 @@ class ClientVerifierTests(unittest.TestCase):
         self.assertEqual(code, 0, result)
         self.assertIs(result["host_listed"], True)
         self.assertIn("probing listed", result["host_address_drift"])
-        script = client.called("machine.exec")[0][2][2]
+        script = [c for c in client.called("machine.exec") if len(c[2])>2][0][2][2]
         self.assertIn("10.64.0.77", script)
 
     def test_list_error_still_reports_other_leg(self):
@@ -575,6 +590,67 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class GuestInitIntegrationTests(unittest.TestCase):
+    """30 Dec 2026 bedah: guest init unreachable was permanent
+    because phase=None counted as running and add_service was
+    single-shot into a not-yet-answering init."""
+
+    def test_transient_init_recovers_and_passes(self):
+        client = FakeClient(init_exec_failures=3,
+                            add_service_failures=2)
+        code, result = run_verifier(
+            client, env={"BRANCHBOX_PROOF_READY_TIMEOUT": "30"})
+        self.assertEqual(code, 0, result)
+        self.assertIs(result["init_exec"], True)
+        self.assertEqual(result["init_exec_streak"], 5)
+        self.assertGreater(result["init_exec_attempts"], 5)
+        self.assertEqual(result["guest_attach_attempts"], 3)
+        self.assertIs(result["guest_echo"], True)
+        self.assertIs(result["host_probe"], True)
+        self.assertIs(result["cleanup"], True)
+
+    def test_dead_init_fails_closed_without_attach(self):
+        client = FakeClient(init_exec_failures=999)
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIs(result["passed"], False)
+        self.assertIs(result["init_exec"], False)
+        self.assertEqual(client.called("machine.add_service"), [])
+        self.assertIn("untested", result["errors"]["host_probe"])
+        self.assertIs(result["cleanup"], True)
+
+    def test_missing_phase_is_not_running(self):
+        client = FakeClient()
+        orig_get = client.machine.get
+        def get(machine):
+            if machine in client.removed_ids:
+                return orig_get(machine)
+            return SimpleNamespace(id=machine)  # no phase at all
+        client.machine.get = get
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIn("timed-out:phase-unknown",
+                      result["guest_reason"])
+        self.assertIs(result["cleanup"], True)
+
+    def test_flapping_init_never_reaches_streak(self):
+        # fail every 3rd preflight exec: streak resets, no pass
+        client = FakeClient()
+        orig_exec = client.machine.exec
+        state = {"n": 0}
+        def exec_(machine, command, timeout=None):
+            if command == ["/bin/true"]:
+                state["n"] += 1
+                if state["n"] % 3 == 0:
+                    raise RuntimeError("init does not answer")
+            return orig_exec(machine, command, timeout=timeout)
+        client.machine.exec = exec_
+        code, result = run_verifier(client)
+        self.assertEqual(code, 1)
+        self.assertIs(result["init_exec"], False)
+        self.assertLess(result["init_exec_streak"], 5)
+
+
 class MachineCreateExactReasonTests(unittest.TestCase):
     def test_structured_virtaxerror_code_not_redacted_slug(self):
         import sys
@@ -625,7 +701,8 @@ class BoxdRegressionTests(unittest.TestCase):
         self.assertTrue(client.called("network.create"))
         self.assertEqual(client.called("network.remove"),
                          [("network.remove", "net-proof")])
-        exec_cmd = client.called("machine.exec")[0][2]
+        exec_cmd = [c for c in client.called("machine.exec")
+                    if len(c[2]) > 2][0][2]
         self.assertEqual(exec_cmd[0], "/usr/local/bin/python3")
 
     def test_create_failure_removes_network_no_leak(self):

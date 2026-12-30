@@ -1,7 +1,7 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (729 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   (733 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
    Layout + design rules: docs/TESTING.md.
 2. Prompt-injection defense beyond the fake + Drawerrr added
    value: docs/PROMPT_INJECTION.md opens with the real-machine

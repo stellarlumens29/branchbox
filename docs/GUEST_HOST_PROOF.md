@@ -1,6 +1,15 @@
 # Guest/host live-slot proof
 
 Status: proof package ready and unit-tested; live run pending.
+Guest-init integration (30 Dec bedah): phase=None/unknown no
+longer counts as running, the client proves init answers with
+exec /bin/true 5/5 consecutive BEFORE attaching the guest
+service, and add_service itself retries inside the readiness
+window (already-attached counts, echo must still prove exact
+reply). A dead init fails closed with host_probe labelled
+untested, never attached into. Unit-proven against the fake
+(transient init recovers and passes); live capture still
+pending -- do not claim guest/host live pass from this.
 Guest and host both report `serving` live (28 Dec, guest
 attempts=2, host attempts=59) but the host_probe leg has not
 passed. Probe v2 (29 Dec, this repo, awaiting live run) changes
