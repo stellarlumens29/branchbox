@@ -1246,7 +1246,7 @@ class VirtaxInstallBootstrapTests(unittest.TestCase):
             self.assertTrue(os.access(installed, os.X_OK))
             # Pinned to the cluster release, never latest: an
             # installer upgrade must not upgrade the cluster.
-            self.assertIn("/releases/0.1.25/", urls[0])
+            self.assertIn("/releases/0.1.27/", urls[0])
             self.assertNotIn("latest", urls[0])
 
     def test_bootstrap_sha_mismatch_fails_closed(self):

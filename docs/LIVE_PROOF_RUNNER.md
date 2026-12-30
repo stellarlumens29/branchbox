@@ -76,8 +76,9 @@ decision: live attach there still needs explicit
    refused -- only the pinned bootstrap (go-containerregistry
    v0.22.1 tarball, sha256-checked before extraction, only the
    `crane` member taken; virtax-install pinned to the proof
-   cluster's own release 0.1.21, never "latest", so an
-   installer upgrade cannot upgrade the cluster) may install
+   latest official release 0.1.27 (30 Dec 2026, rules
+   15; live legs not yet proven on it, upgrade path
+   0.1.25 -> 0.1.26 -> 0.1.27), never floating "latest") may install
    the binary. `BRANCHBOX_CRANE_BOOTSTRAP=0` /
    `BRANCHBOX_VIRTAX_INSTALL_BOOTSTRAP=0` opt out and fail
    closed.
@@ -163,7 +164,7 @@ decision: live attach there still needs explicit
    `at` addresses, whois address inside the overlay CIDR
    (moved to network+10 on a custom CIDR; the client probes
    the listed address), and `[release] version` pinned to
-   the proof release 0.1.21 — `latest`/absent would let
+   the pinned release 0.1.27 — `latest`/absent would let
    converge upgrade the cluster past the irreversible rules
    rise. Path: `BRANCHBOX_CLUSTER_TOML` /
    `--cluster-toml`, else the discovery order above. Then

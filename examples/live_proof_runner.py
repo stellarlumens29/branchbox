@@ -143,20 +143,23 @@ CRANE_SHA256 = {
 }
 CRANE_ARCH = {"x86_64": "x86_64", "amd64": "x86_64",
               "aarch64": "arm64", "arm64": "arm64"}
-# Pinned virtax-install bootstrap, same pattern as crane. The
-# proof cluster was upgraded to virtax 0.1.25 (cluster rules
-# 13, irreversible -- a 0.1.21 installer refuses with
-# rules-mismatch, measured 29 Dec 2026), so the installer is
-# pinned to the cluster's own release -- never "latest".
-# Digests from the release SHA256SUMS at
-# storage.googleapis.com/virtax-releases/releases/0.1.25/
-# (verified 29 Dec 2026). A fresh nested guest has no
-# virtax-install anywhere the runner looked, so the cluster
-# leg died not-found before converging the services.
-VIRTAX_INSTALL_VERSION = "0.1.25"
+# Pinned virtax-install bootstrap, same pattern as crane.
+# Pinned to the latest official virtax release 0.1.27
+# (30 Dec 2026, cluster rules 15, irreversible once raised;
+# release notes: upgrade from 0.1.26 with virtax-install up,
+# so a 0.1.25 proof cluster must go 0.1.25 -> 0.1.26 ->
+# 0.1.27, never skip, and the live legs are NOT yet proven
+# on 0.1.27). Never "latest" floating. Digests from the
+# release SHA256SUMS at
+# storage.googleapis.com/virtax-releases/releases/0.1.27/
+# (x86_64 binary downloaded and sha256-verified 30 Dec 2026;
+# aarch64 from the same SHA256SUMS). A fresh nested guest
+# has no virtax-install anywhere the runner looked, so the
+# cluster leg died not-found before converging services.
+VIRTAX_INSTALL_VERSION = "0.1.27"
 VIRTAX_INSTALL_SHA256 = {
-    "x86_64": "6f7b296535f7be5532ef36ec6c1cd4a7548fe6c234a964a369e7cb3bdd01fba4",
-    "aarch64": "14c78877655d8066c0d295160fa46dd88e6652077d90f935f4ddb457280ebd7d",
+    "x86_64": "8effa1890d49fe3a1490805761eccfdb0b20040fc9b2c67538a7976b8d211bdd",
+    "aarch64": "9c015de681dd0b80ff262bee30dec314dfa13db3aca1e496a3a1642defee1095",
 }
 VIRTAX_INSTALL_ARCH = {"x86_64": "x86_64", "amd64": "x86_64",
                        "aarch64": "aarch64", "arm64": "aarch64"}

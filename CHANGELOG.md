@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- virtax installer pin raised to latest official 0.1.27
+  (30 Dec 2026, rules 15): `VIRTAX_INSTALL_VERSION` +
+  sha256 pins from the release SHA256SUMS (x86_64 binary
+  downloaded and hash-verified). Honest scope: proof cluster
+  still on 0.1.25, live legs not yet proven on 0.1.27,
+  upgrade path 0.1.25 -> 0.1.26 -> 0.1.27 per release
+  notes; workflow defaults stay on the proven 0.1.16.
+
 - Drawerrr private-paraphrase hardening of the provenance guard:
   audited paraphrased attacks/legit requests against
   `branchbox.injection_guard`, closed the holes found (named/numeric/

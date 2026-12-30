@@ -47,6 +47,11 @@ claim to be the official virtax package):
   **0.1.25** on 28 Dec 2026 (DKMS host module built for the boxd
   kernel, service active, node alive after reboot); registry, image
   manifest, cluster-up and eBPF legs pass in the one-command runner.
+  Installer pin updated 30 Dec 2026 to the latest official virtax
+  **0.1.27** (rules 15, sha256-verified against the release
+  SHA256SUMS); the proof cluster itself is not yet upgraded and
+  live legs are not yet proven on 0.1.27 — upgrade path per
+  release notes is 0.1.25 -> 0.1.26 -> 0.1.27.
 - **Guest service reaches serving:** after slimming the proof image
   (224 MB → 40.8 MB), guest echo reports `stage=serving`
   (attempts=2) and Postgres guest init passes (`row=42`).
