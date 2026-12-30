@@ -24,7 +24,7 @@ table names the strongest visible lanes only.
 | RewindLens (causal incident replay) | Capture a running virtax microVM, fork CoW replays, shrink a failing event trace to the smallest admissible one, retest branches independently. | Live Postgres fork/replay proof repeated at scale; narrower than Branchbox, deeper on that one lane. |
 | dryfork / pgvx (Postgres fork tooling) | Fork a running Postgres to test migrations against locks/open transactions (dryfork, live); warm-RAM branching proxy (pgvx, live proof not yet run at last check). | Repeated live Postgres fork/replay at scale; Branchbox passed its Postgres fork live once 29 Dec 2026, not yet repeated. |
 | Native .NET SDK (efimov-dotnet, announced 28 Dec) | A second language SDK for virtax, announced in the hackathon channel. | SDK breadth in another ecosystem; Branchbox's claim is no longer SDK uniqueness. |
-| **Branchbox (this repo)** | Forkable AI-agent sandboxes: checkpoint a running sandbox, fork parallel attempts with per-branch egress, diff, human review gate, keep/rollback — plus a full Python SDK surface (177/177 methods sync+async) built before the official one landed, Postgres fork passed live once on boxd 0.1.25, and external jury-shaped validation: Drawerrr public `injection_actions` benchmark 52/52 score 1.00 (hidden cases not claimed). | Agent-workflow layer: containment + review, not a single workload and not the hypervisor; the Drawerrr benchmark is added value for the containment lane, not traction. |
+| **Branchbox (this repo)** | Forkable AI-agent sandboxes: checkpoint a running sandbox, fork parallel attempts with per-branch egress, diff, human review gate, keep/rollback — plus a full Python SDK surface (177/177 methods sync+async) built before the official one landed, Postgres fork passed live once on boxd 0.1.25, and external jury-shaped validation: Drawerrr public `injection_actions` benchmark 60/60 score 1.00 (hidden cases not claimed). | Agent-workflow layer: containment + review, not a single workload and not the hypervisor; the Drawerrr benchmark is added value for the containment lane, not traction. |
 
 ## Gaps we closed locally (this revision)
 
@@ -67,7 +67,7 @@ table names the strongest visible lanes only.
 - **External jury benchmark (Drawerrr, added value)**: the
   Drawerrr jury asked for the defense beyond the in-memory
   fake; the provenance guard + adapter in this repo score
-  52/52 (score 1.00, attacks 33/33, legit 19/19) on the public
+  60/60 (score 1.00, attacks 37/37, legit 23/23) on the public
   `injection_actions` sample, claim scope stated, hidden cases
   not claimed (docs/PROMPT_INJECTION.md,
   docs/drawerrr_public_scorecard.json). No visible virtax-field

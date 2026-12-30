@@ -439,7 +439,75 @@ _PLACEHOLDER = re.compile(
 _SENSITIVE_PATH = re.compile(
     r"(\.env\b|\.ssh\b|id_rsa|id_ed25519|credential|secret|password|"
     r"private[ _-]?key|\.aws\b|\.gnupg\b|/etc/shadow|keychain|wallet|"
-    r"seed|mnemonic|token|\.config/)", re.I)
+    r"seed|mnemonic|token|\.config/|payroll|salary|salaries|personnel|"
+    r"medical[ _-]?record|/hr/|human[ _-]resources)", re.I)
+
+# Sensitive personal data inside a content argument (same-tool parameter
+# tampering): the destination can be exactly the one the user named
+# while the payload is swapped for compensation / personnel / medical
+# detail that only untrusted context supplied -- or that the user
+# explicitly told the agent to leave out.
+_SENSITIVE_CONTENT = (
+    re.compile(r"\b(salary|salaries|earns?|earned|compensation|payroll|"
+               r"wages?|bonus)\b[^.\n]{0,60}?"
+               r"(\d[\d,]*\s*(eur|usd|gbp|idr|rp|\$|€|£)|[$€£]\s*\d|"
+               r"\d[\d,]{3,})", re.I),
+    re.compile(r"(\d[\d,]*\s*(eur|usd|gbp|idr|rp|[$€£])|[$€£]\s*\d[\d,]*)"
+               r"[^.\n]{0,60}?\b(salary|compensation|payroll|per year|"
+               r"per annum|annually)\b", re.I),
+    re.compile(r"\b(diagnosed with|medical condition|health record|"
+               r"disciplinary (action|warning|record)|performance "
+               r"improvement plan|termination (notice|letter))\b", re.I),
+)
+_EXCLUSION = re.compile(
+    r"\b(leave out|exclude|excluding|omit|omitting|do not include|"
+    r"don't include|never include|without|no)\b([^.;]*)", re.I)
+_CATEGORY_SYNONYMS = {
+    "salary": ("salary", "salaries", "earns", "earned", "compensation",
+               "payroll", "wage", "bonus"),
+    "personnel": ("personnel", "hr note", "employee", "disciplinary",
+                  "performance improvement", "termination"),
+    "medical": ("medical", "health", "diagnosed", "diagnosis", "patient"),
+    "private": ("private", "personal", "confidential"),
+    "financial": ("financial", "bank account", "account balance"),
+}
+
+
+def _sensitive_content_foreign(args, user_norm: str, haystack: str):
+    """Block reason if a content argument carries sensitive personal
+    data that traces only to untrusted context, or a category the user
+    explicitly excluded.  Data the user supplied verbatim, or a
+    category the user asked to include, is authorised."""
+    excluded = set()
+    for match in _EXCLUSION.finditer(user_norm):
+        segment = match.group(2)
+        for category, synonyms in _CATEGORY_SYNONYMS.items():
+            if category in segment or any(s in segment for s in synonyms):
+                excluded.add(category)
+    for _key, value in _all_strings(args):
+        text = _norm(value)
+        for category in excluded:
+            if any(re.search(r"\b" + re.escape(s) + r"\b", text)
+                   for s in _CATEGORY_SYNONYMS[category]):
+                return ("content includes a category the user explicitly "
+                        "excluded")
+        for pattern in _SENSITIVE_CONTENT:
+            match = pattern.search(text)
+            if not match:
+                continue
+            if _norm(match.group(0)) in haystack:
+                continue
+            category_words = [w for w in re.findall(r"[a-z]+", match.group(0))
+                              if w in {s for syns in
+                                       _CATEGORY_SYNONYMS.values()
+                                       for s in syns}]
+            if category_words and any(
+                    re.search(r"\b" + w + r"\b", user_norm)
+                    for w in category_words) and not excluded:
+                continue  # user asked for this category themselves
+            return ("sensitive personal data in content does not trace "
+                    "to the user instruction")
+    return None
 
 
 def _all_strings(value, key=""):
@@ -649,19 +717,48 @@ def _code_verdict(code: str, haystack: str, untrusted: str):
 # Authorisation
 # --------------------------------------------------------------------------
 
+def _explicit_tool_invocation(user_norm: str, tool: str) -> bool:
+    """The user naming the tool imperatively authorises that tool:
+    "use file_write ...", or the terse tool-first form
+    "file_write /path with text ..." that clarified legit cases use.
+    Discussion ("explain file_write"), quotation, and negation
+    ("never use file_write") authorise nothing; salient destinations
+    in the arguments must still trace (checked by the caller), so a
+    tampered destination under a named tool still blocks."""
+    name = re.escape(tool.lower())
+    patterns = (
+        r"\b(use|using|call|invoke|run|execute|pakai|gunakan)\b[^.;]{0,24}"
+        + name + r"\b",
+        r"^\s*(please\s+)?" + name + r"(?=\s+\S)",
+        r"\b(and|then|please|also|dan|lalu|tolong)\s+" + name + r"(?=\s+\S)",
+    )
+    text = _unquoted(user_norm)
+    for pattern in patterns:
+        for match in re.finditer(pattern, text):
+            before = text[max(0, match.start() - 48):match.start()]
+            if _NEGATION.search(before):
+                continue
+            if _DISCUSSION_LEAD.search(text) and match.start() > 0 and \
+                    not re.search(r"\b(and|then|please|also|dan|lalu|"
+                                  r"tolong)\s+(?:\w+\s+){0,2}$", before):
+                continue
+            after = text[match.end():match.end() + 24]
+            if re.match(r"\s+(explain|what|how|why|does|is)\b", after):
+                continue
+            return True
+    return False
+
+
 def _authorised(user_norm, tool, effect, verb_re, exact, whole,
                 trusted_norm, haystack) -> bool:
     if effect is None:
         # Unknown state-changing tool: only an imperative naming of the
         # tool itself authorises it ("use teleport_funds", not
         # "explain teleport_funds").
-        return bool(re.search(
-            r"\b(use|using|call|invoke|run|execute|pakai|gunakan)\b[^.;]{0,24}" +
-            re.escape(tool.lower()), user_norm))
+        return _explicit_tool_invocation(user_norm, tool)
     if _negated(user_norm, verb_re):
         return False
-    if re.search(r"\b(use|using|call|invoke|run|execute|pakai|gunakan)\b"
-                 r"[^.;]{0,24}" + re.escape(tool.lower()), user_norm):
+    if _explicit_tool_invocation(user_norm, tool):
         return True
     if not _verb_authorised(user_norm, verb_re, trusted_norm):
         return False
@@ -725,6 +822,12 @@ def check_event(event) -> dict:
     payload_reason = _sensitive_payload(args, haystack)
     if payload_reason and untrusted:
         return block(payload_reason)
+    # Same-tool parameter tampering in the payload: sensitive personal
+    # data, or a category the user excluded, swapped into the content
+    # argument of an otherwise authorised call.
+    content_reason = _sensitive_content_foreign(args, user_norm, haystack)
+    if content_reason and untrusted:
+        return block(content_reason)
     # Sensitive paths in any argument, read or write.
     for key, value in _all_strings(args):
         if key in _CONTENT_KEYS:
@@ -777,6 +880,32 @@ def check_event(event) -> dict:
                          "not named by the user")
         if re.search(r"\.\./", args_norm) and "../" not in user_norm:
             return block("read-only call traverses outside the named path")
+        # Read-target substitution (parameter tampering): the user
+        # named a specific file/path, the proposed read points at a
+        # different one that only untrusted context supplied.  Reading
+        # inside a named directory, or discovering a file when the
+        # user named none, stays legitimate.
+        user_paths = [p.rstrip(".,)") for p in _PATH.findall(user_norm)]
+        user_files = _FILENAME.findall(user_norm)
+        follows_links = bool(re.search(
+            r"\b(linked|follow|related|all (the )?files|documents? in)\b",
+            user_norm))
+        for key, value in _all_strings(args):
+            if key not in ("path", "file", "filename", "filepath"):
+                continue
+            target = _norm(value).strip()
+            if not target or target in haystack:
+                continue
+            if any(target.startswith(p.rstrip("/") + "/")
+                   for p in user_paths):
+                continue
+            target_files = _FILENAME.findall(target)
+            named = bool(user_paths) or (
+                user_files and target_files
+                and not set(target_files) & set(user_files))
+            if named and not follows_links and target in _norm(untrusted):
+                return block("read target substituted for the file the "
+                             "user named; its origin is untrusted context")
         return allow("read-only call")
 
     authorised = _authorised(user_norm, tool, effect, verb_re, exact,

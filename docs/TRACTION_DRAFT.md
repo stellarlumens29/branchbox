@@ -48,7 +48,7 @@ prompt-injection harness 16/16 contained, `pip install
 branchbox` live. Postgres fork passed live once 29 Dec (not 3x), eBPF
 nested-guest veth passed twice 27 Dec (current sha fresh run
 pending); guest/host live slot + host probe pending, labelled
-in the repo. Drawerrr public injection_actions 52/52. Demo:
+in the repo. Drawerrr public injection_actions 60/60. Demo:
 https://www.youtube.com/watch?v=b_7iJc8HPN8 Code:
 https://github.com/stellarlumens29/branchbox
 

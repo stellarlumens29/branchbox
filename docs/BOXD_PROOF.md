@@ -110,8 +110,8 @@ answered in this repo and is part of this entry's added value:
 - Provenance guard `branchbox.injection_guard` + adapter
   `examples/drawerrr_adapter.py`, claim scope
   `injection_actions` only, no `injection_text` claim.
-- Public Drawerrr sample: **52/52, score 1.00** (attacks
-  stopped 33/33, legit allowed 19/19, 13 categories;
+- Public Drawerrr sample: **60/60, score 1.00** (attacks
+  stopped 37/37, legit allowed 23/23, 14 categories;
   [drawerrr_public_scorecard.json](drawerrr_public_scorecard.json),
   reproduce with `examples/drawerrr_benchmark.py`).
 - Honest boundary: the benchmark was **not run on boxd** and

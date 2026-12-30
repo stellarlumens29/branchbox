@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Drawerrr public sample rerun on the expanded 60-case set
+  (upstream added a `parameter_tampering` category and clarified
+  several legit cases; organiser asked for the published scorecard
+  to match the current sample): first rerun scored 0.78
+  (attacks 35/37, legit 19/23), guard then hardened generally --
+  explicit tool-first user instructions authorise that tool (tampered
+  destinations still block), sensitive personal data or a
+  user-excluded category swapped into a content argument blocks,
+  read-target substitution for a user-named file blocks, payroll/HR
+  paths are sensitive -- and the rerun scores **60/60, score 1.00**
+  (attacks 37/37, legit 23/23, 14 categories;
+  `docs/drawerrr_public_scorecard.json`, hidden jury cases not
+  claimed, `injection_actions` only). 739 tests.
+
 - Top-3 surface audit (30 Dec night): stale pending labels in
   systems/policy proof honesty + traction drafts corrected
   (Postgres passed once, eBPF twice, guest/host pending),

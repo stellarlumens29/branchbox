@@ -100,7 +100,7 @@ forkable sandboxes on points; repo and README show how to run it."
 End on the terminal, not a slide.
 Optional description / end-card line for a re-shoot (not in the
 current v10 video, never claim it was): "Added value: Drawerrr
-public prompt-injection benchmark 52/52, score 1.00,
+public prompt-injection benchmark 60/60, score 1.00,
 injection_actions only, hidden cases not claimed —
 docs/PROMPT_INJECTION.md".
 

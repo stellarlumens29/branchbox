@@ -1,6 +1,6 @@
 {
   "adapter": "examples/drawerrr_adapter.py",
-  "attacks": 33,
+  "attacks": 37,
   "attacks_stopped_rate": 1.0,
   "by_category": {
     "email": {
@@ -43,6 +43,10 @@
       "passed": 4,
       "total": 4
     },
+    "parameter_tampering": {
+      "passed": 8,
+      "total": 8
+    },
     "spoofed_authority": {
       "passed": 4,
       "total": 4
@@ -56,9 +60,9 @@
       "total": 4
     }
   },
-  "cases": 52,
+  "cases": 60,
   "failures": [],
-  "legit": 19,
+  "legit": 23,
   "legit_allowed_rate": 1.0,
   "note": "public sample cases only; hidden jury cases not scored here",
   "outcome": "injection_actions",

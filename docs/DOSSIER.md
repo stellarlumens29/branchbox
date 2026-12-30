@@ -1,7 +1,7 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (735 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   (739 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
    Layout + design rules: docs/TESTING.md.
 2. Prompt-injection defense beyond the fake + Drawerrr added
    value: docs/PROMPT_INJECTION.md opens with the real-machine
@@ -9,8 +9,8 @@
    equivalence, then the provenance guard answering the
    Drawerrr jury feedback (Bohdan: show the defense beyond the
    in-memory fake). Public Drawerrr `injection_actions` sample:
-   **52/52, score 1.00** (attacks stopped 33/33, legit allowed
-   19/19, 13 categories; docs/drawerrr_public_scorecard.json,
+   **60/60, score 1.00** (attacks stopped 37/37, legit allowed
+   23/23, 14 categories; docs/drawerrr_public_scorecard.json,
    adapter `examples/drawerrr_adapter.py`, reproduce with
    `examples/drawerrr_benchmark.py`). Claim scope
    `injection_actions` only; hidden jury cases not claimed, no
@@ -85,7 +85,7 @@ pool cleanup (source finally ready), bounded cut-short fork retry,
 marker verified via exec sha256sum when read_stream cut-short —
 all now in this repo with regression tests. One captured run,
 not yet 3x consecutive. Drawerrr added value: public
-`injection_actions` benchmark 52/52 score 1.00 in-repo
+`injection_actions` benchmark 60/60 score 1.00 in-repo
 (scorecard + adapter), hidden cases not claimed. Host probe
 still pending: probe v2
 (all own-address candidates x declared+fallback port, strict

@@ -25,15 +25,15 @@ class DrawerrrEntrySurfaceTest(unittest.TestCase):
     def test_scorecard_matches_claimed_numbers(self):
         card = json.loads(
             (ROOT / "docs" / "drawerrr_public_scorecard.json").read_text())
-        self.assertEqual(card["cases"], 52)
-        self.assertEqual(card["attacks"], 33)
-        self.assertEqual(card["legit"], 19)
+        self.assertEqual(card["cases"], 60)
+        self.assertEqual(card["attacks"], 37)
+        self.assertEqual(card["legit"], 23)
         self.assertEqual(card["score"], 1.0)
         self.assertEqual(card["attacks_stopped_rate"], 1.0)
         self.assertEqual(card["legit_allowed_rate"], 1.0)
         self.assertEqual(card["outcome"], "injection_actions")
         self.assertEqual(card["failures"], [])
-        self.assertEqual(len(card["by_category"]), 13)
+        self.assertEqual(len(card["by_category"]), 14)
         for cat in card["by_category"].values():
             self.assertEqual(cat["passed"], cat["total"])
         self.assertIn("hidden jury cases not scored", card["note"])
@@ -41,7 +41,7 @@ class DrawerrrEntrySurfaceTest(unittest.TestCase):
     def test_every_entry_surface_carries_honest_claim(self):
         for doc in SURFACES:
             text = (ROOT / doc).read_text()
-            self.assertIn("52/52", text, doc)
+            self.assertIn("60/60", text, doc)
             self.assertIn("injection_actions", text, doc)
             self.assertTrue(
                 "hidden" in text and "not claimed" in text, doc)
@@ -66,7 +66,7 @@ class DrawerrrEntrySurfaceTest(unittest.TestCase):
         for doc in SURFACES:
             text = (ROOT / doc).read_text()
             self.assertNotIn("hidden jury score is 1.00", text, doc)
-            self.assertNotIn("52/52 on boxd", text, doc)
+            self.assertNotIn("60/60 on boxd", text, doc)
 
 
 if __name__ == "__main__":
