@@ -40,7 +40,7 @@ def main() -> int:
         "unclosed_virtax_rejected": unclosed_rejected,
         "explain": policy.explain(),
         "honesty": "compiled artefacts proven equivalent offline; "
-                   "live eBPF host loading + Postgres fork pending",
+                   "live eBPF nested-guest passed twice 27 Dec (current sha fresh run pending) + Postgres fork passed once 29 Dec (not 3x)",
     }, sort_keys=True))
     return 0 if passed else 1
 

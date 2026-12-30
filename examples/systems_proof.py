@@ -24,7 +24,7 @@ def main() -> int:
               "postgres": pg, "ebpf": ebpf,
               "ebpf_loader_plan": ebpf_loader_plan("eth0"),
               "systems": systems_proof(),
-              "honesty": "local proof only; live PG fork, eBPF host loading, guest/host slot pending"}
+              "honesty": "local proof only; live PG fork passed once 29 Dec (not 3x), eBPF nested-guest veth passed twice 27 Dec (current sha needs fresh run), guest/host slot pending"}
     print("SYSTEMS-PROOF " + json.dumps(result, sort_keys=True))
     return 0 if result["passed"] else 1
 

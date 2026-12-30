@@ -6,6 +6,13 @@ labelled as a gap, not dressed up.
 
 ## The field (visible entries, late Dec 2026)
 
+Census note (30 Dec 2026 night WIB): GitHub search
+`virtax created>2026-12-21` returns 158 public repos (126 on
+29 Dec morning, 156 earlier 30 Dec) — the field is denser
+than this table; not all are confirmed official entries and
+competitor README claims were not independently rerun. This
+table names the strongest visible lanes only.
+
 | Entry | What it proves | Where it is deeper than Branchbox |
 |---|---|---|
 | vxpg (branchable, scale-to-zero PostgreSQL) | A real product shape on virtax points: branch a database, hibernate it to zero, pin points for warm starts. Claimed end-to-end. | Product focus: one workload, done end to end, with the pin/hibernate primitives used as the core loop. |

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Top-3 surface audit (30 Dec night): stale pending labels in
+  systems/policy proof honesty + traction drafts corrected
+  (Postgres passed once, eBPF twice, guest/host pending),
+  dossier 30 Dec update (0.1.27 staged integration, blueprint
+  diag go=false, census 158, Lounge traction unclaimed),
+  positioning census note; 728 tests.
+
 - Staged virtax upgrade guard: explicit older [release] pins
   render only the next step (0.1.25 -> 0.1.26 -> 0.1.27),
   never a skip to 0.1.27; duplicate/integration audit in

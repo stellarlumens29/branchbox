@@ -27,10 +27,11 @@ pip install branchbox
 
 demo and code in the replies
 
-Honesty check before posting: guest/host live slot, live
-Postgres fork, and eBPF host loading are proof packages with
-live runs pending — do not add them to the post as proven until
-their short result lines exit 0. Reply 1: demo
+Honesty check before posting: Postgres fork passed live once
+29 Dec 2026 (not 3x consecutive) and eBPF nested-guest veth
+passed twice 27 Dec (current source sha needs a fresh run);
+guest/host live slot + host probe remain pending — never post
+those as proven until their short result lines exit 0. Reply 1: demo
 https://www.youtube.com/watch?v=b_7iJc8HPN8 Reply 2: repo
 https://github.com/stellarlumens29/branchbox and PyPI
 https://pypi.org/project/branchbox/
@@ -44,10 +45,10 @@ attestation layer. Measured so far: 177/177 Python SDK methods
 (sync + async), egress positive control on a real cluster
 (0.1.19, re-verified 0.1.21), checkpoint mean 0.112s,
 prompt-injection harness 16/16 contained, `pip install
-branchbox` live. Guest/host live slot, live Postgres fork, and
-eBPF host loading each have a fail-closed proof package ready
-(short result line, cleanup as a leg); live runs are pending
-and labelled as such in the repo. Demo:
+branchbox` live. Postgres fork passed live once 29 Dec (not 3x), eBPF
+nested-guest veth passed twice 27 Dec (current sha fresh run
+pending); guest/host live slot + host probe pending, labelled
+in the repo. Drawerrr public injection_actions 52/52. Demo:
 https://www.youtube.com/watch?v=b_7iJc8HPN8 Code:
 https://github.com/stellarlumens29/branchbox
 
@@ -64,9 +65,9 @@ Branchbox — forkable AI sandboxes on virtax points.
 - Systems lanes: warm-pool autoscaler, hitless ingress drain +
   canary rollback, Postgres branch plan + fail-closed evidence,
   eBPF default-deny TC compiler + static verifier.
-- Live proof packages (pending live runs, labelled):
-  guest/host service slots with in-band classified startup
-  diagnosis, Postgres point fork, eBPF host loading.
+- Live proof: Postgres fork passed once 29 Dec (not 3x),
+  eBPF nested-guest veth passed twice 27 Dec (current sha
+  fresh run pending); guest/host slot + host probe pending.
 - Install: `pip install branchbox`. Demo:
   https://www.youtube.com/watch?v=b_7iJc8HPN8
 

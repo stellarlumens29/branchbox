@@ -1,7 +1,7 @@
 # Judge dossier — Branchbox (5-minute verify)
 
 1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (725 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
+   (728 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
    Layout + design rules: docs/TESTING.md.
 2. Prompt-injection defense beyond the fake + Drawerrr added
    value: docs/PROMPT_INJECTION.md opens with the real-machine
@@ -60,6 +60,18 @@
     exactly the canonical allow set; tampered port and unclosed
     rules rejected; tests/test_policy_equivalence.py).
 11. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
+    (v10; a live-capture v12 harness exists locally, 0 live legs
+    captured yet, so v10 stays canonical — no recreation is
+    dressed as live proof).
+12. Latest-virtax integration + blueprint diagnostic:
+    docs/VIRTAX_LATEST_INTEGRATION.md (installer pin 0.1.27
+    sha256-verified, staged upgrade guard
+    0.1.25 -> 0.1.26 -> 0.1.27, proof cluster still 0.1.25,
+    live legs not yet proven on 0.1.27) and
+    `python3 examples/claude_blueprint_diag.py` — distinguishing
+    order versions -> exec true 5/5 -> whois untested-if-init-
+    down -> Postgres alone ended-code -> eBPF privilege;
+    current snapshot go=false upgrade=held, labelled.
 
 28 Dec live update: cluster on virtax 0.1.25, eBPF leg passed again
 in live-proof runs, proof image slimmed 224 MB to 40.8 MB, guest echo
@@ -78,6 +90,17 @@ not yet 3x consecutive. Drawerrr added value: public
 still pending: probe v2
 (all own-address candidates x declared+fallback port, strict
 binding, fallback labelled) awaits its live run.
+
+30 Dec update: virtax latest official 0.1.27 pinned
+(sha256-verified), staged-upgrade guard so an explicit older
+pin renders only the next step, blueprint diagnostic harness
+in-repo, field census 158 public virtax repos created since
+21 Dec (GitHub search, 30 Dec night WIB; not all are official
+entries, competitor claims not rerun), AI Lounge launch +
+beta request sent to 18 builders (no verified external
+tester/star response yet — traction not claimed from sent).
+Live strict score stays 70/100 gate_90=false
+(docs/LIVE_EVIDENCE.md).
 
 Honest gaps: guest/host runtimes not yet proven in live service
 slots (unix-socket round-trip proven, live slot not yet); bug-hunt
