@@ -1723,6 +1723,9 @@ def run_leg(name: str, argv, prefix: str, cfg: Config,
         # cluster.toml/env, so it does not count as verified.
         ok = code == 0 and "manifest=ok" in line and bool(
             re.search(r"\bdigest=sha256:[0-9a-f]{64}\b", line))
+    elif prefix == "LIVE-REPEAT-RESULT":
+        ok = code == 0 and "gate_3x=true" in line \
+            and "cleanup=true" in line
     elif prefix == "CLUSTER-RESULT":
         ok = code == 0
         # exit=4 alone hid the cause for a whole live run:
@@ -2016,7 +2019,9 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         # Postgres overall deadline must land before the
         # runner's 900s leg kill, or cleanup eats the margin
         # and the leg dies with no short line at all.
-        leg_env.setdefault("BRANCHBOX_PG_TIMEOUT", "780")
+        # Repeat leg runs Postgres 3x inside the 900s leg
+        # budget: per-run deadline must fit three runs.
+        leg_env.setdefault("BRANCHBOX_PG_TIMEOUT", "260")
         leg_env["BRANCHBOX_EBPF_QUIET"] = "1"
         legs = [
             ("guest-host",
@@ -2024,10 +2029,14 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
               str(ROOT / "examples" / "guest_host_live_slot.py"),
               "client"],
              "BRANCHBOX-PROOF-RESULT", 600),
+            # 3x consecutive, never single dressed as gate:
+            # repeat wrapper aggregates LIVE-REPEAT-RESULT.
             ("postgres-fork",
              [sys.executable,
-              str(ROOT / "examples" / "postgres_fork_live.py")],
-             "POSTGRES-FORK-RESULT", 900),
+              str(ROOT / "examples" /
+                  "postgres_fork_repeat.py"),
+              "--runs", "3"],
+             "LIVE-REPEAT-RESULT", 900),
         ]
         ebpf_argv = [sys.executable,
                      str(ROOT / "examples" /

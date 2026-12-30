@@ -802,11 +802,14 @@ class RunAllTests(unittest.TestCase):
                        "GUEST-HOST-PROOF {\"long\": true}\n")
                 return subprocess.CompletedProcess(
                     argv, 0 if passed else 1, out, "")
-            if "postgres_fork_live" in joined:
+            if "postgres_fork_repeat" in joined:
+                assert "--runs" in argv and "3" in argv
                 return subprocess.CompletedProcess(
                     argv, 0,
                     "POSTGRES-FORK-RESULT passed=true "
-                    "failed=none cleanup=true\n", "")
+                    "failed=none cleanup=true\n"
+                    "LIVE-REPEAT-RESULT runs=3 passed=3 "
+                    "cleanup=true gate_3x=true\n", "")
             if "ebpf_host_load_proof" in joined:
                 dry = "--dry-run" in argv
                 return subprocess.CompletedProcess(
@@ -855,7 +858,7 @@ class RunAllTests(unittest.TestCase):
             self.assertEqual(prefixes, [
                 "REGISTRY-RESULT", "PROOF-IMAGE-RESULT",
                 "CLUSTER-RESULT", "BRANCHBOX-PROOF-RESULT",
-                "POSTGRES-FORK-RESULT", "EBPF-LOAD-RESULT",
+                "LIVE-REPEAT-RESULT", "EBPF-LOAD-RESULT",
                 "LIVE-PROOF-RESULT"])
             joined = "\n".join(lines)
             self.assertNotIn("long", joined)
@@ -1888,3 +1891,29 @@ class MirrorLegImagesTest(unittest.TestCase):
             "10.35.155.53:5055/python:3.12-slim"])
         self.assertFalse(
             runner_mod.mirror_leg_images(cfg, None, runner))
+
+
+class PostgresRepeatGateTests(unittest.TestCase):
+    def _leg(self, out, code=0):
+        import tempfile as _tf
+        with _tf.TemporaryDirectory(
+                dir=pathlib.Path.home()) as tmp:
+            cfg = runner_mod.Config(registry="10.0.2.15:5000")
+            cfg.state = pathlib.Path(tmp)
+            (cfg.state / "logs").mkdir(parents=True)
+            return runner_mod.run_leg(
+                "postgres-fork", ["x"], "LIVE-REPEAT-RESULT",
+                cfg, runner=lambda *a, **k:
+                subprocess.CompletedProcess(a[0], code, out, ""))
+
+    def test_gate_3x_true_passes(self):
+        line, code, ok = self._leg(
+            "LIVE-REPEAT-RESULT runs=3 passed=3 "
+            "cleanup=true gate_3x=true\n")
+        self.assertTrue(ok, line)
+
+    def test_two_of_three_never_passes(self):
+        line, code, ok = self._leg(
+            "LIVE-REPEAT-RESULT runs=3 passed=2 "
+            "cleanup=true gate_3x=false\n", code=1)
+        self.assertFalse(ok, line)
