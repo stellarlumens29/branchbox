@@ -33,6 +33,12 @@ class BlueprintDiagTests(unittest.TestCase):
     def test_full_pass_go_staged_upgrade(self):
         lines, go = d.diagnose(PASS_EV)
         self.assertTrue(go); self.assertIn("upgrade=staged-after-pass", lines[-1])
+        self.assertIn("blueprint_passed=true", lines[-1])
+    def test_fail_alias_blueprint_passed_false(self):
+        lines, go = d.diagnose({"node_versions": ["0.1.25"],
+                                "exec_true": [False] * 5})
+        self.assertFalse(go)
+        self.assertIn("go=false blueprint_passed=false", lines[-1])
 
 if __name__ == "__main__":
     unittest.main()

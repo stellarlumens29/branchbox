@@ -89,7 +89,8 @@ def diagnose(evidence):
     v_verdict, v_detail = classify_versions(ev.get("node_versions"))
     lines.append(f"BLUEPRINT-DIAG step=versions verdict={v_verdict} {v_detail}")
     if v_verdict == "stop":
-        lines.append("BLUEPRINT-DIAG go=false reason=resolve-versions-first")
+        lines.append("BLUEPRINT-DIAG go=false blueprint_passed=false "
+                     "reason=resolve-versions-first")
         return lines, False
     e_verdict, e_detail = classify_exec(ev.get("exec_true"))
     lines.append(f"BLUEPRINT-DIAG step=exec_true_5x verdict={e_verdict} {e_detail}")
@@ -100,7 +101,10 @@ def diagnose(evidence):
     b_verdict, b_detail = classify_ebpf(ev.get("ebpf"))
     lines.append(f"BLUEPRINT-DIAG step=ebpf_root_veth verdict={b_verdict} {b_detail}")
     go = all(v == "pass" for v in (e_verdict, w_verdict, p_verdict, b_verdict))
+    # blueprint_passed aliases go= so the gate is never misread
+    # as the Go language; go= kept for existing parsers.
     lines.append(f"BLUEPRINT-DIAG go={str(go).lower()} "
+                 f"blueprint_passed={str(go).lower()} "
                  f"upgrade={'staged-after-pass' if go else 'held'}")
     return lines, go
 
