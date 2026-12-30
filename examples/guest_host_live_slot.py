@@ -444,7 +444,8 @@ def proof_settings(env=None) -> dict:
         # Probe machine stdlib only: must NOT boot local-registry
         # proof image (machine-create/phase-stopped chain); proof
         # image belongs to declared services in cluster.toml.
-        "probe_image": "docker.io/library/python:3.12-slim",
+        "probe_image": env.get("BRANCHBOX_PROBE_IMAGE")
+        or "docker.io/library/python:3.12-slim",
         "overall_timeout": seconds("BRANCHBOX_PROOF_TIMEOUT", 420),
         "rpc_timeout": seconds("BRANCHBOX_PROOF_RPC_TIMEOUT", 30),
         "ready_timeout": seconds("BRANCHBOX_PROOF_READY_TIMEOUT", 120),
@@ -1198,6 +1199,7 @@ def _wait_machine_running(client, machine_id, deadline, *,
     machine id on failure, so a stopped boot could neither be
     log-diagnosed nor cleaned up and the reason collapsed to a
     redacted slug. Returns (ok, detail-token)."""
+    stopped_since = None
     while True:
         try:
             got = client.machine.get(machine_id)
@@ -1208,6 +1210,19 @@ def _wait_machine_running(client, machine_id, deadline, *,
             return True, "running"
         if phase in ("stopped", "failed"):
             ended = getattr(got, "ended", None) or {}
+            # virtax 0.1.25 reports phase=stopped transiently
+            # during boot with no ended code, then running
+            # (measured 29 Dec 2026: diag machine stopped at
+            # poll 0, running minutes later). Only an ended
+            # code, or stopped persisting past the grace
+            # window, is terminal.
+            if not ended:
+                if stopped_since is None:
+                    stopped_since = now()
+                if now() - stopped_since < 60.0 \
+                        and now() < deadline:
+                    sleep(min(2.0, max(0.0, deadline - now())))
+                    continue
             detail = f"phase-{phase}"
             if isinstance(ended, dict) and ended:
                 key = next(iter(ended))

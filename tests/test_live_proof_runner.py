@@ -1246,7 +1246,7 @@ class VirtaxInstallBootstrapTests(unittest.TestCase):
             self.assertTrue(os.access(installed, os.X_OK))
             # Pinned to the cluster release, never latest: an
             # installer upgrade must not upgrade the cluster.
-            self.assertIn("/releases/0.1.21/", urls[0])
+            self.assertIn("/releases/0.1.25/", urls[0])
             self.assertNotIn("latest", urls[0])
 
     def test_bootstrap_sha_mismatch_fails_closed(self):
@@ -1838,3 +1838,31 @@ class FiveDoorsTests(unittest.TestCase):
                              run.stdout + run.stderr)
             self.assertIn("--noproxy registry.example.com -k",
                           log.read_text())
+
+
+class MirrorLegImagesTest(unittest.TestCase):
+    def test_mirror_copies_pg_and_python_to_local_registry(self):
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(argv)
+            # manifest probe misses, copy succeeds
+            return subprocess.CompletedProcess(
+                argv, 1 if argv[1] == "manifest" else 0)
+
+        cfg = runner_mod.Config(registry="10.35.155.53:5055")
+        orig = runner_mod.ensure_registry_credential
+        runner_mod.ensure_registry_credential = \
+            lambda cfg, env: True
+        try:
+            self.assertTrue(runner_mod.mirror_leg_images(
+                cfg, "crane", runner,
+                {"VIRTAX_API": "x", "VIRTAX_API_KEY": "y"}))
+        finally:
+            runner_mod.ensure_registry_credential = orig
+        dsts = [c[3] for c in calls if c[1] == "copy"]
+        self.assertEqual(dsts, [
+            "10.35.155.53:5055/postgres:17-alpine",
+            "10.35.155.53:5055/python:3.12-slim"])
+        self.assertFalse(
+            runner_mod.mirror_leg_images(cfg, None, runner))

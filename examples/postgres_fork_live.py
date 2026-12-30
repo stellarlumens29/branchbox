@@ -297,11 +297,21 @@ def _boot_log_reasons(box, machine):
 def _wait_ready(box, machine, deadline, now, sleep):
     attempts = 0
     last = ""
+    stopped_since = None
     while True:
         attempts += 1
         # Phase check every attempt incl. first: wait=False create
         # may already be stopped; exec against it blocks 30s.
         phase, code = _machine_phase(box, machine)
+        if phase in ("stopped", "failed") and code is None:
+            # Transient boot phase on virtax 0.1.25: stopped
+            # with no ended code can still become running
+            # (measured 29 Dec 2026). Grace 60s before terminal.
+            if stopped_since is None:
+                stopped_since = now()
+            if now() - stopped_since < 60.0 and now() < deadline:
+                sleep(min(2.0, max(0.0, deadline - now())))
+                continue
         if phase in ("stopped", "failed"):
             reasons = _boot_log_reasons(box, machine)
             suffix = (" boot=" + ",".join(reasons) if reasons else "")

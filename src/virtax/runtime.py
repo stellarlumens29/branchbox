@@ -359,6 +359,12 @@ def host_service_runtime(*, args=None,
         if len(raw) > (1 << 20):
             raise ValueError("config too large")
         config = json.loads(raw)
+        if config is None:
+            # virtax 0.1.25 writes JSON null when cluster.toml
+            # declares no service config (measured 29 Dec 2026:
+            # config.json is 4 bytes "null"); that is an empty
+            # config, not an unreadable one.
+            config = {}
         if not isinstance(config, dict):
             raise ValueError("config must be a JSON object")
     except (OSError, ValueError, RecursionError) as error:

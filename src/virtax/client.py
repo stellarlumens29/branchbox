@@ -53,7 +53,7 @@ def _exec_spec(command, cwd=None, env=None, user=None, timeout=None,
     and pass every other field to the wire unchecked)."""
     spec: dict = {"command": _str_list(
         command, "command", max_items=1024, max_len=131072,
-        allow_empty=False)}
+        allow_empty=False, allow_newlines=True)}
     if cwd is not None:
         spec["cwd"] = _bounded_str(cwd, "cwd", max_len=4096)
     if env is not None:

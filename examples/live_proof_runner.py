@@ -144,18 +144,19 @@ CRANE_SHA256 = {
 CRANE_ARCH = {"x86_64": "x86_64", "amd64": "x86_64",
               "aarch64": "arm64", "arm64": "arm64"}
 # Pinned virtax-install bootstrap, same pattern as crane. The
-# proof cluster runs virtax 0.1.21 and must NOT be upgraded
-# casually (0.1.22 raises cluster rules irreversibly), so the
-# installer is pinned to the cluster's own release -- never
-# "latest". Digests from the release SHA256SUMS at
-# storage.googleapis.com/virtax-releases/releases/0.1.21/
-# (verified 27 Dec 2026). A fresh nested guest has no
+# proof cluster was upgraded to virtax 0.1.25 (cluster rules
+# 13, irreversible -- a 0.1.21 installer refuses with
+# rules-mismatch, measured 29 Dec 2026), so the installer is
+# pinned to the cluster's own release -- never "latest".
+# Digests from the release SHA256SUMS at
+# storage.googleapis.com/virtax-releases/releases/0.1.25/
+# (verified 29 Dec 2026). A fresh nested guest has no
 # virtax-install anywhere the runner looked, so the cluster
 # leg died not-found before converging the services.
-VIRTAX_INSTALL_VERSION = "0.1.21"
+VIRTAX_INSTALL_VERSION = "0.1.25"
 VIRTAX_INSTALL_SHA256 = {
-    "x86_64": "dbb0571fd39cd406c2f942604082dab9ca03817319a75e8f544c7a84ae52b7fb",
-    "aarch64": "d7a3a0f9ac9713f7ad82cf39721f4feacbf0c0022aa56e1e26dd897eb6af111b",
+    "x86_64": "6f7b296535f7be5532ef36ec6c1cd4a7548fe6c234a964a369e7cb3bdd01fba4",
+    "aarch64": "14c78877655d8066c0d295160fa46dd88e6652077d90f935f4ddb457280ebd7d",
 }
 VIRTAX_INSTALL_ARCH = {"x86_64": "x86_64", "amd64": "x86_64",
                        "aarch64": "aarch64", "arm64": "aarch64"}
@@ -1747,6 +1748,80 @@ def proof_image_digest(line: str):
     return match.group(1) if match else None
 
 
+MIRROR_IMAGES = (
+    ("public.ecr.aws/docker/library/postgres:17-alpine", "postgres:17-alpine"),
+    ("public.ecr.aws/docker/library/python:3.12-slim", "python:3.12-slim"),
+)
+
+
+def ensure_registry_credential(cfg: Config, env) -> bool:
+    """Register the local mirror registry with the cluster.
+
+    A disk is fetched only from a public address or a
+    registry the cluster keeps a credential for (measured
+    29 Dec 2026: private mirror without credential =
+    unavailable/not-made on every machine create). Crane
+    itself is unauthenticated plain HTTP bound to the
+    cluster-facing address only.
+    """
+    if not (env and env.get("VIRTAX_API")
+            and env.get("VIRTAX_API_KEY")):
+        return False
+    try:
+        sys.path.insert(0, str(ROOT / "src"))
+        for key in ("VIRTAX_API", "VIRTAX_API_KEY"):
+            os.environ[key] = env[key]
+        from virtax import connect
+        client = connect(timeout=60)
+        creds = client.registry_credential.list()
+        if not any(c.registry == cfg.registry for c in creds):
+            client.registry_credential.create(
+                registry=cfg.registry, username="branchbox",
+                password="branchbox-local",
+                name="branchbox-local-registry")
+        return True
+    except Exception:  # noqa: BLE001 - classified by caller
+        return False
+
+
+def mirror_leg_images(cfg: Config, crane, runner,
+                      env=None) -> bool:
+    """Mirror leg base images into the local registry.
+
+    Direct docker.io pulls from the cluster repeatedly died
+    layer-incomplete / source-stopped (29 Dec 2026); the one
+    captured Postgres pass used a local-registry mirror +
+    pre-pull. Crane copy is idempotent on the persistent
+    --disk registry, so every run re-asserts the mirror.
+    """
+    if crane is None:
+        return False
+    if not ensure_registry_credential(cfg, env):
+        return False
+    ok = True
+    for src, dst in MIRROR_IMAGES:
+        try:
+            # Skip the copy when the mirror already serves the
+            # manifest: crane copy re-fetches from docker.io
+            # every run and unauthenticated pulls rate-limit
+            # (measured 29 Dec 2026 TOOMANYREQUESTS), which
+            # would fail a mirror that is already complete.
+            have = runner(
+                [str(crane), "manifest",
+                 f"{cfg.registry}/{dst}", "--insecure"],
+                capture_output=True, text=True, timeout=60)
+            if have.returncode == 0:
+                continue
+            proc = runner(
+                [str(crane), "copy", src,
+                 f"{cfg.registry}/{dst}", "--insecure"],
+                capture_output=True, text=True, timeout=600)
+            ok = ok and proc.returncode == 0
+        except Exception:  # noqa: BLE001 - classified by caller
+            ok = False
+    return ok
+
+
 def run_all(cfg: Config, env=None, runner=subprocess.run,
             opener=None, popen=subprocess.Popen,
             which=shutil.which, out=print, cwd=None,
@@ -1836,6 +1911,13 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         verdicts["image"] = ok
         out(line)
 
+        if verdicts.get("registry"):
+            # Mirror is best-effort preparation for the legs;
+            # a mirror miss must not flip the registry verdict
+            # (registry itself already answered) -- the legs
+            # report their own classified failure if the image
+            # is truly absent.
+            mirror_leg_images(cfg, crane, runner, env)
         # Leaked proof assets from earlier failed runs hold
         # worker room; sweep Branchbox-named assets before the
         # converge so service-machine create and the legs do not
@@ -1902,6 +1984,12 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         leg_env["BRANCHBOX_PROOF_IMAGE"] = pinned or cfg.image
         leg_env["BRANCHBOX_PROOF_QUIET"] = "1"
         leg_env["BRANCHBOX_PG_QUIET"] = "1"
+        leg_env.setdefault(
+            "BRANCHBOX_PG_IMAGE",
+            f"{cfg.registry}/postgres:17-alpine")
+        leg_env.setdefault(
+            "BRANCHBOX_PROBE_IMAGE",
+            f"{cfg.registry}/python:3.12-slim")
         # Postgres overall deadline must land before the
         # runner's 900s leg kill, or cleanup eats the margin
         # and the leg dies with no short line at all.

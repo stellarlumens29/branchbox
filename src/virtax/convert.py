@@ -36,15 +36,23 @@ def _short(value) -> str:
     return text if len(text) <= 80 else text[:77] + "..."
 
 
-def bounded_str(value, what, *, max_len=256, allow_empty=False):
+def bounded_str(value, what, *, max_len=256, allow_empty=False,
+                allow_newlines=False):
+    # Command argv legitimately carries multi-line scripts
+    # (python3 -c <probe>); newline/tab are not injection
+    # there, they are the program. Other control chars and
+    # surrogates stay refused everywhere.
+    allowed = "\n\t" if allow_newlines else ""
     if not isinstance(value, str) or len(value) > max_len \
             or (not allow_empty and not value) \
-            or any(ord(c) < 32 or ord(c) == 127
+            or any((ord(c) < 32 and c not in allowed)
+                   or ord(c) == 127
                    or 0xD800 <= ord(c) <= 0xDFFF for c in value):
         raise ValueError(f"bad {what}: {_short(value)}")
     return value
 
-def str_list(value, what, *, max_items=1024, max_len=512, allow_empty=True):
+def str_list(value, what, *, max_items=1024, max_len=512,
+             allow_empty=True, allow_newlines=False):
     """List/tuple of strings; a bare string is refused, never shredded
     into characters, and generators are bounded during iteration."""
     if isinstance(value, (str, bytes)) or value is None \
@@ -54,7 +62,8 @@ def str_list(value, what, *, max_items=1024, max_len=512, allow_empty=True):
     for item in value:
         if len(out) >= max_items:
             raise ValueError(f"too many {what} (max {max_items})")
-        out.append(bounded_str(item, what, max_len=max_len))
+        out.append(bounded_str(item, what, max_len=max_len,
+                               allow_newlines=allow_newlines))
     if not out and not allow_empty:
         raise ValueError(f"{what} must not be empty")
     return out
