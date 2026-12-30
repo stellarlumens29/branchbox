@@ -691,6 +691,28 @@ class ClusterTomlTests(unittest.TestCase):
             f'version = "{runner_mod.VIRTAX_INSTALL_VERSION}"',
             rendered)
 
+    def test_explicit_0125_steps_to_0126_not_skip_0127(self):
+        old = CLUSTER.replace('version = "latest"',
+                              'version = "0.1.25"')
+        rendered = runner_mod.render_cluster_toml(
+            old, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn('version = "0.1.26"', rendered)
+        self.assertNotIn('version = "0.1.27"', rendered)
+
+    def test_explicit_0126_steps_to_latest_0127(self):
+        old = CLUSTER.replace('version = "latest"',
+                              'version = "0.1.26"')
+        rendered = runner_mod.render_cluster_toml(
+            old, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn('version = "0.1.27"', rendered)
+
+    def test_explicit_0127_stays_pinned(self):
+        old = CLUSTER.replace('version = "latest"',
+                              'version = "0.1.27"')
+        rendered = runner_mod.render_cluster_toml(
+            old, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn('version = "0.1.27"', rendered)
+
     def test_no_worker_or_control_refused_toml_invalid(self):
         # tomllib-valid but virtax-invalid: no worker = every
         # machine dies no-worker-room. Must carry toml-invalid

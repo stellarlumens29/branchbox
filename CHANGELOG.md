@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Staged virtax upgrade guard: explicit older [release] pins
+  render only the next step (0.1.25 -> 0.1.26 -> 0.1.27),
+  never a skip to 0.1.27; duplicate/integration audit in
+  docs/VIRTAX_LATEST_INTEGRATION.md (no bug report filed).
+  717 tests.
+
 - virtax installer pin raised to latest official 0.1.27
   (30 Dec 2026, rules 15): `VIRTAX_INSTALL_VERSION` +
   sha256 pins from the release SHA256SUMS (x86_64 binary

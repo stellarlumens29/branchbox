@@ -1464,12 +1464,12 @@ def _render_cluster_toml(original: str, image: str) -> str:
                 f"toml-invalid: cluster.{key} must be a list "
                 "of named service tables")
     host_at = _host_service_address(base)
-    # Pin the release: [release] version = "latest" (or no
-    # [release] at all, which defaults to latest) would let
-    # converge upgrade the proof cluster past 0.1.21, whose
-    # rules rise irreversibly. The installer binary is pinned;
-    # the bundles it installs must be pinned too.
-    kept = _pin_release_version(kept)
+    # Pin the release, staged: official 0.1.27 notes say
+    # upgrade FROM 0.1.26, so an explicit older pin renders
+    # only the next step (0.1.25 -> 0.1.26), never a skip to
+    # 0.1.27. Fresh/latest/absent pins render the latest pin.
+    target_version = _target_release_version(base)
+    kept = _pin_release_version(kept, target_version)
     rendered = kept + extra + f"""
 
 # Branchbox live proof services (managed by
@@ -1513,10 +1513,10 @@ command = ["/branchbox-service", "host"]
             "toml-invalid: duplicate host_services at address "
             "in cluster.toml")
     if (parsed.get("release") or {}).get("version") != \
-            VIRTAX_INSTALL_VERSION:
+            target_version:
         raise RuntimeError(
             "toml-invalid: release version not pinned to "
-            + VIRTAX_INSTALL_VERSION)
+            + target_version)
     return rendered
 
 
@@ -1543,23 +1543,43 @@ def render_cluster_toml(original: str, image: str) -> str:
             f"({type(error).__name__})") from None
 
 
-def _pin_release_version(kept: str) -> str:
-    """Force [release] version to the pinned proof release."""
+def _target_release_version(base) -> str:
+    """Next staged release for an explicit older pin.
+
+    0.1.27 official upgrade path is from 0.1.26 only; a
+    cluster.toml still naming 0.1.25 (or older 0.1.x) must
+    converge one step at a time. Non-0.1.x / latest / absent
+    is a fresh pin to the latest verified release.
+    """
+    raw = (base.get("release") or {}).get("version")
+    if isinstance(raw, str):
+        parts = raw.strip().split(".")
+        if len(parts) == 3 and parts[:2] == ["0", "1"] \
+                and parts[2].isdigit():
+            current = int(parts[2])
+            latest = int(VIRTAX_INSTALL_VERSION.split(".")[2])
+            if current < latest:
+                return f"0.1.{current + 1}"
+    return VIRTAX_INSTALL_VERSION
+
+
+def _pin_release_version(kept: str, target: str) -> str:
+    """Force [release] version to the staged target."""
     lines = kept.splitlines(keepends=True)
     for kind, name, begin, end in _sections(lines):
         if name == "release" and kind == "table":
             for index in range(begin + 1, end):
                 if re.match(r"^\s*version\s*=", lines[index]):
                     lines[index] = (
-                        f'version = "{VIRTAX_INSTALL_VERSION}"'
+                        f'version = "{target}"'
                         "  # pinned by live_proof_runner\n")
                     return "".join(lines)
             lines.insert(begin + 1,
-                         f'version = "{VIRTAX_INSTALL_VERSION}"'
+                         f'version = "{target}"'
                          "  # pinned by live_proof_runner\n")
             return "".join(lines)
     return (kept + "\n[release]\n"
-            f'version = "{VIRTAX_INSTALL_VERSION}"'
+            f'version = "{target}"'
             "  # pinned by live_proof_runner\n")
 
 
