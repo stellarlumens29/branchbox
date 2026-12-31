@@ -60,9 +60,10 @@
    default-allow footgun refused in code; #2174/#2092
    defended): docs/UPSTREAM_FINDINGS.md.
 8. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
-   (v10; a live-capture v12 harness exists locally, 0 live legs
-   captured yet, so v10 stays canonical — no recreation is
-   dressed as live proof).
+   (v10, earlier cut; final live-capture cut pending guest/host
+   capture, so v10 stays canonical until then — no recreation
+   is dressed as live proof. Record-ready package prepared
+   31 Dec 2026, fallback pending-labelled version included.)
 9. Latest-virtax integration + blueprint diagnostic:
    docs/VIRTAX_LATEST_INTEGRATION.md (installer pin 0.1.27
    sha256-verified, staged upgrade guard

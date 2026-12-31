@@ -4,7 +4,9 @@
 > ([POSTGRES_FORK_PROOF.md](POSTGRES_FORK_PROOF.md)), eBPF
 > nested-guest veth passed live 27 Dec 2026
 > ([EBPF_HOST_PROOF.md](EBPF_HOST_PROOF.md)), guest/host live
-> slot still pending ([GUEST_HOST_PROOF.md](GUEST_HOST_PROOF.md));
+> slot still pending — 31 Dec bisect A/B/C/D slot shapes all
+> PASS, remaining break is runner guest ping config vs proven
+> slot shape ([GUEST_HOST_PROOF.md](GUEST_HOST_PROOF.md));
 > full ledger [LIVE_EVIDENCE.md](LIVE_EVIDENCE.md). This page
 > is the egress + benchmark origin proof (24-25 Dec 2026).
 

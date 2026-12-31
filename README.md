@@ -3,9 +3,10 @@
 [![PyPI](https://img.shields.io/pypi/v/branchbox)](https://pypi.org/project/branchbox/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-**Demo (1:24):** https://www.youtube.com/watch?v=b_7iJc8HPN8 ·
+**Demo (1:24, earlier cut — final live-capture cut pending, see scoreboard):** https://www.youtube.com/watch?v=b_7iJc8HPN8 ·
 **Install:** `pip install branchbox` ·
-**Judge dossier:** [docs/DOSSIER.md](docs/DOSSIER.md)
+**Judge dossier (5-min verify):** [docs/DOSSIER.md](docs/DOSSIER.md) ·
+**Live ledger:** [docs/LIVE_EVIDENCE.md](docs/LIVE_EVIDENCE.md)
 
 One virtax point primitive, three governed lanes: agent branches,
 Postgres branches, and a warm ingress pool — under one
