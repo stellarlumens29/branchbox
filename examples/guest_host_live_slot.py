@@ -452,11 +452,28 @@ def proof_settings(env=None) -> dict:
     }
 
 
-def whois_response(path: str, who_is) -> tuple[int, bytes]:
+def machine_list_lookup(client, address):
+    """Fallback address->machine via client.machine.list()
+    (proof97: who_is RST, machine-list named the machine).
+    Matches a net device address exactly; returns machine or
+    None. Never guesses from name/phase alone."""
+    for machine in client.machine.list():
+        for device in getattr(machine, "devices", None) or []:
+            body = device.get("net") if isinstance(device, dict) \
+                else None
+            if isinstance(body, dict) and \
+                    body.get("address") == address:
+                return machine
+    return None
+
+
+def whois_response(path: str, who_is, fallback=None) -> tuple[int, bytes]:
     """(status, JSON body) for one host-service HTTP request. Pure
-    apart from the injected who_is(address) -> machine-or-None.
-    A who_is failure is a 500 with found=false, never a dropped
-    connection the prober could misread."""
+    apart from injected who_is/fallback(address). A who_is
+    failure (e.g. RST) tries fallback (machine.list lookup);
+    the who_is error is recorded in the body either way and a
+    fallback answer is labelled via=machine-list, never dressed
+    as who_is. Both failing is 500 found=false."""
     parsed = urlparse(path)
     if parsed.path != "/whois":
         return 404, json.dumps(
@@ -465,14 +482,28 @@ def whois_response(path: str, who_is) -> tuple[int, bytes]:
     if not address:
         return 400, json.dumps(
             {"found": False, "error": "address is required"}).encode()
+    via = "who-is"
+    who_is_error = None
     try:
         machine = who_is(address)
     except Exception as error:  # noqa: BLE001 - reported, not hidden
-        return 500, json.dumps({
-            "address": address, "machine": None, "found": False,
-            "error": sanitize_message(
-                f"{type(error).__name__}: {error}"),
-        }).encode()
+        who_is_error = sanitize_message(
+            f"{type(error).__name__}: {error}")
+        if fallback is None:
+            return 500, json.dumps({
+                "address": address, "machine": None, "found": False,
+                "error": who_is_error, "who_is_error": who_is_error,
+            }).encode()
+        try:
+            machine = fallback(address)
+        except Exception as fb_error:  # noqa: BLE001
+            return 500, json.dumps({
+                "address": address, "machine": None, "found": False,
+                "error": who_is_error, "who_is_error": who_is_error,
+                "fallback_error": sanitize_message(
+                    f"{type(fb_error).__name__}: {fb_error}"),
+            }).encode()
+        via = "machine-list"
     # Normalize every shape who_is may return (object, dict,
     # bare id string) and carry the name too: a found=true with
     # machine=null can never pass strict binding and reads
@@ -486,12 +517,16 @@ def whois_response(path: str, who_is) -> tuple[int, bytes]:
         machine_id = getattr(machine, "id", None) or getattr(
             machine, "machine_id", None)
         machine_name = getattr(machine, "name", None)
-    return 200, json.dumps({
+    body = {
         "address": address,
         "machine": machine_id,
         "machine_name": machine_name,
         "found": machine is not None,
-    }).encode()
+        "via": via,
+    }
+    if who_is_error is not None:
+        body["who_is_error"] = who_is_error
+    return 200, json.dumps(body).encode()
 
 
 def probe_script(host_ip: str, host_port: int, timeout: float) -> str:
@@ -874,7 +909,8 @@ def _host_handler(state):
                 }).encode()
             else:
                 status, body = whois_response(
-                    self.path, state["runtime"].who_is)
+                    self.path, state["runtime"].who_is,
+                    fallback=state.get("fallback"))
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -905,6 +941,28 @@ def _given_arg(argv, name):
     return None
 
 
+def _machine_list_fallback():
+    """client.machine.list() lookup when cluster API env is
+    present in the host service; None otherwise (who_is only).
+    Lazy connect per call: a stale client must not wedge /whois."""
+    if not (os.environ.get("VIRTAX_API")
+            and os.environ.get("VIRTAX_API_KEY")):
+        return None
+
+    def fallback(address):
+        from virtax import connect
+        client = connect(timeout=30)
+        try:
+            return machine_list_lookup(client, address)
+        finally:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return fallback
+
+
 def run_host(argv):
     """Bind HTTP first, then init the runtime: a runtime/import
     failure keeps serving /diag + 503 /whois with the exact
@@ -915,7 +973,8 @@ def run_host(argv):
     import threading
 
     state = {"stage": "parse-args", "reason": None,
-             "runtime": None, "bound_port": None}
+             "runtime": None, "bound_port": None,
+             "fallback": _machine_list_fallback()}
     write_diag("host", "starting")
     listen = _given_arg(argv, "listen")
     if listen is None:
@@ -1368,6 +1427,12 @@ def _run_machine_legs(client, settings, result, deadline, *,
                 command=[PYTHON],
                 args=["-c", "import time; time.sleep(86400)"],
                 devices=[client.machine.net(network)],
+                # proof97 shape: guest slot service declared AT
+                # CREATE so init starts it in the boot shape.
+                # No add_service attach into a running init --
+                # that left guest ping unreachable (proof60).
+                services=[{"service": GUEST_NAME,
+                           "config": {"proof": True}}],
                 wait=False)
             ok, detail = _wait_machine_running(
                 client, machine.id,
@@ -1434,48 +1499,39 @@ def _run_machine_legs(client, settings, result, deadline, *,
         result["host_reason"] = "probe:untested-init-unreachable"
         _capture_diag(client, machine_id, settings, result)
         return machine_id, network_id
-    attached, attach_attempts, attach_detail = \
-        _attach_guest_service(
-            client, machine_id,
-            min(deadline, now() + settings["ready_timeout"]),
-            now=now, sleep=sleep)
-    result["guest_attach_attempts"] = attach_attempts
-    if not attached:
-        result["errors"]["guest_echo"] = \
-            f"add_service failed: {attach_detail}"
-        result["guest_reason"] = startup_reason(
-            "add-service", attach_detail)
-    else:
-        def echo_attempt():
-            try:
-                # Bounded per attempt: an unbounded unary against
-                # a guest service still starting hangs the whole
-                # readiness window in one attempt (transport cap
-                # is 180s), so the retry loop never retries.
-                reply = client.machine.service(
-                    machine_id, GUEST_NAME).unary(
-                        METHOD, PING, timeout=15)
-            except Exception as error:  # noqa: BLE001 - retry/fail
-                return False, _err(error)
-            if not isinstance(reply, (bytes, bytearray)):
-                return False, f"non-bytes reply {reply!r}"
-            result["guest_reply"] = bytes(reply).decode(
-                errors="replace")
-            return bytes(reply) == PONG, result["guest_reply"]
+    result["guest_attach_attempts"] = 0
+    result["guest_via"] = "create"
+    def echo_attempt():
+        try:
+            # Bounded per attempt: an unbounded unary against
+            # a guest service still starting hangs the whole
+            # readiness window in one attempt (transport cap
+            # is 180s), so the retry loop never retries.
+            reply = client.machine.service(
+                machine_id, GUEST_NAME).unary(
+                    METHOD, PING, timeout=15)
+        except Exception as error:  # noqa: BLE001 - retry/fail
+            return False, _err(error)
+        if not isinstance(reply, (bytes, bytearray)):
+            return False, f"non-bytes reply {reply!r}"
+        result["guest_reply"] = bytes(reply).decode(
+            errors="replace")
+        return bytes(reply) == PONG, result["guest_reply"]
 
-        ready_by = min(deadline, now() + settings["ready_timeout"])
-        ok, attempts, detail = _retry_until(
-            ready_by, echo_attempt, now=now, sleep=sleep)
-        result["guest_echo"] = ok
-        result["guest_attempts"] = attempts
-        if not ok:
-            result["errors"]["guest_echo"] = (
-                f"no exact {PONG!r} reply in {attempts} attempt(s); "
-                f"last: {detail!r}")
-            # Fallback reason; the diag capture below overwrites
-            # it with the exact startup stage+reason when the
-            # service/launcher managed to write one.
-            result["guest_reason"] = startup_reason("echo", detail)
+    ready_by = min(deadline, now() + settings["ready_timeout"])
+    ok, attempts, detail = _retry_until(
+        ready_by, echo_attempt, now=now, sleep=sleep)
+    result["guest_echo"] = ok
+    result["guest_attempts"] = attempts
+    if not ok:
+        result["errors"]["guest_echo"] = (
+            f"no exact {PONG!r} reply in {attempts} attempt(s); "
+            f"last: {detail!r}")
+        # Fallback reason; the diag capture below overwrites
+        # it with the exact startup stage+reason when the
+        # service/launcher managed to write one.
+        result["guest_reason"] = startup_reason("echo", detail)
+
 
     def probe_attempt():
         try:
@@ -1507,9 +1563,14 @@ def _run_machine_legs(client, settings, result, deadline, *,
         result["machine_address"] = envelope["self"]
         if isinstance(envelope.get("port"), int):
             result["host_port_used"] = envelope["port"]
-            result["host_via"] = ("fallback"
-                                  if envelope.get("via_fallback")
-                                  else "declared")
+            whois_via = (envelope.get("whois") or {}).get("via")
+            result["host_via"] = (
+                "machine-list" if whois_via == "machine-list"
+                else "fallback" if envelope.get("via_fallback")
+                else "declared")
+            if (envelope.get("whois") or {}).get("who_is_error"):
+                result["who_is_error"] = sanitize_message(
+                    envelope["whois"]["who_is_error"])
         return True, out.strip()
 
     ready_by = min(deadline, now() + settings["ready_timeout"])

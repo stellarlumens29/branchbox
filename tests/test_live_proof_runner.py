@@ -56,10 +56,10 @@ class ConfigTests(unittest.TestCase):
             runner_mod.validate_config(runner_mod.Config(
                 tag="latest", state=pathlib.Path.home() / "state"))
 
-    def test_default_image_is_cluster_facing_tag8(self):
+    def test_default_image_is_cluster_facing_tag24(self):
         cfg = runner_mod.Config()
         self.assertEqual(cfg.image,
-                         "10.0.2.15:5000/branchbox-proof:8")
+                         "10.0.2.15:5000/branchbox-proof:24")
         self.assertNotIn("/tmp", str(cfg.state))
 
 
@@ -1456,7 +1456,7 @@ class FiveDoorsTests(unittest.TestCase):
         runner_mod.validate_config(cfg)
         self.assertEqual(cfg.registry_address, "[fd00::15]:5000")
         self.assertEqual(cfg.image,
-                         "[fd00::15]:5000/branchbox-proof:8")
+                         "[fd00::15]:5000/branchbox-proof:24")
         urls = []
 
         def opener(url, timeout):

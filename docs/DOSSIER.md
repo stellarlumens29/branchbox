@@ -6,7 +6,7 @@
    Postgres fork ✓ 1 captured run 29 Dec 2026 (3x pending) ·
    guest/host live slot ✓ PASS 1 Jan proof97 (guest attempts=1,
    host attempts=59, host_via=machine-list, cleanup=true;
-   proof-guest patches pending port, disclosed) · proof cluster
+   proof-guest patches ported, pending live re-verify, disclosed) · proof cluster
    virtax 0.1.25, installer pin 0.1.27 (live legs not yet proven
    on 0.1.27). Ledger: docs/LIVE_EVIDENCE.md; strict live score
    90/100, gate_90=true; Postgres 3x pending +10 to 100.
@@ -19,7 +19,7 @@
    cleanup=true`, 27 Dec 11:16 and 11:32 WIB; production-host
    loading not claimed, fragment guard added after that run so
    current source needs a fresh live run),
-   docs/GUEST_HOST_PROOF.md (live slot PASS 1 Jan proof97, patches pending port).
+   docs/GUEST_HOST_PROOF.md (live slot PASS 1 Jan proof97, patches ported, pending live re-verify).
    One command drives all three live legs with persistent
    crane/registry (never /tmp) and short-line capture:
    `python3 examples/live_proof_runner.py`
@@ -27,7 +27,7 @@
 3. Judge-runnable offline (no cluster/network/credentials):
    `pip install branchbox && branchbox doctor`;
    tests `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (740 tests, 4 skip without grpcio, expect `OK (skipped=4)`,
+   (745 tests, 4 skip without grpcio, expect `OK (skipped=4)`,
    docs/TESTING.md);
    `PYTHONPATH=src python3 examples/systems_proof.py`;
    `python3 examples/policy_proof.py` (one EgressPolicy compiled
@@ -89,7 +89,7 @@ not yet 3x consecutive. Drawerrr added value: public
 `injection_actions` benchmark 60/60 score 1.00 in-repo
 (scorecard + adapter), hidden cases not claimed. Host probe
 passed live 1 Jan proof97 via machine-list fallback
-(host_via=machine-list labelled, patches pending port).
+(host_via=machine-list labelled, patches ported, pending live re-verify).
 
 30 Dec update: virtax latest official 0.1.27 pinned
 (sha256-verified), staged-upgrade guard so an explicit older
@@ -121,7 +121,7 @@ passed=0`, eBPF `permission-denied`; sudo and repeat attempts
 gave identical classified reasons. Both machines stopped,
 0 running, credit $22.22. No pass claimed, strict score
 unchanged 70 gate_90=false; full attempt ledger in
-docs/LIVE_EVIDENCE.md. 740 tests. Evening follow-up (same day,
+docs/LIVE_EVIDENCE.md. 745 tests. Evening follow-up (same day,
 disclosed): fresh host stellar-box proven not viable on kernel
 6.18.0-boxd7 (no headers/config, DKMS module struct-module
 mismatch on modprobe, BTF absent = eBPF invalid-argument root;
@@ -151,11 +151,10 @@ RST fallback to machine.list lookup. Strict live score
 70+5+15=90, gate_90=true. Postgres 3x failed disclosed
 source-ready:machine-stopped gate_3x=false (+10 to 100
 pending). Local proof-guest patches (init shape, machine-list
-fallback, DEFAULT_TAG) pending port into repo — repo code not
-claimed identical to proof code until ported. Credit $20.59.
+fallback, DEFAULT_TAG) ported into repo, pending live re-verify — ported code pending live re-verify. Credit $20.59.
 
 Honest gaps: guest/host live slot PASSED 1 Jan proof97 (patches
-pending port, disclosed above); Postgres 3x pending; bug-hunt
+ported, pending live re-verify, disclosed above); Postgres 3x pending; bug-hunt
 v3 cases not yet rerun on a real cluster (first run reproduced
 only known duplicates #2174/#2092, no new bug claimed); PyPI `branchbox` 0.2.0 live
 (pip install branchbox); metering is local

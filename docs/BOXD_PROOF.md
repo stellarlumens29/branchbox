@@ -6,7 +6,7 @@
 > ([EBPF_HOST_PROOF.md](EBPF_HOST_PROOF.md)), guest/host live
 > slot PASSED 1 Jan 2027 proof97 (guest attempts=1, host
 > attempts=59, host_via=machine-list, cleanup=true; strict 90
-> gate_90=true, proof-guest patches pending port disclosed in
+> gate_90=true, proof-guest patches ported, pending live re-verify disclosed in
 > [LIVE_EVIDENCE.md](LIVE_EVIDENCE.md),
 > [GUEST_HOST_PROOF.md](GUEST_HOST_PROOF.md));
 > full ledger [LIVE_EVIDENCE.md](LIVE_EVIDENCE.md). This page

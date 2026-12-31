@@ -148,7 +148,8 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body),
                          {"address": "10.64.0.2", "machine": MACHINE,
-                          "machine_name": None, "found": True})
+                          "machine_name": None, "found": True,
+                          "via": "who-is"})
         # dict / bare-string who_is shapes normalize too
         for shape in ({"id": MACHINE, "name": "proof-1"}, MACHINE):
             status, body = mod.whois_response(
@@ -173,6 +174,42 @@ class PureHelperTests(unittest.TestCase):
         payload = json.loads(body)
         self.assertIs(payload["found"], False)
         self.assertIn("worker socket gone", payload["error"])
+
+    def test_whois_rst_fallback_machine_list(self):
+        # proof97: who_is RST -> machine.list address lookup,
+        # error recorded, via labelled machine-list.
+        def rst(address):
+            raise ConnectionResetError("connection reset by peer")
+        machine = SimpleNamespace(
+            id=MACHINE, name="proof",
+            devices=[{"net": {"name": "main",
+                              "address": "10.64.0.2"}}])
+        other = SimpleNamespace(
+            id="mch_other", devices=[{"net": {"address": "10.64.0.9"}}])
+        client = SimpleNamespace(machine=SimpleNamespace(
+            list=lambda: [other, machine]))
+        status, body = mod.whois_response(
+            "/whois?address=10.64.0.2", rst,
+            fallback=lambda a: mod.machine_list_lookup(client, a))
+        payload = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["machine"], MACHINE)
+        self.assertEqual(payload["via"], "machine-list")
+        self.assertIn("reset", payload["who_is_error"])
+        # no address match -> found false, still labelled
+        status, body = mod.whois_response(
+            "/whois?address=10.64.0.7", rst,
+            fallback=lambda a: mod.machine_list_lookup(client, a))
+        self.assertIs(json.loads(body)["found"], False)
+        # fallback also failing -> 500 both errors recorded
+        def fb_boom(a):
+            raise RuntimeError("list unavailable")
+        status, body = mod.whois_response(
+            "/whois?address=10.64.0.2", rst, fallback=fb_boom)
+        payload = json.loads(body)
+        self.assertEqual(status, 500)
+        self.assertIn("reset", payload["who_is_error"])
+        self.assertIn("list unavailable", payload["fallback_error"])
 
     def test_probe_script(self):
         script = mod.probe_script("10.64.0.10", 8080, 10)
@@ -429,9 +466,13 @@ class ClientVerifierTests(unittest.TestCase):
         self.assertTrue(create["name"].startswith(
             mod.MACHINE_NAME + "-"))
         self.assertFalse(create["wait"])  # poll phase: id/log/cleanup survive a stopped boot
-        self.assertEqual(
-            client.called("machine.add_service")[0][3],
-            {"proof": True})
+        # proof97 shape: slot service at create, no attach
+        self.assertEqual(create["services"],
+                         [{"service": mod.GUEST_NAME,
+                           "config": {"proof": True}}])
+        self.assertEqual(client.called("machine.add_service"), [])
+        self.assertEqual(result["guest_via"], "create")
+        self.assertEqual(result["guest_attach_attempts"], 0)
         self.assertEqual(client.called("unary")[0][1:3], (mod.METHOD,
                                                           mod.PING))
         # Bounded per attempt so a still-starting guest retries
@@ -498,12 +539,12 @@ class ClientVerifierTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(result["guest_attempts"], 2)
 
-    def test_add_service_failure_still_probes_host(self):
-        client = FakeClient(add_service_error=True)
+    def test_echo_failure_still_probes_host(self):
+        client = FakeClient(echo_replies=[
+            RuntimeError("guest ping unreachable")])
         code, result = run_verifier(client)
         self.assertEqual(code, 1)
         self.assertIs(result["guest_echo"], False)
-        self.assertIn("add_service", result["errors"]["guest_echo"])
         self.assertIs(result["host_probe"], True)
         self.assertIs(result["cleanup"], True)
 
@@ -601,15 +642,14 @@ class GuestInitIntegrationTests(unittest.TestCase):
     single-shot into a not-yet-answering init."""
 
     def test_transient_init_recovers_and_passes(self):
-        client = FakeClient(init_exec_failures=3,
-                            add_service_failures=2)
+        client = FakeClient(init_exec_failures=3)
         code, result = run_verifier(
             client, env={"BRANCHBOX_PROOF_READY_TIMEOUT": "30"})
         self.assertEqual(code, 0, result)
         self.assertIs(result["init_exec"], True)
         self.assertEqual(result["init_exec_streak"], 5)
         self.assertGreater(result["init_exec_attempts"], 5)
-        self.assertEqual(result["guest_attach_attempts"], 3)
+        self.assertEqual(result["guest_attach_attempts"], 0)
         self.assertIs(result["guest_echo"], True)
         self.assertIs(result["host_probe"], True)
         self.assertIs(result["cleanup"], True)

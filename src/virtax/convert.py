@@ -403,7 +403,7 @@ def create_machine_request(*, from_, name=None, labels=None, tags=None,
                            devices=None, on=None, cpus=None, memory=None,
                            most=None, command=None, args=None, workdir=None,
                            user=None, when_it_ends=None, stop_signal=None,
-                           env=None, architecture=None) -> dict:
+                           env=None, architecture=None, services=None) -> dict:
     from .errors import fail
     if devices is None:
         devices = []
@@ -438,7 +438,8 @@ def create_machine_request(*, from_, name=None, labels=None, tags=None,
                 ("workdir", workdir), ("user", user),
                 ("when_it_ends", when_it_ends),
                 ("stop_signal", stop_signal), ("env", env),
-                ("architecture", architecture)):
+                ("architecture", architecture),
+                ("services", services)):
             if value is not None:
                 raise fail("invalid", "not-from-a-point",
                            f"a machine from a point takes no {field_name}")
@@ -470,7 +471,8 @@ def create_machine_request(*, from_, name=None, labels=None, tags=None,
                 ("command", command), ("args", args),
                 ("workdir", workdir), ("user", user),
                 ("when_it_ends", when_it_ends),
-                ("stop_signal", stop_signal), ("env", env)):
+                ("stop_signal", stop_signal), ("env", env),
+                ("services", services)):
             if value is not None:
                 raise fail("invalid", "not-an-oci-machine",
                            f"an efi machine takes no {field_name}")
@@ -508,8 +510,15 @@ def create_machine_request(*, from_, name=None, labels=None, tags=None,
                  if isinstance(v, str)
                  else {"secret": secret_ref_in(v)})
                 for k, v in env.items()}
+        inside: dict[str, Any] = {"run": run, "environment": environment}
+        if services is not None:
+            # Slot services declared AT CREATE (proof97): init
+            # starts them in the boot shape; attaching into a
+            # running init (add_service) left guest ping
+            # unreachable. services_in validates/bounds entries.
+            inside["services"] = services_in(services)
         request["start"] = {"oci": {"disk": ref(from_.disk), "size": size,
-                                    "inside": {"run": run, "environment": environment}}}
+                                    "inside": inside}}
     return request
 
 

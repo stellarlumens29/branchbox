@@ -116,7 +116,7 @@ never exits 2 (explicit `guest|host` wins; `--listen`/`host`/
 `whois` arg or `branchbox-whois`/`/host/` path infers host;
 else default guest; original args preserved; inferred+argc
 logged), and `self_dir` via shell `${0%/*}` with no `dirname`
-binary. 740 tests.
+binary. 745 tests.
 
 **After the fix, still not passing (disclosed).** Proof image
 `:24` rebuilt; instrumented argv verified correct
@@ -177,9 +177,11 @@ Postgres 3x in the same window: **failed, disclosed** —
 fork remains one captured pass (29 Dec) plus 3x pending;
 that leg is +10 to a strict 100.
 
-Pending port, not hidden: the init-shape fix, machine-list
-fallback, and DEFAULT_TAG were local patches in the proof
-guest at capture time and are not yet in this repo. Repo code
-is not claimed identical to proof code until those patches
-are ported, tested, and re-verified. Boxd credit $20.59.
+Ported, pending live re-verify: the init-shape fix
+(services declared at machine create, no add_service attach),
+machine-list fallback (who_is RST -> client.machine.list()
+address lookup, error recorded, via=machine-list), and
+DEFAULT_TAG 8->24 were local proof-guest patches at capture
+time and are now in this repo with tests. The ported code
+itself has not yet been re-verified live. Boxd credit $20.59.
 No top-up, delete, submit, or virtax upgrade.

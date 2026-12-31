@@ -129,7 +129,7 @@ except ModuleNotFoundError:  # Python 3.10 operator host
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REGISTRY = "10.0.2.15:5000"
-DEFAULT_TAG = "8"
+DEFAULT_TAG = "24"  # proof97 image tag, ported 1 Jan
 TMP_ROOTS = ("/tmp", "/var/tmp")
 # Pinned crane bootstrap (go-containerregistry release asset
 # digests, verified against the GitHub release API). A fresh
