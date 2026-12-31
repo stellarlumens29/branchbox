@@ -119,7 +119,20 @@ passed=0`, eBPF `permission-denied`; sudo and repeat attempts
 gave identical classified reasons. Both machines stopped,
 0 running, credit $22.22. No pass claimed, strict score
 unchanged 70 gate_90=false; full attempt ledger in
-docs/LIVE_EVIDENCE.md. 740 tests.
+docs/LIVE_EVIDENCE.md. 740 tests. Evening follow-up (same day,
+disclosed): fresh host stellar-box proven not viable on kernel
+6.18.0-boxd7 (no headers/config, DKMS module struct-module
+mismatch on modprobe, BTF absent = eBPF invalid-argument root;
+external blocker). On stellar-virtax a minimal python machine
+runs and execs ok, the proof service died Code(1) dirname /
+Code(2) launcher usage, and the launcher was adapted in
+04b6bd3 (mode inference never exit 2, shell self_dir, 740
+tests); proof:24 argv then verified correct with host serving
+and ready_timeout=600, guest init still not answering. Bisect:
+python slot shape PASS, proof:24 variants fail before init on
+registry access — current classified blocker is registry
+access/image reference, fix in flight. No leg passed, strict
+score unchanged 70 gate_90=false.
 
 Honest gaps: guest/host runtimes not yet proven in live service
 slots (unix-socket round-trip proven, live slot not yet); bug-hunt

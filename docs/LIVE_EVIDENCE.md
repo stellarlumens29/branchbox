@@ -77,3 +77,60 @@ classified blockers are guest/host reachability
 (unavailable-unreachable / bind permission) and eBPF permission
 on the nested guest, not the cluster converge step, which now
 reaches `up=ok`.
+
+## 31 Dec 2026 evening: fresh-host verdict, launcher fix, bisect (failed, disclosed)
+
+Two parallel routes were run after attempts 4-14. No leg passed,
+no pass claimed, strict score unchanged at 70, `gate_90=false`.
+
+**Fresh host `stellar-box` — proven not viable on current kernel
+(external blocker).** Nested KVM itself works (raw QEMU guest
+booted, `Hypervisor detected: KVM`, eth0, 16 vCPU / 32 GiB), and
+kvm-group-before-worker, registry push via host IP, and
+dummy/geneve/veth/nft drivers all verified. But kernel
+`6.18.0-boxd7` ships no `linux-headers-$(uname -r)`, no
+`/proc/config.gz`, no `/boot/config-*`, no build tree. DKMS
+`virtax-host/0.1.25` was built against the nearest available
+header tree with vermagic forced to `6.18.0-boxd7`, yet
+`modprobe virtax_host` fails `Exec format error`:
+`.gnu.linkonce.this_module section size must match the kernel's
+built struct module size` — the boxd7 `struct module` differs
+from every header available on the machine and cannot be
+reconstructed from inside it. BTF (`/sys/kernel/btf/vmlinux`) is
+also absent, which is the classified root of eBPF
+`attach:invalid-argument` on this kernel. Opening this route
+needs official boxd7 headers+config from boxd, or a host kernel
+with matching headers. Machine stopped, credit $21.56 after
+this route. This is an external kernel-packaging blocker, not a
+Branchbox code failure, and it is disclosed as such — no points
+claimed from it.
+
+**`stellar-virtax` — launcher bug found and fixed in our code.**
+A minimal `python:3.12-slim` machine reached running and
+`exec /bin/true` ok (also two machines + network), proving
+KVM/worker/cluster healthy. The proof-image service command
+died first `Code(1)` (`dirname` absent in the proof image),
+then `Code(2)` (launcher usage exit when argv[1] is not
+`guest|host`). Fix landed in commit `04b6bd3`: mode inference
+never exits 2 (explicit `guest|host` wins; `--listen`/`host`/
+`whois` arg or `branchbox-whois`/`/host/` path infers host;
+else default guest; original args preserved; inferred+argc
+logged), and `self_dir` via shell `${0%/*}` with no `dirname`
+binary. 740 tests.
+
+**After the fix, still not passing (disclosed).** Proof image
+`:24` rebuilt; instrumented argv verified correct
+(`guest /branchbox-service guest /run/q.sock`), host stage
+serving, `ready_timeout=600`, `guest_attempts=60`, guest_echo
+still `unreachable` (worker/init does not answer). So the
+remaining failure is not the launcher exit and not a short
+timeout. Bisect, one variable at a time: **A** python image in
+slot shape (own network + 4 GiB) **PASS** — machine shape is
+healthy; **B/C/D** proof:24 variants failed **before init** on
+registry access to `proof:24`. Current classified blocker is
+therefore **registry access / image reference** for the proof
+image (stale registry refs `5055` / `10.0.2.15:5000` were seen
+refused/timeout in worker journal while layers were kept
+locally); registry bind/catalog/image-ref fix is in flight.
+Boxd credit about $21.39 at last check. Guest/host and
+Postgres 3x remain pending, labelled pending everywhere.

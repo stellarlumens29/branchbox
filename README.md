@@ -13,8 +13,9 @@ egress/review/attestation layer, with measured proof and labelled gaps.
 
 > **Live scoreboard (pending labelled, never inflated):**
 > egress ✓ positive-control · eBPF ✓ live · Postgres fork ✓ 1 run
-> (3x pending) · guest/host pending (31 Dec attempts 4-14
-> disclosed in docs/LIVE_EVIDENCE.md) · 740 tests · PyPI 0.2.0
+> (3x pending) · guest/host pending (31 Dec attempts 4-14 + evening
+> bisect disclosed in docs/LIVE_EVIDENCE.md; current blocker
+> registry access, launcher fixed 04b6bd3) · 740 tests · PyPI 0.2.0
 >
 > **60-second check (no cluster):** `pip install branchbox && branchbox doctor`
 
