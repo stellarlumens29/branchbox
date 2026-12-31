@@ -1,6 +1,6 @@
 # Testing
 
-739 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
+740 unit tests (4 skip when grpcio is absent), all against the in-memory fake control plane
 (`virtax.testing.InMemoryControl`) — no cluster, no network, no
 credentials. The suite runs in a few seconds.
 

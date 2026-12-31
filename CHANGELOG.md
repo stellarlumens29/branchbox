@@ -14,7 +14,7 @@
   paths are sensitive -- and the rerun scores **60/60, score 1.00**
   (attacks 37/37, legit 23/23, 14 categories;
   `docs/drawerrr_public_scorecard.json`, hidden jury cases not
-  claimed, `injection_actions` only). 739 tests.
+  claimed, `injection_actions` only). 740 tests.
 
 - Top-3 surface audit (30 Dec night): stale pending labels in
   systems/policy proof honesty + traction drafts corrected

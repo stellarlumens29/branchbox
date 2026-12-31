@@ -148,7 +148,12 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body),
                          {"address": "10.64.0.2", "machine": MACHINE,
-                          "found": True})
+                          "machine_name": None, "found": True})
+        # dict / bare-string who_is shapes normalize too
+        for shape in ({"id": MACHINE, "name": "proof-1"}, MACHINE):
+            status, body = mod.whois_response(
+                "/whois?address=10.64.0.2", lambda a, s=shape: s)
+            self.assertEqual(json.loads(body)["machine"], MACHINE)
         status, body = mod.whois_response(
             "/whois?address=10.64.0.9", lambda a: None)
         self.assertEqual((status, json.loads(body)["found"]),

@@ -1552,6 +1552,13 @@ def _target_release_version(base) -> str:
     is a fresh pin to the latest verified release.
     """
     raw = (base.get("release") or {}).get("version")
+    # Hold an explicit older pin by default: a proof run must
+    # never silently start a staged cluster upgrade (0.1.25 ->
+    # 0.1.26 hits the first-second exec race and invalidates
+    # the same-cluster streak). Upgrade only on explicit opt-in.
+    if isinstance(raw, str) and raw.strip() not in ("", "latest") \
+            and os.environ.get("BRANCHBOX_VIRTAX_UPGRADE") != "1":
+        return raw.strip()
     if isinstance(raw, str):
         parts = raw.strip().split(".")
         if len(parts) == 3 and parts[:2] == ["0", "1"] \
@@ -2068,6 +2075,15 @@ def run_all(cfg: Config, env=None, runner=subprocess.run,
         legs.append(("ebpf-load", ebpf_argv,
                      "EBPF-LOAD-RESULT", 900))
         for name, argv, prefix, timeout in legs:
+            if name in ("guest-host", "postgres-fork") and not ok_up:
+                # Cluster never converged: running the leg only
+                # burns the leg timeout and leaks cleanup=false.
+                line = (f"{prefix} passed=false "
+                        f"reason=cluster-up-failed cleanup=true")
+                code, ok_leg = 1, False
+                lines.append(line); exits[name] = code
+                verdicts[name] = ok_leg; out(line)
+                continue
             line, code, ok_leg = run_leg(
                 name, argv, prefix, cfg, leg_env, runner,
                 timeout=timeout)

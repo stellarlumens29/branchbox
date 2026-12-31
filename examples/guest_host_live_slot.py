@@ -473,9 +473,23 @@ def whois_response(path: str, who_is) -> tuple[int, bytes]:
             "error": sanitize_message(
                 f"{type(error).__name__}: {error}"),
         }).encode()
+    # Normalize every shape who_is may return (object, dict,
+    # bare id string) and carry the name too: a found=true with
+    # machine=null can never pass strict binding and reads
+    # exactly like "serving but did not name the machine".
+    if isinstance(machine, str):
+        machine_id, machine_name = machine, None
+    elif isinstance(machine, dict):
+        machine_id = machine.get("id") or machine.get("machine_id")
+        machine_name = machine.get("name")
+    else:
+        machine_id = getattr(machine, "id", None) or getattr(
+            machine, "machine_id", None)
+        machine_name = getattr(machine, "name", None)
     return 200, json.dumps({
         "address": address,
-        "machine": getattr(machine, "id", None),
+        "machine": machine_id,
+        "machine_name": machine_name,
         "found": machine is not None,
     }).encode()
 

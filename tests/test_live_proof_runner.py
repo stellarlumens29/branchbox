@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).parent.parent
 spec = importlib.util.spec_from_file_location(
@@ -691,19 +692,33 @@ class ClusterTomlTests(unittest.TestCase):
             f'version = "{runner_mod.VIRTAX_INSTALL_VERSION}"',
             rendered)
 
+    def test_explicit_0125_held_by_default_no_silent_upgrade(self):
+        old = CLUSTER.replace('version = "latest"',
+                              'version = "0.1.25"')
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BRANCHBOX_VIRTAX_UPGRADE", None)
+            rendered = runner_mod.render_cluster_toml(
+                old, "10.0.2.15:5000/branchbox-proof:8")
+        self.assertIn('version = "0.1.25"', rendered)
+        self.assertNotIn('version = "0.1.26"', rendered)
+
     def test_explicit_0125_steps_to_0126_not_skip_0127(self):
         old = CLUSTER.replace('version = "latest"',
                               'version = "0.1.25"')
-        rendered = runner_mod.render_cluster_toml(
-            old, "10.0.2.15:5000/branchbox-proof:8")
+        with mock.patch.dict(
+                os.environ, {"BRANCHBOX_VIRTAX_UPGRADE": "1"}):
+            rendered = runner_mod.render_cluster_toml(
+                old, "10.0.2.15:5000/branchbox-proof:8")
         self.assertIn('version = "0.1.26"', rendered)
         self.assertNotIn('version = "0.1.27"', rendered)
 
     def test_explicit_0126_steps_to_latest_0127(self):
         old = CLUSTER.replace('version = "latest"',
                               'version = "0.1.26"')
-        rendered = runner_mod.render_cluster_toml(
-            old, "10.0.2.15:5000/branchbox-proof:8")
+        with mock.patch.dict(
+                os.environ, {"BRANCHBOX_VIRTAX_UPGRADE": "1"}):
+            rendered = runner_mod.render_cluster_toml(
+                old, "10.0.2.15:5000/branchbox-proof:8")
         self.assertIn('version = "0.1.27"', rendered)
 
     def test_explicit_0127_stays_pinned(self):
@@ -1638,8 +1653,15 @@ class FiveDoorsTests(unittest.TestCase):
                 for argv, _ in seen))
             self.assertIn("registry=false", lines[-1])
             self.assertIn("image=false", lines[-1])
-            # Independent legs still ran.
-            self.assertIn("guest_host=true", lines[-1])
+            # Cluster-dependent legs are skipped classified
+            # (never burn leg timeouts on a dead cluster);
+            # the independent eBPF veth leg still ran.
+            self.assertIn("guest_host=false", lines[-1])
+            self.assertIn("postgres=false", lines[-1])
+            self.assertIn("ebpf=true", lines[-1])
+            self.assertTrue(any(
+                "reason=cluster-up-failed" in line
+                for line in lines))
 
     def test_toml_wrap_wrong_types_and_backup_fallback(self):
         wrong = ('[cluster]\nname = "nested"\n'
