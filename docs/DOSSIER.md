@@ -132,7 +132,16 @@ and ready_timeout=600, guest init still not answering. Bisect:
 python slot shape PASS, proof:24 variants fail before init on
 registry access — current classified blocker is registry
 access/image reference, fix in flight. No leg passed, strict
-score unchanged 70 gate_90=false.
+score unchanged 70 gate_90=false. 22:32 WIB update: registry
+fixed (socat 10.35.155.53:5057->127.0.0.1:5000, catalog
+proof:24+postgres:17-alpine OK, cluster creds on 5057); bisect
+A/B/C/D all PASS attempt 2 including D proof own-network 4 GiB
+service guest /run/q.sock exec PASS — registry/network/RAM/
+entrypoint proven healthy. Runner proof60 cluster up host
+serving but guest service PING unreachable attempts=18
+cleanup=true, Postgres not reached; remaining classified break
+is runner guest ping config vs D proven shape, diff in flight.
+No leg passed, strict 70 gate_90=false, credit $21.31 stopped.
 
 Honest gaps: guest/host runtimes not yet proven in live service
 slots (unix-socket round-trip proven, live slot not yet); bug-hunt

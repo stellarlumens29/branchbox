@@ -134,3 +134,30 @@ refused/timeout in worker journal while layers were kept
 locally); registry bind/catalog/image-ref fix is in flight.
 Boxd credit about $21.39 at last check. Guest/host and
 Postgres 3x remain pending, labelled pending everywhere.
+
+### 31 Dec 22:32 WIB update: bisect A/B/C/D all pass, runner ping is the remaining break
+
+Registry access fixed: ports 5000/5001 listening, `proof:24`
+present, 5057 initially not listening; systemd `registry-5057`
+socat `10.35.155.53:5057 -> 127.0.0.1:5000` added, catalog
+`proof:24` + `postgres:17-alpine` OK, cluster credentials exist
+for 5057 (not 5000 — that was why B/C/D failed before init).
+
+Bisect rerun, one variable at a time, all attempt 2:
+**A** python slot shape PASS, **B** proof minimal PASS,
+**C** proof own-network 4 GiB simple command PASS,
+**D** proof own-network 4 GiB service `guest /run/q.sock`
+exec PASS. So registry, network, RAM, and entrypoint exec are
+all proven healthy in the slot shape.
+
+Full runner `proof60`: registry started, proof-image
+manifest-ok, cluster up, host serving — but `guest_echo`
+service PING unreachable, `guest_attempts=18`, `cleanup=true`;
+Postgres leg not reached. Remaining classified break is
+therefore the **runner guest service ping configuration vs the
+D proven shape** (service name/command/socket/env/ports/ping
+target/timing diff in flight), not registry/network/RAM/
+entrypoint. No leg passed in the runner, no points claimed,
+strict score unchanged 70, `gate_90=false`. Machines stopped,
+0 running, Boxd credit $21.31. No top-up, delete, submit, or
+virtax upgrade.
