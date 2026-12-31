@@ -110,10 +110,16 @@ host whois response normalizes object/dict/bare-string
 results with `machine_name`. First 31 Dec Boxd attempt did
 not pass: classified root cause was guest `cluster.toml`
 `outside="eth0"` while the machine's interfaces are
-`docker0, ens3`; fix is `outside="ens3"`. Rerun with that
-variable changed is in flight — result PENDING, no pass
-claimed, strict score unchanged until captured short lines
-prove otherwise. 740 tests.
+`docker0, ens3`; fix `outside="ens3"` was applied in the guest
+and attempts 4-14 ran 13:10-17:17 WIB: cluster reached
+`up=ok` from attempt 7 (converge progress, no leg points), but
+guest-host timed out / `virtaxerror-unavailable-unreachable`,
+host_probe `bind:permission-denied`, Postgres `runs=3
+passed=0`, eBPF `permission-denied`; sudo and repeat attempts
+gave identical classified reasons. Both machines stopped,
+0 running, credit $22.22. No pass claimed, strict score
+unchanged 70 gate_90=false; full attempt ledger in
+docs/LIVE_EVIDENCE.md. 740 tests.
 
 Honest gaps: guest/host runtimes not yet proven in live service
 slots (unix-socket round-trip proven, live slot not yet); bug-hunt
