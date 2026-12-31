@@ -17,6 +17,16 @@ egress/review/attestation layer, with measured proof and labelled gaps.
 >
 > **60-second check (no cluster):** `pip install branchbox && branchbox doctor`
 
+![Branchbox dashboard: three forked branches with off/allowlist/open egress, transactional timeline with one committed and one rolled-back step, attestation chains verified](docs/assets/dashboard.png)
+
+*Real `branchbox.server` dashboard, captured 31 Dec 2026 from
+`examples/dashboard_demo.py` on the fake in-memory plane (no cluster):
+one checkpoint forked into off/allowlist/open egress branches, one
+transactional step committed, one rolled back, attestation chains
+verified. Live-cluster evidence is in the scoreboard above and
+[docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) — this screenshot is the UI
+surface, not cluster proof.*
+
 Built during the virtax holiday hackathon (21 Dec 2026 – 2 Jan 2027).
 Everything in this repository is new work from the hackathon period; it is
 written against the public virtax control API protos and mirrors the
