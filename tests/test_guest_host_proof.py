@@ -929,6 +929,7 @@ class ServiceLauncherTests(unittest.TestCase):
             self.assertIn(f"PYTHONHOME={root}/usr/local",
                           run.stdout)
             self.assertIn("branchbox-service: mode=host "
+                          "inferred=0 argc=4 "
                           f"root={root} loader={loader}",
                           run.stderr)
 
@@ -947,12 +948,48 @@ class ServiceLauncherTests(unittest.TestCase):
             self.assertIn("cannot locate proof image files",
                           run.stderr)
 
-    def test_bad_mode_and_dockerfile_launcher(self):
+    def test_mode_inference_never_exit_2_and_dockerfile(self):
+        # Live 31 Dec: virtax init argv without guest|host first
+        # hit usage exit Code(2), guest never served. Unknown or
+        # missing mode must infer, never exit 2, args preserved.
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             root, launcher = self._layout(tmp)
-            run = self._run([str(launcher), "client"], cwd=root)
-            self.assertEqual(run.returncode, 2)
+            # Unknown first arg, no host hints -> guest, preserved.
+            run = self._run([str(launcher), "/run/x.sock"], cwd=root)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("guest /run/x.sock", run.stdout)
+            self.assertIn("mode=guest inferred=1 argc=1",
+                          run.stderr)
+            # No args at all -> guest.
+            run = self._run([str(launcher)], cwd=root)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("guest", run.stdout)
+            self.assertIn("mode=guest inferred=1 argc=0",
+                          run.stderr)
+            # --listen hint -> host, args preserved.
+            run = self._run([str(launcher),
+                             "--listen=10.64.0.10"], cwd=root)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("host --listen=10.64.0.10", run.stdout)
+            self.assertIn("mode=host inferred=1 argc=1",
+                          run.stderr)
+            # whois hint -> host.
+            run = self._run([str(launcher), "branchbox-whois"],
+                            cwd=root)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("mode=host inferred=1", run.stderr)
+            # cwd under /host/ -> host even with neutral args.
+            host_cwd = root / "host"
+            host_cwd.mkdir()
+            run = self._run([str(launcher), "/run/x.sock"],
+                            cwd=host_cwd)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("mode=host inferred=1", run.stderr)
+            # No dirname binary dependency (proof image Code(1)).
+            text = launcher.read_text()
+            self.assertNotIn("$(dirname", text)
+            self.assertIn("${0%/*}", text)
         dockerfile = (pathlib.Path(__file__).parent.parent /
                       "examples" / "Dockerfile.guest-host-proof"
                       ).read_text()

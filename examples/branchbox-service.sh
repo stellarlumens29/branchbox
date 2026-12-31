@@ -57,12 +57,32 @@
 # no secret ever enters the diag file or the result line.
 set -u
 
+# Mode: explicit guest|host wins. Otherwise NEVER exit 2 --
+# live 31 Dec: virtax init passed argv without guest|host first,
+# the usage exit was Code(2) "command ended", guest never served.
+# Infer host if any arg mentions --listen/host/whois, or cwd/$0
+# path is the host service (branchbox-whois or /host/); else
+# default guest (the service inside the machine). All original
+# args are preserved and passed to python after the mode.
+argc=$#
 mode=${1:-}
+inferred=0
 case "$mode" in
   guest|host) shift ;;
   *)
-    echo "branchbox-service: usage: branchbox-service guest|host [service args...]" >&2
-    exit 2
+    inferred=1
+    mode=guest
+    for arg in "$@"; do
+      case "$arg" in
+        *--listen*|*host*|*whois*) mode=host ;;
+      esac
+    done
+    if [ "$mode" = guest ]; then
+      case "$(pwd)/$0" in
+        *branchbox-whois*|*/host/*) mode=host ;;
+      esac
+    fi
+    echo "branchbox-service: mode=$mode inferred=1 argc=$argc" >&2
     ;;
 esac
 
@@ -85,8 +105,8 @@ write_diag() {
   if [ -n "$2" ]; then reason_json="\"$2\""; else reason_json="null"; fi
   if [ -n "$3" ]; then exit_json="$3"; else exit_json="null"; fi
   for target in "$diag_file" "./.branchbox-$mode-diag.json"; do
-    printf '{"exit":%s,"mode":"%s","reason":%s,"stage":"%s"}\n' \
-      "$exit_json" "$mode" "$reason_json" "$1" >"$target" 2>/dev/null || true
+    printf '{"argc":%s,"exit":%s,"inferred":%s,"mode":"%s","reason":%s,"stage":"%s"}\n' \
+      "$argc" "$exit_json" "$inferred" "$mode" "$reason_json" "$1" >"$target" 2>/dev/null || true
   done
 }
 
@@ -127,7 +147,11 @@ classify_stderr() {
   echo "launcher:exit-$2"
 }
 
-self_dir=$(dirname -- "$0")
+# No dirname binary in the proof image (live Code(1)); shell only.
+case "$0" in
+  */*) self_dir=${0%/*}; [ -n "$self_dir" ] || self_dir=/ ;;
+  *) self_dir=. ;;
+esac
 root=""
 for cand in "." "$self_dir" \
     "/virtax/services/branchbox-echo" \
@@ -208,7 +232,7 @@ fi
 # /var/lib/virtax/services/host/NAME/log on the worker) so a
 # refused leg is diagnosable from the log alone: which root and
 # loader actually ran, instead of guessing from the client side.
-echo "branchbox-service: mode=$mode root=$root loader=${loader:-direct} python=$python pythonpath=$PYTHONPATH" >&2
+echo "branchbox-service: mode=$mode inferred=$inferred argc=$argc root=$root loader=${loader:-direct} python=$python pythonpath=$PYTHONPATH" >&2
 write_diag starting "" ""
 
 # Run, do not exec: capture stderr so a startup death is
