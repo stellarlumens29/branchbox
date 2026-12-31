@@ -13,10 +13,11 @@ Postgres branches, and a warm ingress pool — under one
 egress/review/attestation layer, with measured proof and labelled gaps.
 
 > **Live scoreboard (pending labelled, never inflated):**
-> egress ✓ positive-control · eBPF ✓ live · Postgres fork ✓ 1 run
-> (3x pending) · guest/host pending (31 Dec attempts 4-14 + evening
-> bisect A/B/C/D pass disclosed in docs/LIVE_EVIDENCE.md;
-> remaining break runner guest ping vs proven slot shape) · 740 tests · PyPI 0.2.0
+> egress ✓ positive-control · eBPF ✓ live · guest/host ✓ PASS
+> 1 Jan proof97 (guest attempts=1, host attempts=59,
+> host_via=machine-list, cleanup=true; strict live score 90,
+> gate_90=true) · Postgres fork ✓ 1 run (3x pending, +10 to 100)
+> · 740 tests · PyPI 0.2.0
 >
 > **60-second check (no cluster):** `pip install branchbox && branchbox doctor`
 
@@ -80,12 +81,22 @@ claim to be the official virtax package):
   registry/pre-pull/pool-cleanup plus bounded cut-short fork
   retry and exec marker hashing (now in this repo). Not yet
   3x consecutive, labelled as one run, never inflated.
-- **Honest pending, not claimed:** host probe has not passed
-  live yet (guest + host both report serving, probe leg still
-  fails); probe v2 (every own-address candidate x declared+
-  fallback port, strict machine binding, fallback pass
-  labelled `host_via=fallback`) is in this repo awaiting its
-  live run, never dressed as proven.
+- **Guest/host PASSED live (gate 1):** 1 Jan 2027 04:10 WIB,
+  runner `proof97 passed=true`, guest attempts=1, host
+  attempts=59, `host_via=machine-list`, `cleanup=true`, after
+  guest-assets init-shape fix and host who_is RST fallback to
+  machine.list lookup. Strict live score recomputed
+  70 + 5 (guest) + 15 (host) = **90, gate_90=true**.
+  Caveat, not hidden: those fixes (init shape, machine-list
+  fallback, DEFAULT_TAG) were local patches in the proof guest
+  at capture time and are **pending port into this repo** —
+  repo code is not claimed identical to proof code until
+  ported and re-verified.
+- **Honest pending, not claimed:** Postgres fork 3x
+  consecutive still pending (latest attempt failed
+  `source-ready:machine-stopped`, `gate_3x=false`); that leg
+  is +10 to a strict 100 and is labelled pending, never
+  dressed as proven.
 
 ## Proof at a glance
 
@@ -105,12 +116,12 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 | Transactional steps | `run_transactional`: checkpoint → commit on exit 0, rewind to the pre-step point on failure/exception, egress preset preserved, never silently widened | [docs/API.md](docs/API.md), `tests/test_transactional.py` |
 | Attestation | `attestation(branch)` hash-chained timeline bundle (v2: identity fields branch/machine/point/egress/verified bound into the digest); `verify_attestation` fails a tampered/reordered step or a re-labelled identity | [docs/API.md](docs/API.md), `tests/test_transactional.py` |
 | Dashboard / metrics | Stdlib-only read-only dashboard (`branchbox.server`): KPI/SVG panels, branch + timeline + attestation views, live SSE event stream, Prometheus `/metrics`; loopback by default, token required off-loopback | [docs/API.md](docs/API.md), [docs/DOSSIER.md](docs/DOSSIER.md) |
-| Guest/host service runtimes | Unit-tested over real unix-socket gRPC; live service-slot proof **pending — not yet proven** (probe v2 awaiting live run) | [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) |
+| Guest/host service runtimes | Unit-tested over real unix-socket gRPC; **live service-slot proof PASSED 1 Jan 2027** proof97 guest attempts=1 host attempts=59 host_via=machine-list cleanup=true (init-shape + machine-list fallback patches pending port into repo, disclosed) | [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) |
 | Bug-hunt probes (docs-violating behaviour) | 19 cases: gateway-DNS forwarding under egress none (rcode/ancount parsed, NXDOMAIN is not a finding), DNS-over-TCP/UDP, IPv6 bypass, HTTPS-off, allowlist port+address precision, NTP/UDP, branch CoW leak, lateral branch reach, memory-state continuity, rollback byte-exact, fork-identity (new MAC/hostname), point-immutable (second rollback), allowed-host + open TCP/UDP controls, plus 2 known-duplicate cases reported separately (#2174 documented default, #2092 fix after 0.1.21); first real run 26 Dec reproduced only the known duplicates, v3 cases await rerun — no new upstream bug claimed | [docs/BUG_HUNT.md](docs/BUG_HUNT.md), `examples/bug_hunt_real.py` |
 | Systems depth (one point primitive, three lanes) | Warm-pool autoscaler (queue+SLO), hitless ingress drain + canary SLO rollback, Postgres branch plan with WAL/idle + identifier/host injection validation and fail-closed evidence bundle (pg_isready + WAL + LSN + SELECT 1), eBPF default-deny TC compiler with static source verifier + loader plan (catch-all and IPv6 refused, never silently dropped) — controllers unit-tested, `examples/systems_proof.py` judge-runnable | [docs/SYSTEMS_DEPTH.md](docs/SYSTEMS_DEPTH.md), `tests/test_systems.py` |
 | Postgres fork live proof package | `examples/postgres_fork_live.py`: source machine (egress off, unix-socket-only) → seed marker → CHECKPOINT → point → branch fork on isolated network → pg_isready/SELECT 1/marker/divergence-isolation/LSN evidence, cleanup is a leg, one short `POSTGRES-FORK-RESULT` line; fake-tested fail-closed, **live PASSED once 29 Dec 2026** `passed=true failed=none lsn=0/1538970 cleanup=true` (boxd 0.1.25; not yet 3x consecutive) | [docs/POSTGRES_FORK_PROOF.md](docs/POSTGRES_FORK_PROOF.md), `tests/test_systems_live_proof.py` |
 | eBPF host-loading proof package | Live nested-guest veth **PASSED twice 27 Dec 2026** `EBPF-LOAD-RESULT passed=true dry_run=false cleanup=true` (real attach, positive-control probes, targeted detach; production-host loading not claimed; compiler guard added after, current sha needs fresh live run) | [docs/EBPF_HOST_PROOF.md](docs/EBPF_HOST_PROOF.md), `tests/test_systems_live_proof.py` |
-| One-command live proof runner | `examples/live_proof_runner.py`: persistent crane + registry (`--disk`, never /tmp), proof image manifest/blob verify, tomllib-validated cluster.toml service rewrite + `virtax-install up`, then guest/host + Postgres fork + eBPF legs with only short result lines on the terminal (full logs/results 0600 in persistent state); API address/key auto-discovered from env file / cluster.toml / `.virtax-state/api-key` (sources only printed), eBPF veth lane attaches live by default and dry-run never counts; fake-tested; combined all-legs run pending (Postgres + eBPF legs passed live separately, guest/host probe leg pending) | [docs/LIVE_PROOF_RUNNER.md](docs/LIVE_PROOF_RUNNER.md), `tests/test_live_proof_runner.py` |
+| One-command live proof runner | `examples/live_proof_runner.py`: persistent crane + registry (`--disk`, never /tmp), proof image manifest/blob verify, tomllib-validated cluster.toml service rewrite + `virtax-install up`, then guest/host + Postgres fork + eBPF legs with only short result lines on the terminal (full logs/results 0600 in persistent state); API address/key auto-discovered from env file / cluster.toml / `.virtax-state/api-key` (sources only printed), eBPF veth lane attaches live by default and dry-run never counts; fake-tested; guest/host leg passed live 1 Jan proof97; combined all-legs run with Postgres 3x still pending | [docs/LIVE_PROOF_RUNNER.md](docs/LIVE_PROOF_RUNNER.md), `tests/test_live_proof_runner.py` |
 | Installable distribution | `pip install branchbox` 0.2.0 on PyPI, Trusted Publishing + provenance, Apache-2.0 LICENSE detected by GitHub; `scripts/verify_dist.py` verifies a locally built wheel/sdist (contents, RECORD hashes, no operator state) before any publish | https://pypi.org/project/branchbox/, `scripts/verify_dist.py` |
 | One policy, two targets, proven equivalent | `EgressPolicy` canonicalises an IPv4 allowlist (adjacent/overlapping CIDRs merged per port+protocol, sha256 digest spelling-invariant), compiles it to virtax egress rules **and** the default-deny eBPF classifier through the existing validators, then reads both artefacts back and proves they enforce exactly the canonical allow set — tampered eBPF port, unclosed virtax rules, extra narrowing deny, protocol-less allow all fail the proof; IPv6/catch-all/split-catch-all refused, never silently dropped. Judge-runnable: `python3 examples/policy_proof.py`; also a `branchbox doctor` check | `src/branchbox/policy.py`, `tests/test_policy_equivalence.py` |
 | Human review gate | `review()` binds both filesystems' fingerprints into a digest and refuses unhashed (truncated/special) entries; `keep_approved(..., approved_by=...)` freezes the winner, recomputes it, and keeps it frozen through the keep, so a branch changed after review — or during the check — cannot ride the old approval | [docs/API.md](docs/API.md), [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
@@ -147,7 +158,7 @@ claims `injection_actions` only, public sample **60/60, score 1.00**
    [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) (all three
    fail-closed, short-result, cleanup-as-a-leg; eBPF nested-guest
    veth lane passed live 27 Dec, Postgres fork passed live
-   once 29 Dec, guest/host slot still pending — not claimed).
+   once 29 Dec, guest/host slot passed 1 Jan proof97, Postgres 3x pending).
 6. `PYTHONPATH=src python3 -m unittest discover -s tests` — 740 tests.
 7. `python3 examples/policy_proof.py` — one allowlist compiled to
    virtax rules + eBPF classifier, both read back and proven
@@ -317,9 +328,9 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 - `sign_in()` / `asign_in()` (TS signIn parity) and the guest/host
   service runtimes (`serve_guest_service`, `host_service_runtime`) are
   implemented and unit-tested, including a real unix-socket gRPC round
-  trip for Configure/Hook/raw methods and Hosted WhoIs/Call. Not yet
-  proven: those runtimes inside a live guest/host service slot on a
-  real cluster. Same-network traffic is not egress-filtered
+  trip for Configure/Hook/raw methods and Hosted WhoIs/Call. Proven
+  live 1 Jan 2027 proof97 inside a guest/host service slot on a
+  real cluster (proof-guest patches pending port, disclosed). Same-network traffic is not egress-filtered
   (measured — see docs/PROMPT_INJECTION.md).
 - **Positive egress control measured on boxd** (24 Dec 2026,
   sponsored hackathon credits, 16 vCPU machine): virtax 0.1.19 in a

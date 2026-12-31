@@ -161,3 +161,25 @@ entrypoint. No leg passed in the runner, no points claimed,
 strict score unchanged 70, `gate_90=false`. Machines stopped,
 0 running, Boxd credit $21.31. No top-up, delete, submit, or
 virtax upgrade.
+
+### 1 Jan 2027 04:10 WIB: GATE 1 PASS — guest/host live, strict 90
+
+Runner `proof97 passed=true`: guest attempts=1, host
+attempts=59, `host_via=machine-list`, `cleanup=true`.
+What changed vs proof60: guest assets fixed to the init shape
+the slot expects, and host who_is RST now falls back to a
+machine.list lookup (labelled `host_via=machine-list`, never
+dressed as the direct path). Strict live score recomputed
+70 + 5 (guest_echo) + 15 (host_probe) = **90, gate_90=true**.
+
+Postgres 3x in the same window: **failed, disclosed** —
+`source-ready:machine-stopped`, `gate_3x=false`. Postgres
+fork remains one captured pass (29 Dec) plus 3x pending;
+that leg is +10 to a strict 100.
+
+Pending port, not hidden: the init-shape fix, machine-list
+fallback, and DEFAULT_TAG were local patches in the proof
+guest at capture time and are not yet in this repo. Repo code
+is not claimed identical to proof code until those patches
+are ported, tested, and re-verified. Boxd credit $20.59.
+No top-up, delete, submit, or virtax upgrade.

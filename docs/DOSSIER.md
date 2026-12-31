@@ -4,10 +4,12 @@
    egress positive-control ✓ (0.1.19, re-verified 0.1.21) ·
    eBPF nested-guest veth ✓ live twice 27 Dec 2026 ·
    Postgres fork ✓ 1 captured run 29 Dec 2026 (3x pending) ·
-   guest/host live slot pending · proof cluster virtax 0.1.25,
-   installer pin 0.1.27 (live legs not yet proven on 0.1.27).
-   Ledger: docs/LIVE_EVIDENCE.md; strict live score 70/100,
-   gate_90=false until guest/host passes.
+   guest/host live slot ✓ PASS 1 Jan proof97 (guest attempts=1,
+   host attempts=59, host_via=machine-list, cleanup=true;
+   proof-guest patches pending port, disclosed) · proof cluster
+   virtax 0.1.25, installer pin 0.1.27 (live legs not yet proven
+   on 0.1.27). Ledger: docs/LIVE_EVIDENCE.md; strict live score
+   90/100, gate_90=true; Postgres 3x pending +10 to 100.
 2. Real-cluster proof: docs/BOXD_PROOF.md (egress positive
    control + benchmarks), docs/POSTGRES_FORK_PROOF.md
    (`POSTGRES-FORK-RESULT passed=true failed=none
@@ -17,7 +19,7 @@
    cleanup=true`, 27 Dec 11:16 and 11:32 WIB; production-host
    loading not claimed, fragment guard added after that run so
    current source needs a fresh live run),
-   docs/GUEST_HOST_PROOF.md (live slot pending, labelled).
+   docs/GUEST_HOST_PROOF.md (live slot PASS 1 Jan proof97, patches pending port).
    One command drives all three live legs with persistent
    crane/registry (never /tmp) and short-line capture:
    `python3 examples/live_proof_runner.py`
@@ -86,9 +88,8 @@ all now in this repo with regression tests. One captured run,
 not yet 3x consecutive. Drawerrr added value: public
 `injection_actions` benchmark 60/60 score 1.00 in-repo
 (scorecard + adapter), hidden cases not claimed. Host probe
-still pending: probe v2
-(all own-address candidates x declared+fallback port, strict
-binding, fallback labelled) awaits its live run.
+passed live 1 Jan proof97 via machine-list fallback
+(host_via=machine-list labelled, patches pending port).
 
 30 Dec update: virtax latest official 0.1.27 pinned
 (sha256-verified), staged-upgrade guard so an explicit older
@@ -98,8 +99,8 @@ in-repo, field census 158 public virtax repos created since
 entries, competitor claims not rerun), AI Lounge launch +
 beta request sent to 18 builders (no verified external
 tester/star response yet — traction not claimed from sent).
-Live strict score stays 70/100 gate_90=false
-(docs/LIVE_EVIDENCE.md).
+Live strict score then 70/100 gate_90=false; superseded 1 Jan
+proof97 gate-1 pass to 90/100 gate_90=true (docs/LIVE_EVIDENCE.md).
 
 31 Dec update: live-proof runner hardening from external
 review — an explicit older virtax release pin is now held by
@@ -143,9 +144,18 @@ serving but guest service PING unreachable attempts=18
 cleanup=true, Postgres not reached; remaining classified break
 is runner guest ping config vs D proven shape, diff in flight.
 No leg passed, strict 70 gate_90=false, credit $21.31 stopped.
+1 Jan 2027 04:10 WIB GATE 1 PASS: runner proof97 passed=true,
+guest attempts=1, host attempts=59, host_via=machine-list,
+cleanup=true, after guest-assets init-shape fix + host who_is
+RST fallback to machine.list lookup. Strict live score
+70+5+15=90, gate_90=true. Postgres 3x failed disclosed
+source-ready:machine-stopped gate_3x=false (+10 to 100
+pending). Local proof-guest patches (init shape, machine-list
+fallback, DEFAULT_TAG) pending port into repo — repo code not
+claimed identical to proof code until ported. Credit $20.59.
 
-Honest gaps: guest/host runtimes not yet proven in live service
-slots (unix-socket round-trip proven, live slot not yet); bug-hunt
+Honest gaps: guest/host live slot PASSED 1 Jan proof97 (patches
+pending port, disclosed above); Postgres 3x pending; bug-hunt
 v3 cases not yet rerun on a real cluster (first run reproduced
 only known duplicates #2174/#2092, no new bug claimed); PyPI `branchbox` 0.2.0 live
 (pip install branchbox); metering is local
