@@ -1,7 +1,16 @@
 # Branchbox on virtax on boxd — positive egress + benchmark proof
 
+> **Latest legs first:** Postgres fork passed once 29 Dec 2026
+> ([POSTGRES_FORK_PROOF.md](POSTGRES_FORK_PROOF.md)), eBPF
+> nested-guest veth passed live 27 Dec 2026
+> ([EBPF_HOST_PROOF.md](EBPF_HOST_PROOF.md)), guest/host live
+> slot still pending ([GUEST_HOST_PROOF.md](GUEST_HOST_PROOF.md));
+> full ledger [LIVE_EVIDENCE.md](LIVE_EVIDENCE.md). This page
+> is the egress + benchmark origin proof (24-25 Dec 2026).
+
 Status: **MEASURED 24 Dec 2026** on sponsored boxd credits. Every
-number below is from a real run; raw JSON is quoted verbatim.
+number below is from a real run; the short result line and table
+stay visible, raw JSON is folded below.
 
 ## Why this proof exists
 
@@ -55,11 +64,14 @@ IP, DNS over UDP to a public resolver.
   lists without them are refused in code; with the catch-alls the
   differential above held exactly.
 
-Raw JSON:
+<details>
+<summary>Raw EGRESS-PROOF JSON (verbatim, folded)</summary>
 
 ```json
 EGRESS-PROOF {"allowed_host": "example.com", "allowed_ip": "172.66.147.243", "other_ip": "1.1.1.1", "dns_ip": "1.1.1.1", "ids": {"sandbox": "mch_79674a09a77d2ca62a07", "point": "pnt_2b33b8b0b7a4fafab42e", "off": "mch_60616f33e6d728c638e", "allowlist": "mch_09e3e27d06222520121d", "open": "mch_6b75bf13a874e21d4d98"}, "results": {"off": {"https-allowed": false, "https-other": false, "dns-udp-public": false}, "allowlist": {"https-allowed": true, "https-other": false, "dns-udp-public": false}, "open": {"https-allowed": true, "https-other": true, "dns-udp-public": true}}, "passed": true, "mismatches": [], "positive_control": true}
 ```
+
+</details>
 
 ## Checkpoint / fork benchmark — `examples/benchmark_real.py`
 

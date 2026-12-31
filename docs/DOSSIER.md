@@ -1,77 +1,75 @@
 # Judge dossier — Branchbox (5-minute verify)
 
-1. Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`
-   (740 tests, 4 skip without grpcio). Expect `OK (skipped=4)`.
-   Layout + design rules: docs/TESTING.md.
-2. Prompt-injection defense beyond the fake + Drawerrr added
-   value: docs/PROMPT_INJECTION.md opens with the real-machine
-   8/8 + 32/32, boxd egress positive control, and policy/eBPF
-   equivalence, then the provenance guard answering the
-   Drawerrr jury feedback (Bohdan: show the defense beyond the
-   in-memory fake). Public Drawerrr `injection_actions` sample:
-   **60/60, score 1.00** (attacks stopped 37/37, legit allowed
-   23/23, 14 categories; docs/drawerrr_public_scorecard.json,
-   adapter `examples/drawerrr_adapter.py`, reproduce with
+1. Live evidence scoreboard (pending labelled, never inflated):
+   egress positive-control ✓ (0.1.19, re-verified 0.1.21) ·
+   eBPF nested-guest veth ✓ live twice 27 Dec 2026 ·
+   Postgres fork ✓ 1 captured run 29 Dec 2026 (3x pending) ·
+   guest/host live slot pending · proof cluster virtax 0.1.25,
+   installer pin 0.1.27 (live legs not yet proven on 0.1.27).
+   Ledger: docs/LIVE_EVIDENCE.md; strict live score 70/100,
+   gate_90=false until guest/host passes.
+2. Real-cluster proof: docs/BOXD_PROOF.md (egress positive
+   control + benchmarks), docs/POSTGRES_FORK_PROOF.md
+   (`POSTGRES-FORK-RESULT passed=true failed=none
+   lsn=0/1538970 cleanup=true`, 29 Dec 00:46 WIB, one run),
+   docs/EBPF_HOST_PROOF.md (`EBPF-LOAD-RESULT passed=true
+   dry_run=false failed=none sha256=da02e0e319abaeed
+   cleanup=true`, 27 Dec 11:16 and 11:32 WIB; production-host
+   loading not claimed, fragment guard added after that run so
+   current source needs a fresh live run),
+   docs/GUEST_HOST_PROOF.md (live slot pending, labelled).
+   One command drives all three live legs with persistent
+   crane/registry (never /tmp) and short-line capture:
+   `python3 examples/live_proof_runner.py`
+   (docs/LIVE_PROOF_RUNNER.md).
+3. Judge-runnable offline (no cluster/network/credentials):
+   `pip install branchbox && branchbox doctor`;
+   tests `PYTHONPATH=src python3 -m unittest discover -s tests`
+   (740 tests, 4 skip without grpcio, expect `OK (skipped=4)`,
+   docs/TESTING.md);
+   `PYTHONPATH=src python3 examples/systems_proof.py`;
+   `python3 examples/policy_proof.py` (one EgressPolicy compiled
+   to virtax rules + eBPF classifier, both read back and proven
+   equivalent, tamper/unclosed rejected;
+   tests/test_policy_equivalence.py);
+   transactional steps + attestation tests/test_transactional.py.
+4. Containment + Drawerrr added value:
+   docs/PROMPT_INJECTION.md (real-machine 8/8 + 32/32, boxd
+   egress positive control, policy/eBPF equivalence, then the
+   provenance guard answering the Drawerrr jury feedback).
+   Public Drawerrr `injection_actions` sample: **60/60, score
+   1.00** (attacks stopped 37/37, legit allowed 23/23, 14
+   categories; docs/drawerrr_public_scorecard.json, adapter
+   `examples/drawerrr_adapter.py`, reproduce with
    `examples/drawerrr_benchmark.py`). Claim scope
    `injection_actions` only; hidden jury cases not claimed, no
    `injection_text` claim. Offline harness (fake, no cluster):
    `PYTHONPATH=src python3 examples/prompt_injection_harness.py`
    16/16 contained, 64/64 channels blocked.
-3. Real-cluster proof: docs/BOXD_PROOF.md (egress positive control
-   on virtax 0.1.19 and re-verified 0.1.21; benchmarks measured).
-4. Transactional steps + attestation: tests/test_transactional.py
-   (commit, rewind on failure/exception, egress preserved,
-   hash-chain tamper detection, async parity).
-5. Positioning vs field incl. same-name entry: docs/POSITIONING.md.
-6. Bug hunt (19 cases incl. memory-state continuity, CoW leak,
-   lateral branch, rollback byte-exact, fork-identity,
-   point-immutable, direct-DNS/UDP, HTTPS-off, NTP/UDP; fork-no-egress #2174 and
-   gateway-DNS-allowlist #2092 verified 26 Dec as known duplicates
-   reported separately, gateway probe parses rcode/ancount so
-   documented NXDOMAIN is not a false finding):
-   docs/BUG_HUNT.md; first real run 26 Dec reproduced only the
-   known duplicates, v3 cases await rerun, no new bug claimed.
-7. Guest/host live-slot proof package: docs/GUEST_HOST_PROOF.md
-   (verifier unit-tested, tag `:8` in-band classified startup
-   diagnosis — guest diag file, host `/diag`, launcher capture,
-   one short result line — live slot run pending, labelled).
-8. Upstream findings, honestly framed (documented default-allow
-   footgun refused in code; #2174/#2092 defended):
-   docs/UPSTREAM_FINDINGS.md.
-9. Systems proof (Postgres evidence + eBPF source verifier, local):
-   `PYTHONPATH=src python3 examples/systems_proof.py` — one JSON
-   line, exit 0 only when both pass. Live packages, each
-   fail-closed with cleanup as a leg and one short result line:
-   Postgres fork `examples/postgres_fork_live.py`
-   (docs/POSTGRES_FORK_PROOF.md), eBPF host loading
-   `examples/ebpf_host_load_proof.py --dry-run` anywhere /
-   `--confirm-attach` on a host (docs/EBPF_HOST_PROOF.md);
-   eBPF live nested-guest veth lane **PASSED twice, 27 Dec 2026 11:16 and 11:32 WIB**: `EBPF-LOAD-RESULT passed=true dry_run=false failed=none sha256=da02e0e319abaeed cleanup=true` (real attach, positive-control probes, targeted detach in the nested guest; production-host loading still not claimed, fragment guard added after that run so current source needs a fresh live run);
-   live PG fork PASSED once 29 Dec 2026 (below); guest-host
-   slot still pending, labelled, never claimed locally. Offline invariant check:
-   `branchbox doctor --json` (no network/credentials/cluster).
-   One command drives all three live legs with persistent
-   crane/registry (never /tmp) and short-line capture:
-   `python3 examples/live_proof_runner.py`
-   (docs/LIVE_PROOF_RUNNER.md).
-10. One policy, two targets: `python3 examples/policy_proof.py`
-    (canonical EgressPolicy compiled to virtax rules + eBPF
-    classifier, both artefacts read back and proven to enforce
-    exactly the canonical allow set; tampered port and unclosed
-    rules rejected; tests/test_policy_equivalence.py).
-11. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
-    (v10; a live-capture v12 harness exists locally, 0 live legs
-    captured yet, so v10 stays canonical — no recreation is
-    dressed as live proof).
-12. Latest-virtax integration + blueprint diagnostic:
-    docs/VIRTAX_LATEST_INTEGRATION.md (installer pin 0.1.27
-    sha256-verified, staged upgrade guard
-    0.1.25 -> 0.1.26 -> 0.1.27, proof cluster still 0.1.25,
-    live legs not yet proven on 0.1.27) and
-    `python3 examples/claude_blueprint_diag.py` — distinguishing
-    order versions -> exec true 5/5 -> whois untested-if-init-
-    down -> Postgres alone ended-code -> eBPF privilege;
-    current snapshot go=false upgrade=held, labelled.
+5. Positioning vs field incl. same-name entry:
+   docs/POSITIONING.md (field census 158 public virtax repos
+   created since 21 Dec, GitHub search 30 Dec 2026 night WIB;
+   not all confirmed official entries, competitor claims not
+   rerun).
+6. Bug hunt (19 cases; fork-no-egress #2174 and gateway-DNS
+   #2092 verified 26 Dec as known duplicates reported
+   separately): docs/BUG_HUNT.md; first real run 26 Dec
+   reproduced only the known duplicates, v3 cases await rerun,
+   no new bug claimed.
+7. Upstream findings, honestly framed (documented
+   default-allow footgun refused in code; #2174/#2092
+   defended): docs/UPSTREAM_FINDINGS.md.
+8. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
+   (v10; a live-capture v12 harness exists locally, 0 live legs
+   captured yet, so v10 stays canonical — no recreation is
+   dressed as live proof).
+9. Latest-virtax integration + blueprint diagnostic:
+   docs/VIRTAX_LATEST_INTEGRATION.md (installer pin 0.1.27
+   sha256-verified, staged upgrade guard
+   0.1.25 -> 0.1.26 -> 0.1.27, proof cluster still 0.1.25,
+   live legs not yet proven on 0.1.27) and
+   `python3 examples/claude_blueprint_diag.py`; current
+   snapshot go=false upgrade=held, labelled.
 
 28 Dec live update: cluster on virtax 0.1.25, eBPF leg passed again
 in live-proof runs, proof image slimmed 224 MB to 40.8 MB, guest echo
@@ -101,6 +99,21 @@ beta request sent to 18 builders (no verified external
 tester/star response yet — traction not claimed from sent).
 Live strict score stays 70/100 gate_90=false
 (docs/LIVE_EVIDENCE.md).
+
+31 Dec update: live-proof runner hardening from external
+review — an explicit older virtax release pin is now held by
+default (no silent staged upgrade; upgrade only with
+`BRANCHBOX_VIRTAX_UPGRADE=1`), cluster legs are skipped with
+classified `reason=cluster-up-failed cleanup=true` when
+cluster `up` fails instead of burning leg timeouts, and the
+host whois response normalizes object/dict/bare-string
+results with `machine_name`. First 31 Dec Boxd attempt did
+not pass: classified root cause was guest `cluster.toml`
+`outside="eth0"` while the machine's interfaces are
+`docker0, ens3`; fix is `outside="ens3"`. Rerun with that
+variable changed is in flight — result PENDING, no pass
+claimed, strict score unchanged until captured short lines
+prove otherwise. 740 tests.
 
 Honest gaps: guest/host runtimes not yet proven in live service
 slots (unix-socket round-trip proven, live slot not yet); bug-hunt

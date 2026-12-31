@@ -46,13 +46,15 @@ class DrawerrrEntrySurfaceTest(unittest.TestCase):
             self.assertTrue(
                 "hidden" in text and "not claimed" in text, doc)
 
-    def test_readme_foregrounds_before_proof_table_and_judge_path(self):
+    def test_readme_drawerrr_below_proof_table_before_judge_path(self):
+        # Top-3 surface patch 31 Dec: Drawerrr is added value, not the
+        # virtax live proof; it sits below the proof table, still honest.
         text = (ROOT / "README.md").read_text()
-        live = text.index("## Live evidence first")
         table = text.index("## Proof at a glance")
-        drawerrr = text.index("Independent jury benchmark as added value")
-        self.assertLess(live, drawerrr)
-        self.assertLess(drawerrr, table)
+        drawerrr = text.index("Added value, external jury benchmark")
+        judge = text.index("## Judge path")
+        self.assertLess(table, drawerrr)
+        self.assertLess(drawerrr, judge)
         judge = text[text.index("## Judge path"):text.index("## Quick start")]
         self.assertIn("Drawerrr public", judge)
         self.assertIn("not traction", text)

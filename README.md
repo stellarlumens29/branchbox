@@ -5,13 +5,17 @@
 
 **Demo (1:24):** https://www.youtube.com/watch?v=b_7iJc8HPN8 ·
 **Install:** `pip install branchbox` ·
-**Judge dossier:** [docs/DOSSIER.md](docs/DOSSIER.md) ·
-**Security:** [SECURITY.md](SECURITY.md) · **Supply chain:** [docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md) · **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) ·
-**Systems proof (no cluster):** `PYTHONPATH=src python3 examples/systems_proof.py`
+**Judge dossier:** [docs/DOSSIER.md](docs/DOSSIER.md)
 
 One virtax point primitive, three governed lanes: agent branches,
 Postgres branches, and a warm ingress pool — under one
 egress/review/attestation layer, with measured proof and labelled gaps.
+
+> **Live scoreboard (pending labelled, never inflated):**
+> egress ✓ positive-control · eBPF ✓ live · Postgres fork ✓ 1 run
+> (3x pending) · guest/host pending · 740 tests · PyPI 0.2.0
+>
+> **60-second check (no cluster):** `pip install branchbox && branchbox doctor`
 
 Built during the virtax holiday hackathon (21 Dec 2026 – 2 Jan 2027).
 Everything in this repository is new work from the hackathon period; it is
@@ -63,21 +67,6 @@ claim to be the official virtax package):
   registry/pre-pull/pool-cleanup plus bounded cut-short fork
   retry and exec marker hashing (now in this repo). Not yet
   3x consecutive, labelled as one run, never inflated.
-- **Independent jury benchmark as added value (Drawerrr):** the
-  Drawerrr jury (Bohdan) asked to see the defense beyond the
-  in-memory fake; the answer is now in this repo, not just in
-  the fake matrix. A provenance guard
-  (`branchbox.injection_guard`, adapter
-  `examples/drawerrr_adapter.py`) claims `injection_actions`
-  only and scores **60/60, score 1.00** on the public Drawerrr
-  sample (attacks stopped 37/37, legit allowed 23/23, 14
-  categories; [scorecard](docs/drawerrr_public_scorecard.json),
-  reproduce with `examples/drawerrr_benchmark.py`). Hidden jury
-  cases are not claimed and no `injection_text` claim is made.
-  For the virtax entry this is external, jury-shaped validation
-  of the containment lane on top of the boxd egress positive
-  control above — not traction, and not a substitute for the
-  live-cluster proof.
 - **Honest pending, not claimed:** host probe has not passed
   live yet (guest + host both report serving, probe leg still
   fails); probe v2 (every own-address candidate x declared+
@@ -98,20 +87,26 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 | Unit suite | 740 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
 | Egress actually filters (positive control) | Real cluster with outside NAT: off reached nothing, allowlist reached only the allowed host, open reached everything, `positive_control: true` — virtax 0.1.19, re-verified on 0.1.21 | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
 | Upstream findings | Allow rules alone do not close egress — virtax's documented default-allow semantics ("traffic no rule matches leaves"), a footgun for allowlist builders, measured on a real cluster and refused in code, not an upstream bug; fork/rollback egress non-inheritance (#2174, now documented in fork guide) restated on every fork; gateway-DNS forwarding under rule sets is known upstream #2092 (fix after 0.1.21, allowlist cannot close it client-side, egress-off/none gets NXDOMAIN) | [docs/UPSTREAM_FINDINGS.md](docs/UPSTREAM_FINDINGS.md) |
-| Prompt-injection containment | Defense beyond the fake first: 8/8 runs / 32/32 channels in real machines on CI, egress positive control on a real cluster (off nothing, allowlist only the allowed host, open everything), policy compiled to virtax rules + eBPF and read back equivalent; plus 16/16 runs / 64/64 channels against the fake (wire config evaluated; the fake does not enforce policy). Provenance guard `branchbox.injection_guard` claims `injection_actions` only (guards tool calls influenced by untrusted webpage/email/file/tool-output/tool-description/memory; no `injection_text` claim): public Drawerrr sample 60/60, score 1.00, hidden cases not claimed | [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md), [docs/drawerrr_public_scorecard.json](docs/drawerrr_public_scorecard.json) |
+| Prompt-injection containment | Real machines 8/8 runs / 32/32 channels + boxd egress positive control; fake 16/16 / 64/64 (fake does not enforce policy); provenance guard `injection_actions` only, Drawerrr public 60/60 score 1.00, hidden not claimed | [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md), [scorecard](docs/drawerrr_public_scorecard.json) |
 | Checkpoint / fork speed | Checkpoint mean 0.112 s, fork 1/2/4/8 mean 0.134/0.227/0.434/0.883 s (n=3, boxd host, 16 vCPU; nested-VM 0.1.21 checkpoint mean was 0.314 s) | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
 | Transactional steps | `run_transactional`: checkpoint → commit on exit 0, rewind to the pre-step point on failure/exception, egress preset preserved, never silently widened | [docs/API.md](docs/API.md), `tests/test_transactional.py` |
 | Attestation | `attestation(branch)` hash-chained timeline bundle (v2: identity fields branch/machine/point/egress/verified bound into the digest); `verify_attestation` fails a tampered/reordered step or a re-labelled identity | [docs/API.md](docs/API.md), `tests/test_transactional.py` |
 | Dashboard / metrics | Stdlib-only read-only dashboard (`branchbox.server`): KPI/SVG panels, branch + timeline + attestation views, live SSE event stream, Prometheus `/metrics`; loopback by default, token required off-loopback | [docs/API.md](docs/API.md), [docs/DOSSIER.md](docs/DOSSIER.md) |
-| Guest/host service runtimes | `serve_guest_service` / `host_service_runtime` unit-tested over real unix-socket gRPC round trips; live service-slot proof package is ready with in-band classified startup diagnosis (tag `:8`: guest diag file + host `/diag` endpoint + launcher stderr capture, one short `BRANCHBOX-PROOF-RESULT` line naming exact stage:reason, no raw logs/secrets — after tag `:7` verified `blobs=11` yet both legs refused with the reason unreachable), live run **pending — not yet proven**; probe v2 candidate-enumeration + fallback-port whois awaiting live run | [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) |
+| Guest/host service runtimes | Unit-tested over real unix-socket gRPC; live service-slot proof **pending — not yet proven** (probe v2 awaiting live run) | [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) |
 | Bug-hunt probes (docs-violating behaviour) | 19 cases: gateway-DNS forwarding under egress none (rcode/ancount parsed, NXDOMAIN is not a finding), DNS-over-TCP/UDP, IPv6 bypass, HTTPS-off, allowlist port+address precision, NTP/UDP, branch CoW leak, lateral branch reach, memory-state continuity, rollback byte-exact, fork-identity (new MAC/hostname), point-immutable (second rollback), allowed-host + open TCP/UDP controls, plus 2 known-duplicate cases reported separately (#2174 documented default, #2092 fix after 0.1.21); first real run 26 Dec reproduced only the known duplicates, v3 cases await rerun — no new upstream bug claimed | [docs/BUG_HUNT.md](docs/BUG_HUNT.md), `examples/bug_hunt_real.py` |
 | Systems depth (one point primitive, three lanes) | Warm-pool autoscaler (queue+SLO), hitless ingress drain + canary SLO rollback, Postgres branch plan with WAL/idle + identifier/host injection validation and fail-closed evidence bundle (pg_isready + WAL + LSN + SELECT 1), eBPF default-deny TC compiler with static source verifier + loader plan (catch-all and IPv6 refused, never silently dropped) — controllers unit-tested, `examples/systems_proof.py` judge-runnable | [docs/SYSTEMS_DEPTH.md](docs/SYSTEMS_DEPTH.md), `tests/test_systems.py` |
 | Postgres fork live proof package | `examples/postgres_fork_live.py`: source machine (egress off, unix-socket-only) → seed marker → CHECKPOINT → point → branch fork on isolated network → pg_isready/SELECT 1/marker/divergence-isolation/LSN evidence, cleanup is a leg, one short `POSTGRES-FORK-RESULT` line; fake-tested fail-closed, **live PASSED once 29 Dec 2026** `passed=true failed=none lsn=0/1538970 cleanup=true` (boxd 0.1.25; not yet 3x consecutive) | [docs/POSTGRES_FORK_PROOF.md](docs/POSTGRES_FORK_PROOF.md), `tests/test_systems_live_proof.py` |
-| eBPF host-loading proof package | `examples/ebpf_host_load_proof.py`: compile → verify → attach (explicit `--confirm-attach` only) → filter visible → allowed probe connects / denied probe dropped with pre-attach positive control → targeted detach (only our pref/handle filter, never every egress filter) verified, result bound to source sha256, cleanup is a leg; `--dry-run` judge-runnable anywhere and labelled not-loaded; live nested-guest veth lane **PASSED twice, 27 Dec 2026 11:16 and 11:32 WIB**: `EBPF-LOAD-RESULT passed=true dry_run=false failed=none sha256=da02e0e319abaeed cleanup=true` (real attach, positive-control probes, targeted detach in the nested guest; production-host loading still not claimed; a fragment-offset guard was added to the compiler after that run, so the current source sha differs and needs a fresh live run before its exact sha is claimed loaded) | [docs/EBPF_HOST_PROOF.md](docs/EBPF_HOST_PROOF.md), `tests/test_systems_live_proof.py` |
+| eBPF host-loading proof package | Live nested-guest veth **PASSED twice 27 Dec 2026** `EBPF-LOAD-RESULT passed=true dry_run=false cleanup=true` (real attach, positive-control probes, targeted detach; production-host loading not claimed; compiler guard added after, current sha needs fresh live run) | [docs/EBPF_HOST_PROOF.md](docs/EBPF_HOST_PROOF.md), `tests/test_systems_live_proof.py` |
 | One-command live proof runner | `examples/live_proof_runner.py`: persistent crane + registry (`--disk`, never /tmp), proof image manifest/blob verify, tomllib-validated cluster.toml service rewrite + `virtax-install up`, then guest/host + Postgres fork + eBPF legs with only short result lines on the terminal (full logs/results 0600 in persistent state); API address/key auto-discovered from env file / cluster.toml / `.virtax-state/api-key` (sources only printed), eBPF veth lane attaches live by default and dry-run never counts; fake-tested; combined all-legs run pending (Postgres + eBPF legs passed live separately, guest/host probe leg pending) | [docs/LIVE_PROOF_RUNNER.md](docs/LIVE_PROOF_RUNNER.md), `tests/test_live_proof_runner.py` |
 | Installable distribution | `pip install branchbox` 0.2.0 on PyPI, Trusted Publishing + provenance, Apache-2.0 LICENSE detected by GitHub; `scripts/verify_dist.py` verifies a locally built wheel/sdist (contents, RECORD hashes, no operator state) before any publish | https://pypi.org/project/branchbox/, `scripts/verify_dist.py` |
 | One policy, two targets, proven equivalent | `EgressPolicy` canonicalises an IPv4 allowlist (adjacent/overlapping CIDRs merged per port+protocol, sha256 digest spelling-invariant), compiles it to virtax egress rules **and** the default-deny eBPF classifier through the existing validators, then reads both artefacts back and proves they enforce exactly the canonical allow set — tampered eBPF port, unclosed virtax rules, extra narrowing deny, protocol-less allow all fail the proof; IPv6/catch-all/split-catch-all refused, never silently dropped. Judge-runnable: `python3 examples/policy_proof.py`; also a `branchbox doctor` check | `src/branchbox/policy.py`, `tests/test_policy_equivalence.py` |
 | Human review gate | `review()` binds both filesystems' fingerprints into a digest and refuses unhashed (truncated/special) entries; `keep_approved(..., approved_by=...)` freezes the winner, recomputes it, and keeps it frozen through the keep, so a branch changed after review — or during the check — cannot ride the old approval | [docs/API.md](docs/API.md), [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
+
+Added value, external jury benchmark (Drawerrr): provenance guard
+claims `injection_actions` only, public sample **60/60, score 1.00**
+(attacks 37/37, legit 23/23; hidden cases not claimed, not traction) —
+[scorecard](docs/drawerrr_public_scorecard.json),
+[docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md).
 
 ## Judge path (5 minutes)
 
@@ -337,6 +332,11 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 - **Published to PyPI** (26 Dec 2026): `pip install branchbox`
   (0.2.0, https://pypi.org/project/branchbox/), via PyPI Trusted
   Publishing from GitHub Actions with provenance.
+
+More: [SECURITY.md](SECURITY.md) ·
+[docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md) ·
+[CONTRIBUTING.md](CONTRIBUTING.md) · systems proof (no cluster):
+`PYTHONPATH=src python3 examples/systems_proof.py`
 
 ## License
 
