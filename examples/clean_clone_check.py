@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """One-command clean-clone check: no cluster, network, or credentials.
 
-Run from a fresh clone:
+Run from a fresh clone (Python 3.10+, no pip install, no
+grpcio/protobuf needed for this offline check):
     python3 examples/clean_clone_check.py
 
 It verifies the offline doctor, the egress policy equivalence proof,
@@ -28,7 +29,14 @@ def main() -> int:
             [sys.executable, str(ROOT / "examples" / script)],
             cwd=ROOT, capture_output=True, text=True, timeout=120)
         if proc.returncode != 0:
-            print(f"CLEAN-CLONE-CHECK passed=false leg={script}")
+            print(f"CLEAN-CLONE-CHECK passed=false leg={script} "
+                  f"exit={proc.returncode}")
+            for label, text in (("stdout", proc.stdout),
+                                ("stderr", proc.stderr)):
+                tail = text.strip().splitlines()[-20:]
+                if tail:
+                    print(f"--- {script} {label} (last {len(tail)} lines) ---")
+                    print("\n".join(tail))
             return 1
     print("CLEAN-CLONE-CHECK passed=true legs=doctor,policy,quickstart-fake "
           "cluster=none")

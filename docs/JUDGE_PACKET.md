@@ -127,7 +127,7 @@ winner, with Postgres-shaped env/args (unix socket only, egress off).
 
 ## Verify in five minutes
 
-1. `pip install branchbox && branchbox doctor` or clean clone `python3 examples/clean_clone_check.py`
+1. Pick ONE: PyPI path (Python 3.10+) `pip install branchbox && branchbox doctor`, OR clean-clone path (Python 3.10+, no pip install, no grpcio/protobuf needed) `python3 examples/clean_clone_check.py`. External clean-clone check requested 1 Jan 2027; feedback pending — offline smoke only, not live-cluster proof.
 2. `python3 examples/policy_proof.py`
 3. `python3 examples/benchmark_table.py`
 4. `PYTHONPATH=src python3 -m unittest discover -s tests`

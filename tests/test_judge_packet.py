@@ -88,6 +88,16 @@ class JudgePacketDocTest(unittest.TestCase):
         self.assertIn("Feature status audit", readme)
         self.assertIn("Egress containment evidence", readme)
         self.assertTrue((ROOT / "examples" / "clean_clone_check.py").exists())
+        # External-feedback fixes: separate paths, version, deps, errors.
+        for needle in ("pick ONE path", "Python 3.10+",
+                       "no pip install needed",
+                       "no grpcio/protobuf",
+                       "offline smoke only, not live-cluster proof"):
+            self.assertIn(needle, readme)
+        script = (ROOT / "examples" / "clean_clone_check.py").read_text()
+        self.assertIn("proc.stdout", script)
+        self.assertIn("proc.stderr", script)
+        self.assertIn("exit={proc.returncode}", script)
 
 
 if __name__ == "__main__":

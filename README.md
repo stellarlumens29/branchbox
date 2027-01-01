@@ -24,7 +24,12 @@ egress/review/attestation layer, with measured proof and labelled gaps.
 > strict live score 100 mechanical (90+10 captured legs)
 > · 757 tests · PyPI 0.3.0
 >
-> **60-second check (no cluster):** `pip install branchbox && branchbox doctor` · clean clone: `python3 examples/clean_clone_check.py`
+> **60-second check (no cluster) — pick ONE path, do not mix them:**
+> **A. PyPI install (Python 3.10+):** `pip install branchbox && branchbox doctor`
+> **B. Clean clone (Python 3.10+, no pip install needed):**
+> `git clone https://github.com/stellarlumens29/branchbox && cd branchbox && python3 examples/clean_clone_check.py`
+> Path B needs no grpcio/protobuf — those are only for live-cluster gRPC
+> legs and proto regeneration, not the offline clean-clone smoke check.
 
 ![Branchbox dashboard: three forked branches with off/allowlist/open egress, transactional timeline with one committed and one rolled-back step, attestation chains verified](docs/assets/dashboard.png)
 
@@ -153,7 +158,7 @@ claims `injection_actions` only, public sample **60/60, score 1.00**
 | Postgres branch fork | Live captured | 3/3 consecutive proof131 |
 | eBPF classifier / host loading | Live nested-guest captured | Production-host loading not claimed |
 | Dashboard | Fake-plane screenshot labelled | UI surface, not cluster proof |
-| Clean-clone smoke check | Offline reproducible | `python3 examples/clean_clone_check.py`; doctor + policy + labelled-fake quickstart, no cluster |
+| Clean-clone smoke check | Offline reproducible; external clean-clone check requested 1 Jan 2027, feedback pending | `python3 examples/clean_clone_check.py`; doctor + policy + labelled-fake quickstart, no cluster — offline smoke only, not live-cluster proof |
 
 ## Egress containment evidence
 
