@@ -8,5 +8,5 @@
 # pyproject.toml (grpcio >=1.86.1 fixes CVE-2026-149818;
 # protobuf >=6.33.5 fixes CVE-2026-0994).
 grpcio==1.86.1
-protobuf==6.33.6
-build==1.2.2
+protobuf==7.37.1
+build==1.6.1
