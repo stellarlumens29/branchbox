@@ -1,5 +1,7 @@
 # Contributing
 
+> **Status update 1 Jan 2027 (supersedes stale status below):** guest/host PASS proof97 (passed=true, host_via=machine-list), Postgres fork 3/3 PASS proof131 (gate_3x=true), strict mechanical leg score 100 with host repo-code re-verify caveat. Canonical ledger: [LIVE_EVIDENCE.md](docs/LIVE_EVIDENCE.md) / [DOSSIER.md](docs/DOSSIER.md). Lines below are the dated record at time of writing.
+
 ## Run the suite
 
 ```sh

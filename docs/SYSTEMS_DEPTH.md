@@ -1,5 +1,7 @@
 # Systems depth — beating sluice + vxpg on breadth, honestly
 
+> **Status update 1 Jan 2027 (supersedes stale status below):** guest/host PASS proof97 (passed=true, host_via=machine-list), Postgres fork 3/3 PASS proof131 (gate_3x=true), strict mechanical leg score 100 with host repo-code re-verify caveat. Canonical ledger: [LIVE_EVIDENCE.md](LIVE_EVIDENCE.md) / [DOSSIER.md](DOSSIER.md). Lines below are the dated record at time of writing.
+
 Sluice is deep on ingress/autoscaling; vxpg is deep on Postgres
 branching. Branchbox's answer is not to out-claim either in its home
 lane, but to cover **both lanes plus the SDK/containment core neither

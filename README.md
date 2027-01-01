@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 **Demo (1:24, earlier cut — final live-capture cut pending, see scoreboard):** https://www.youtube.com/watch?v=b_7iJc8HPN8 ·
-**Install:** `pip install branchbox` ·
+**Install (judges, current main):** `pip install git+https://github.com/stellarlumens29/branchbox` · PyPI `branchbox` 0.2.0 is an older 26 Dec beta (pre-proof97/131) — do not judge current main by it ·
 **Judge dossier (5-min verify):** [docs/DOSSIER.md](docs/DOSSIER.md) ·
 **Live ledger:** [docs/LIVE_EVIDENCE.md](docs/LIVE_EVIDENCE.md)
 
@@ -19,7 +19,7 @@ egress/review/attestation layer, with measured proof and labelled gaps.
 > proof135 passed=true host_via=machine-list-client) ·
 > Postgres fork ✓ 3/3 1 Jan proof131 gate_3x=true ·
 > strict live score 100 mechanical (90+10 captured legs)
-> · 747 tests · PyPI 0.2.0
+> · 752 tests · PyPI 0.3.0
 >
 > **60-second check (no cluster):** `pip install branchbox && branchbox doctor`
 
@@ -115,7 +115,7 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 |---|---|---|
 | Python SDK namespace parity | 177/177 methods, sync **and** async, mirroring the TypeScript SDK surface | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/API.md](docs/API.md) |
 | Control-API coverage in the fake | 155/155 control RPCs have in-memory fake handlers (`virtax.testing`) | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md) |
-| Unit suite | 747 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
+| Unit suite | 752 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
 | Egress actually filters (positive control) | Real cluster with outside NAT: off reached nothing, allowlist reached only the allowed host, open reached everything, `positive_control: true` — virtax 0.1.19, re-verified on 0.1.21 | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
 | Upstream findings | Allow rules alone do not close egress — virtax's documented default-allow semantics ("traffic no rule matches leaves"), a footgun for allowlist builders, measured on a real cluster and refused in code, not an upstream bug; fork/rollback egress non-inheritance (#2174, now documented in fork guide) restated on every fork; gateway-DNS forwarding under rule sets is known upstream #2092 (fix after 0.1.21, allowlist cannot close it client-side, egress-off/none gets NXDOMAIN) | [docs/UPSTREAM_FINDINGS.md](docs/UPSTREAM_FINDINGS.md) |
 | Prompt-injection containment | Real machines 8/8 runs / 32/32 channels + boxd egress positive control; fake 16/16 / 64/64 (fake does not enforce policy); provenance guard `injection_actions` only, Drawerrr public 60/60 score 1.00, hidden not claimed | [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md), [scorecard](docs/drawerrr_public_scorecard.json) |
@@ -129,7 +129,7 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 | Postgres fork live proof package | `examples/postgres_fork_live.py`: source machine (egress off, unix-socket-only) → seed marker → CHECKPOINT → point → branch fork on isolated network → pg_isready/SELECT 1/marker/divergence-isolation/LSN evidence, cleanup is a leg, one short `POSTGRES-FORK-RESULT` line; fake-tested fail-closed, **live PASSED once 29 Dec 2026** `passed=true failed=none lsn=0/1538970 cleanup=true` (boxd 0.1.25); **3/3 consecutive PASS 1 Jan 2027 proof131 gate_3x=true** | [docs/POSTGRES_FORK_PROOF.md](docs/POSTGRES_FORK_PROOF.md), `tests/test_systems_live_proof.py` |
 | eBPF host-loading proof package | Live nested-guest veth **PASSED twice 27 Dec 2026** `EBPF-LOAD-RESULT passed=true dry_run=false cleanup=true` (real attach, positive-control probes, targeted detach; production-host loading not claimed; compiler guard added after, current sha needs fresh live run) | [docs/EBPF_HOST_PROOF.md](docs/EBPF_HOST_PROOF.md), `tests/test_systems_live_proof.py` |
 | One-command live proof runner | `examples/live_proof_runner.py`: persistent crane + registry (`--disk`, never /tmp), proof image manifest/blob verify, tomllib-validated cluster.toml service rewrite + `virtax-install up`, then guest/host + Postgres fork + eBPF legs with only short result lines on the terminal (full logs/results 0600 in persistent state); API address/key auto-discovered from env file / cluster.toml / `.virtax-state/api-key` (sources only printed), eBPF veth lane attaches live by default and dry-run never counts; fake-tested; guest/host passed live proof97 + host re-verified proof135 machine-list-client; Postgres 3/3 proof131 gate_3x=true; no single all-legs run claimed | [docs/LIVE_PROOF_RUNNER.md](docs/LIVE_PROOF_RUNNER.md), `tests/test_live_proof_runner.py` |
-| Installable distribution | `pip install branchbox` 0.2.0 on PyPI, Trusted Publishing + provenance, Apache-2.0 LICENSE detected by GitHub; `scripts/verify_dist.py` verifies a locally built wheel/sdist (contents, RECORD hashes, no operator state) before any publish | https://pypi.org/project/branchbox/, `scripts/verify_dist.py` |
+| Installable distribution | `pip install branchbox` 0.3.0 on PyPI, Trusted Publishing + provenance, Apache-2.0 LICENSE detected by GitHub; `scripts/verify_dist.py` verifies a locally built wheel/sdist (contents, RECORD hashes, no operator state) before any publish | https://pypi.org/project/branchbox/, `scripts/verify_dist.py` |
 | One policy, two targets, proven equivalent | `EgressPolicy` canonicalises an IPv4 allowlist (adjacent/overlapping CIDRs merged per port+protocol, sha256 digest spelling-invariant), compiles it to virtax egress rules **and** the default-deny eBPF classifier through the existing validators, then reads both artefacts back and proves they enforce exactly the canonical allow set — tampered eBPF port, unclosed virtax rules, extra narrowing deny, protocol-less allow all fail the proof; IPv6/catch-all/split-catch-all refused, never silently dropped. Judge-runnable: `python3 examples/policy_proof.py`; also a `branchbox doctor` check | `src/branchbox/policy.py`, `tests/test_policy_equivalence.py` |
 | Human review gate | `review()` binds both filesystems' fingerprints into a digest and refuses unhashed (truncated/special) entries; `keep_approved(..., approved_by=...)` freezes the winner, recomputes it, and keeps it frozen through the keep, so a branch changed after review — or during the check — cannot ride the old approval | [docs/API.md](docs/API.md), [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
 
@@ -166,7 +166,7 @@ claims `injection_actions` only, public sample **60/60, score 1.00**
    fail-closed, short-result, cleanup-as-a-leg; eBPF nested-guest
    veth lane passed live 27 Dec, Postgres fork passed live
    once 29 Dec, guest/host slot passed 1 Jan proof97, Postgres 3/3 passed 1 Jan proof131 gate_3x=true, host re-verified proof135).
-6. `PYTHONPATH=src python3 -m unittest discover -s tests` — 747 tests.
+6. `PYTHONPATH=src python3 -m unittest discover -s tests` — 752 tests.
 7. `python3 examples/policy_proof.py` — one allowlist compiled to
    virtax rules + eBPF classifier, both read back and proven
    equivalent, tamper/unclosed negative controls rejected.
@@ -318,7 +318,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 747 unit tests (see ARCHITECTURE.md for the exact inventory,
+  and async, 155/155 control RPCs with in-memory fake handlers, 752 unit tests (see ARCHITECTURE.md for the exact inventory,
   docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the
   `branchbox-real-demo` workflow installs virtax single-node on a free
@@ -361,7 +361,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
   0.127/0.212/0.656/1.783 s (n=3). Details in
   [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md).
 - **Published to PyPI** (26 Dec 2026): `pip install branchbox`
-  (0.2.0, https://pypi.org/project/branchbox/), via PyPI Trusted
+  (0.3.0, https://pypi.org/project/branchbox/), via PyPI Trusted
   Publishing from GitHub Actions with provenance.
 
 More: [SECURITY.md](SECURITY.md) ·

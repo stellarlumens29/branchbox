@@ -1,5 +1,7 @@
 # One-command live proof runner
 
+> **Status update 1 Jan 2027 (supersedes stale status below):** guest/host PASS proof97 (passed=true, host_via=machine-list), Postgres fork 3/3 PASS proof131 (gate_3x=true), strict mechanical leg score 100 with host repo-code re-verify caveat. Canonical ledger: [LIVE_EVIDENCE.md](LIVE_EVIDENCE.md) / [DOSSIER.md](DOSSIER.md). Lines below are the dated record at time of writing.
+
 Status: runner ready and unit-tested with fakes
 (`tests/test_live_proof_runner.py`). Its eBPF veth lane passed
 live in the nested guest twice on 27 Dec 2026

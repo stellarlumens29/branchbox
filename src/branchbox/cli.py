@@ -441,6 +441,20 @@ def _load_state(path: str, fake: bool) -> dict:
                 _label, canonical = normalize_egress(value)
                 if canonical != value:
                     raise ValueError("egress rules not canonical")
+                if label == "allowlist":
+                    # Raw-list canonical label is always "custom";
+                    # an allowlist label must carry allowlist shape:
+                    # allow rules first, then both deny catch-alls.
+                    # Deny-only (open-minus-deny) under an allowlist
+                    # label is a posture lie, refused here.
+                    allows = [r for r in value
+                              if r.get("action") == "allow"]
+                    tail = value[-2:] if len(value) >= 2 else []
+                    if not allows or [r.get("to") for r in tail] != \
+                            ["0.0.0.0/0", "::/0"] or any(
+                            r.get("action") != "deny" for r in tail):
+                        raise ValueError(
+                            "allowlist label without allowlist shape")
         except ValueError:
             _bad_state(path, f"{where} egress label/value mismatch")
     return state

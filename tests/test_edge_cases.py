@@ -50,7 +50,7 @@ class EgressFormsTest(unittest.TestCase):
         _, rules = normalize_egress("allowlist",
                                     allow=[{"to": "192.0.2.0/24"}])
         self.assertEqual(rules[0]["ports"], [443])
-        self.assertNotIn("protocol", rules[0])
+        self.assertEqual(rules[0]["protocol"], "tcp")
 
     def test_deny_rule_rejected_in_allowlist(self):
         with self.assertRaises(ValueError):
@@ -272,10 +272,9 @@ class AllowlistHardeningTest(unittest.TestCase):
             [{"action": "deny", "to": "0.0.0.0/0"}])
         self.assertEqual(label, "custom")
 
-    def test_host_bits_canonicalised_to_network(self):
-        _, rules = normalize_egress("allowlist",
-                                    allow=["203.0.113.10/24"])
-        self.assertEqual(rules[0]["to"], "203.0.113.0/24")
+    def test_host_bits_rejected_not_widened(self):
+        with self.assertRaises(ValueError):
+            normalize_egress("allowlist", allow=["203.0.113.10/24"])
 
 
 class ReviewGateCoreTest(unittest.TestCase):

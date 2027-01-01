@@ -13,7 +13,8 @@ class AuditFixes(unittest.TestCase):
   for rules in ([{"action":"Allow","to":"0.0.0.0/0"}],[{"action":"ACTION_ALLOW","to":"::/0"}],[{"action":"allow","to":"0.0.0.0/1","ports":[{"from":1,"to":65535}]},{"action":"allow","to":"128.0.0.0/1","ports":[{"from":1,"to":65535}]}]):
    with self.assertRaises(ValueError): normalize_egress(rules)
   with self.assertRaises(ValueError): normalize_egress("allowlist",allow=["0.0.0.0/1","128.0.0.0/1"])
-  self.assertEqual(normalize_egress([{"action":"DENY","to":"10.0.0.1/8","protocol":"PROTOCOL_TCP"}])[1][0],{"action":"deny","to":"10.0.0.0/8","ports":[{"from":1,"to":65535}],"protocol":"tcp"})
+  with self.assertRaises(ValueError): normalize_egress([{"action":"DENY","to":"10.0.0.1/8","protocol":"PROTOCOL_TCP"}])
+  self.assertEqual(normalize_egress([{"action":"DENY","to":"10.0.0.0/8","protocol":"PROTOCOL_TCP"}])[1][0],{"action":"deny","to":"10.0.0.0/8","ports":[{"from":1,"to":65535}],"protocol":"tcp"})
  def test_fork_verified_marker_and_discard_guard(self):
   c,b,s=make(); b.client.machine.fs.mkdir(s,"/w"); b.client.machine.fs.write(s,"/w/a",b"x"*2000000)
   br=b.fork(b.checkpoint(s),1)[0]; self.assertTrue(br.verified); self.assertTrue(br.marker_sha256)

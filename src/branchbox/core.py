@@ -118,7 +118,7 @@ def _parse_cidr(value, what):
             or value != value.strip() or "%" in value:
         raise ValueError(f"{what} is not a CIDR range: {value!r}")
     try:
-        return ipaddress.ip_network(value, strict=False)
+        return ipaddress.ip_network(value, strict=True)
     except ValueError as exc:
         raise ValueError(f"{what} is not a CIDR range: {value!r}") from exc
 
@@ -226,18 +226,20 @@ def _validate_allow_entry(entry) -> dict:
 
     Accepts "203.0.113.0/24", ("203.0.113.0/24", [443, (8000, 8100)]),
     or {"to": cidr, "ports": [...], "protocol": "tcp"}.
-    Default ports: [443] (https out, nothing else).
+    Default ports [443] + protocol tcp (https out, nothing else;
+    protocol-less virtax rules mean TCP+UDP, so UDP/443 must be
+    opted into explicitly with protocol='udp').
     """
     if isinstance(entry, str):
-        to, ports, protocol = entry, [443], None
+        to, ports, protocol = entry, [443], "tcp"
     elif isinstance(entry, (tuple, list)) and len(entry) == 2:
-        to, ports, protocol = entry[0], entry[1], None
+        to, ports, protocol = entry[0], entry[1], "tcp"
     elif isinstance(entry, dict):
         if set(entry)-{'action','to','ports','protocol'}: raise ValueError(f"unknown allowlist entry keys: {sorted(set(entry)-{'action','to','ports','protocol'})}")
         to = entry.get("to")
         ports = entry.get("ports", [443])
         if ports is None: raise ValueError("allowlist entry ports must not be None")
-        protocol = entry.get("protocol")
+        protocol = entry.get("protocol", "tcp")
         _canonical_word(entry.get("action", "allow"), "action", ("allow",))
     else:
         raise ValueError(f"bad allowlist entry: {entry!r}")
@@ -252,8 +254,8 @@ def _validate_allow_entry(entry) -> dict:
             "must name specific ranges (use egress='open' if you really "
             "mean everything out)")
     _reject_mapped_v4(network, 'allow')
-    # Canonicalise host bits away (203.0.113.10/24 -> 203.0.113.0/24) so
-    # the wire rule is exactly the range that was validated.
+    # Host bits already rejected by _parse_cidr (strict): the wire
+    # rule is exactly the range that was named, never widened.
     to = str(network)
     wire_ports = _canonical_ports(ports)
     if protocol is not None:

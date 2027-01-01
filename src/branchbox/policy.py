@@ -67,7 +67,7 @@ def _entry(item):
     if not isinstance(cidr, str) or "%" in cidr or len(cidr) > 64:
         raise ValueError(f"policy cidr must be a CIDR string: {cidr!r}")
     try:
-        net = ipaddress.ip_network(cidr, strict=False)
+        net = ipaddress.ip_network(cidr, strict=True)
     except ValueError as exc:
         raise ValueError(f"policy cidr is not a CIDR range: {cidr!r}") from exc
     if net.version != 4:
@@ -221,7 +221,7 @@ def _virtax_allow_set(value):
             denies.append((to, ports, proto))
             continue
         try:
-            net = ipaddress.ip_network(to, strict=False)
+            net = ipaddress.ip_network(to, strict=True)
         except (ValueError, TypeError):
             return None
         if net.version != 4:

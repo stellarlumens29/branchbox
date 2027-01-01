@@ -56,7 +56,7 @@ class EgressPresetTest(unittest.TestCase):
                                                       )])
         self.assertEqual(label, "allowlist")
         self.assertEqual(rules[0], {"action": "allow", "to": "203.0.113.0/24",
-                                    "ports": [443]})
+                                    "ports": [443], "protocol": "tcp"})
         self.assertEqual(rules[1]["ports"], [53])
 
     def test_normalize_rejects_bad_input(self):

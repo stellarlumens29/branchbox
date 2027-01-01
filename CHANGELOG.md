@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 — live proof + deep audit fixes (1 Jan 2027)
+
+- Guest/host live PASS proof97 + proof135 (machine-list fallback), Postgres fork 3/3 proof131, strict 100 mechanical sum of captured legs (no single all-legs run claimed).
+- Deep audit fixes: CIDR host-bits rejected, allowlist default tcp, anchored dedupe evidence scorer (host required), CLI allowlist label shape, duplicate services refused, whois found requires machine id, launcher inference exact-match, gated SHA-pinned publish workflow, stale docs superseded.
+- 752 tests OK skipped=4.
+
 ## Unreleased
 
 - Drawerrr public sample rerun on the expanded 60-case set

@@ -281,7 +281,7 @@ def compile_ebpf_egress(allow: list) -> str:
         if not isinstance(cidr, str) or "%" in cidr or len(cidr) > 64:
             raise ValueError(f"allow cidr must be a CIDR string: {cidr!r}")
         try:
-            net = ipaddress.ip_network(cidr, strict=False)
+            net = ipaddress.ip_network(cidr, strict=True)
         except ValueError as exc:
             raise ValueError(f"allow cidr is not a CIDR range: {cidr!r}") from exc
         if net.version != 4: raise ValueError("IPv6 allow rules refused: compiler is IPv4-only, never silently dropped")

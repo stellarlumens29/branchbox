@@ -126,7 +126,10 @@ class RawEgressTest(unittest.TestCase):
         self.assertEqual(egress_in(False), {"everything": False})
 
     def test_cidr_validated_and_canonicalised(self):
-        wire = egress_in([{"action": "Allow", "to": "203.0.113.10/24",
+        with self.assertRaises(ValueError):
+            egress_in([{"action": "Allow", "to": "203.0.113.10/24",
+                        "ports": 443}])
+        wire = egress_in([{"action": "Allow", "to": "203.0.113.0/24",
                            "ports": 443}])
         self.assertEqual(rules_of(wire)[0]["to"], "203.0.113.0/24")
         self.assertEqual(rules_of(wire)[0]["ports"], [{"port": 443}])
@@ -181,7 +184,9 @@ class RawEgressTest(unittest.TestCase):
 
 class IngressAllowTest(unittest.TestCase):
     def test_address_blocks_fail_closed_and_canonical(self):
-        self.assertEqual(address_blocks_in(["10.0.0.1/8", "10.0.0.0/8"]),
+        with self.assertRaises(ValueError):
+            address_blocks_in(["10.0.0.1/8"])
+        self.assertEqual(address_blocks_in(["10.0.0.0/8"]),
                          {"from": {"blocks": ["10.0.0.0/8"]}})
         for bad in (None, [], "10.0.0.0/8", b"10.0.0.0/8", 7,
                     ["evil.example"], ["10.0.0.0/33"], [None], [""]):
@@ -206,7 +211,7 @@ class IngressAllowTest(unittest.TestCase):
             for bad in (None, [], "10.0.0.0/8", ["nope"]):
                 with self.assertRaises(ValueError):
                     allow(target, bad)
-            self.assertEqual(allow(target, ["192.0.2.1/24"]).from_,
+            self.assertEqual(allow(target, ["192.0.2.0/24"]).from_,
                              ["192.0.2.0/24"])
 
     def test_allow_requires_explicit_blocks_async(self):

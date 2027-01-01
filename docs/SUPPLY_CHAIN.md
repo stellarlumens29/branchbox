@@ -1,5 +1,7 @@
 # Supply chain
 
+> **Status update 1 Jan 2027 (supersedes stale status below):** guest/host PASS proof97 (passed=true, host_via=machine-list), Postgres fork 3/3 PASS proof131 (gate_3x=true), strict mechanical leg score 100 with host repo-code re-verify caveat. Canonical ledger: [LIVE_EVIDENCE.md](LIVE_EVIDENCE.md) / [DOSSIER.md](DOSSIER.md). Lines below are the dated record at time of writing.
+
 What protects this repo's build/publish path today, what is only
 prepared, and the exact owner steps to activate the rest. Nothing
 here claims CI is green on the remote: at the time of writing the

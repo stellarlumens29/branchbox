@@ -15,17 +15,16 @@ mechanical so a score cannot be inflated by prose:
                               --
                               100
 
-Current captured evidence (29 Dec 2026) therefore scores in the
-low-to-mid 80s: host probe has not passed live and postgres fork
-has passed once, not three consecutive times.  Reaching >=90
-requires BOTH the host_probe leg passing live AND three
-consecutive postgres fork passes -- this module refuses to award
-those points for anything less (a fallback-labelled host pass
-counts, it is still a live pass; a single postgres pass never
-counts as three).
+Anchored parsing only: points come from PREFIX key=value short
+lines, never substrings in prose; identical duplicate lines are
+deduplicated (the same postgres pass pasted 3x is one pass);
+guest/host points require explicit guest_echo=true AND
+host_probe=true on the anchored line (passed=true alone, or a
+run whose host leg failed, awards neither).
 """
 from __future__ import annotations
 
+import json
 import re
 
 _KV = re.compile(r"([a-z_]+)=([^\s]+)")
@@ -49,7 +48,14 @@ def _true(d: dict, key: str) -> bool:
 
 def score_live_evidence(lines) -> dict:
     """Score captured short lines; returns breakdown + total + gaps."""
-    parsed = [parse_short_line(l) for l in lines if l and l.strip()]
+    if isinstance(lines, (str, bytes)):
+        raise TypeError("lines must be an iterable of short lines, "
+                        "not one string (substring scoring refused)")
+    seen, unique = set(), []
+    for line in lines:
+        if line and line.strip() and line.strip() not in seen:
+            seen.add(line.strip()); unique.append(line.strip())
+    parsed = [parse_short_line(l) for l in unique]
     by_prefix = {}
     for p in parsed:
         by_prefix.setdefault(p["_prefix"], []).append(p)
@@ -58,43 +64,54 @@ def score_live_evidence(lines) -> dict:
 
     egress = by_prefix.get("EGRESS-PROOF", []) + \
         by_prefix.get("EGRESS-PROOF-RESULT", [])
-    # egress JSON line carries "positive_control": true verbatim
-    raw = "\n".join(lines)
-    if '"positive_control": true' in raw or any(
-            _true(e, "positive_control") for e in egress):
+    egress_lines = [l for l in unique
+                    if l.startswith(("EGRESS-PROOF ", "EGRESS-PROOF-RESULT "))]
+    if any(_true(e, "positive_control") for e in egress) or any(
+            '"positive_control": true' in l for l in egress_lines):
         breakdown["egress_positive_control"] = 20
     else:
         breakdown["egress_positive_control"] = 0
         gaps.append("egress_positive_control")
 
     ebpf = by_prefix.get("EBPF-LOAD-RESULT", [])
-    if any(_true(e, "passed") for e in ebpf):
+    if any(_true(e, "passed") and _true(e, "cleanup") for e in ebpf):
         breakdown["ebpf_attach_live"] = 15
     else:
         breakdown["ebpf_attach_live"] = 0
         gaps.append("ebpf_attach_live")
 
-    if "checkpoint" in raw and "fork" in raw and "0.112" in raw:
+    bench = by_prefix.get("BENCHMARK-RESULT", [])
+    def _num(d, k):
+        try: return float(d[k]) > 0
+        except (KeyError, ValueError): return False
+    bench_json = []
+    for l in unique:
+        if l.startswith("BENCHMARK "):
+            try: bench_json.append(json.loads(l[len("BENCHMARK "):]))
+            except ValueError: pass
+    def _bench_ok(b):
+        try:
+            return (b["checkpoint"]["mean_s"] > 0 and
+                    any(v["mean_s"] > 0 for v in b["fork"].values()))
+        except (KeyError, TypeError, AttributeError):
+            return False
+    if any(_num(b, "checkpoint_mean_s") and _num(b, "fork_mean_s")
+           for b in bench) or any(_bench_ok(b) for b in bench_json):
         breakdown["benchmark_measured"] = 10
     else:
         breakdown["benchmark_measured"] = 0
         gaps.append("benchmark_measured")
 
     gh = by_prefix.get("BRANCHBOX-PROOF-RESULT", [])
-    guest_ok = any(_true(g, "passed") or
-                   (g.get("guest_stage") == "serving" and
-                    "guest_echo" not in g.get("failed", ""))
-                   for g in gh)
-    # stricter: guest counts only on a full pass or explicit leg
-    guest_ok = any(_true(g, "passed") or _true(g, "guest_echo")
-                   for g in gh) or "guest_echo=true" in raw
+    guest_ok = any(_true(g, "guest_echo") and _true(g, "host_probe")
+                   and _true(g, "cleanup") for g in gh)
     guest_serving = any(g.get("guest_stage") == "serving" for g in gh)
     breakdown["guest_echo_live"] = 10 if guest_ok else (5 if guest_serving else 0)
     if not guest_ok:
         gaps.append("guest_echo_live")
 
-    host_ok = any(_true(g, "passed") or _true(g, "host_probe")
-                  for g in gh) or "host_probe=true" in raw
+    host_ok = any(_true(g, "host_probe") and _true(g, "guest_echo")
+                  and _true(g, "cleanup") for g in gh)
     breakdown["host_probe_live"] = 15 if host_ok else 0
     if not host_ok:
         gaps.append("host_probe_live")
@@ -116,9 +133,11 @@ def score_live_evidence(lines) -> dict:
     if streak < 3:
         gaps.append(f"postgres_fork_3x_consecutive(streak={streak})")
 
-    cleanup_lines = [p for p in parsed if "cleanup" in p]
-    cleanup_ok = bool(cleanup_lines) and all(
-        _true(p, "cleanup") for p in cleanup_lines)
+    scored = [p for p in parsed if p["_prefix"] in (
+        "EBPF-LOAD-RESULT", "BRANCHBOX-PROOF-RESULT",
+        "POSTGRES-FORK-RESULT")]
+    cleanup_ok = bool(scored) and all(
+        _true(p, "cleanup") for p in scored)
     breakdown["cleanup_everywhere"] = 5 if cleanup_ok else 0
     if not cleanup_ok:
         gaps.append("cleanup_everywhere")

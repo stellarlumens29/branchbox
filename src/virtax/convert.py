@@ -180,8 +180,9 @@ _DENY_CATCHALLS = (ipaddress.ip_network("0.0.0.0/0"),
 def _cidr(value, what="egress rule"):
     """One CIDR block, validated and canonicalised.
 
-    Host bits are normalised away (10.0.0.1/8 -> 10.0.0.0/8) and a bare
-    address becomes a host route, so the wire carries exactly the range
+    Host bits are REJECTED (10.0.0.1/8 raises: silently widening to
+    10.0.0.0/8 is exactly the allowlist footgun SECURITY.md bans) and
+    a bare address becomes a host route, so the wire carries exactly the range
     that was validated -- never a string the server might parse wider
     (hostname, netmask spelling, scoped IPv6 whose scope ipaddress
     would silently drop)."""
@@ -189,7 +190,7 @@ def _cidr(value, what="egress rule"):
             or value != value.strip() or "%" in value:
         raise ValueError(f"{what} is not a CIDR range: {value!r}")
     try:
-        return ipaddress.ip_network(value, strict=False)
+        return ipaddress.ip_network(value, strict=True)
     except ValueError as exc:
         raise ValueError(f"{what} is not a CIDR range: {value!r}") from exc
 

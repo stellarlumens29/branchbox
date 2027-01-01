@@ -1,5 +1,7 @@
 # Guest/host live-slot proof
 
+> **Status update 1 Jan 2027 (supersedes stale status below):** guest/host PASS proof97 (passed=true, host_via=machine-list), Postgres fork 3/3 PASS proof131 (gate_3x=true), strict mechanical leg score 100 with host repo-code re-verify caveat. Canonical ledger: [LIVE_EVIDENCE.md](LIVE_EVIDENCE.md) / [DOSSIER.md](DOSSIER.md). Lines below are the dated record at time of writing.
+
 Status: proof package ready and unit-tested; live run pending.
 Guest-init integration (30 Dec bedah): phase=None/unknown no
 longer counts as running, the client proves init answers with

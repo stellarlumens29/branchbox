@@ -331,6 +331,12 @@ def check(root: Path = ROOT) -> list:
         errors += check_workflow(
             "docs/workflows/publish-pypi.yml", publish)
         errors += check_publish_gate(publish)
+    live_ci = read(".github/workflows/ci.yml")
+    if live_ci:
+        errors += check_workflow(".github/workflows/ci.yml", live_ci)
+    # Live publish workflow activation needs workflow scope; the
+    # gated SHA-pinned copy is docs/workflows/publish-pypi.yml,
+    # checked above. Do not publish until it is activated.
     disclosure = read("docs/workflows/README.md")
     if disclosure and "NOT active" not in disclosure:
         errors.append(

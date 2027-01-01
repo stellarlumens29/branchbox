@@ -8,14 +8,14 @@ for what those lines prove:
 |---|---|---|
 | egress positive control | 20 | `EGRESS-PROOF ... "positive_control": true` |
 | eBPF attach live | 15 | `EBPF-LOAD-RESULT passed=true` |
-| benchmark measured | 10 | checkpoint/fork numbers |
+| benchmark measured | 10 | anchored `BENCHMARK {json}` / `BENCHMARK-RESULT checkpoint_mean_s=.. fork_mean_s=..` |
 | guest echo live | 10 (5 serving-only) | `BRANCHBOX-PROOF-RESULT` |
-| host probe live | 15 | `host_probe=true` / full pass |
+| host probe live | 15 | explicit `host_probe=true` AND `guest_echo=true` (passed=true alone insufficient) |
 | postgres fork 1x | 15 | `POSTGRES-FORK-RESULT passed=true cleanup=true` |
 | postgres fork 3x consecutive | +10 | three such lines in a row |
 | cleanup everywhere | 5 | every parsed line `cleanup=true` |
 
-## Current captured evidence (29 Dec 2026; 31 Dec attempts disclosed below)
+## Current captured evidence (1 Jan 2027: proof97 guest/host PASS + proof131 Postgres 3/3, strict mechanical 100, host repo-code re-verify caveat — see dated sections below; the 29 Dec score=70 block is superseded history)
 
 ```
 LIVE-EVIDENCE-RESULT score=70 gate_90=false postgres_streak=1 gaps=guest_echo_live,host_probe_live,postgres_fork_3x_consecutive(streak=1)
@@ -116,7 +116,7 @@ never exits 2 (explicit `guest|host` wins; `--listen`/`host`/
 `whois` arg or `branchbox-whois`/`/host/` path infers host;
 else default guest; original args preserved; inferred+argc
 logged), and `self_dir` via shell `${0%/*}` with no `dirname`
-binary. 747 tests.
+binary. 752 tests.
 
 **After the fix, still not passing (disclosed).** Proof image
 `:24` rebuilt; instrumented argv verified correct

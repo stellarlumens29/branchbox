@@ -1,5 +1,7 @@
 # eBPF host-loading proof
 
+> **Status update 1 Jan 2027 (supersedes stale status below):** guest/host PASS proof97 (passed=true, host_via=machine-list), Postgres fork 3/3 PASS proof131 (gate_3x=true), strict mechanical leg score 100 with host repo-code re-verify caveat. Canonical ledger: [LIVE_EVIDENCE.md](LIVE_EVIDENCE.md) / [DOSSIER.md](DOSSIER.md). Lines below are the dated record at time of writing.
+
 Status: **live nested-guest veth lane PASSED twice, 27 Dec 2026
 11:16 and 11:32 WIB** — `EBPF-LOAD-RESULT passed=true
 dry_run=false failed=none sha256=da02e0e319abaeed cleanup=true`

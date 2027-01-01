@@ -11,7 +11,7 @@ PG = "POSTGRES-FORK-RESULT passed=true failed=none lsn=0/1538970 cleanup=true"
 BASE = [
     'EGRESS-PROOF {"passed": true, "positive_control": true}',
     "EBPF-LOAD-RESULT passed=true dry_run=false failed=none cleanup=true",
-    "benchmark checkpoint mean 0.112 fork 1/2/4/8",
+    "BENCHMARK-RESULT checkpoint_mean_s=0.112 fork_mean_s=0.134",
     "BRANCHBOX-PROOF-RESULT passed=false failed=host_probe "
     "guest_stage=serving host_stage=serving cleanup=true",
 ]
@@ -32,13 +32,14 @@ class TestLiveEvidenceGate(unittest.TestCase):
     def test_90_requires_host_and_3x(self):
         host = ("BRANCHBOX-PROOF-RESULT passed=true failed=none "
                 "guest_echo=true host_probe=true cleanup=true")
-        r = score_live_evidence(BASE + [host, PG, PG, PG])
+        pg3 = [PG.replace('lsn=0/1538970', f'lsn=0/153897{i}') for i in range(3)]
+        r = score_live_evidence(BASE + [host] + pg3)
         self.assertTrue(r["gate_90"], r)
         self.assertGreaterEqual(r["score"], 90)
 
     def test_broken_streak_no_3x_points(self):
         bad = "POSTGRES-FORK-RESULT passed=false cleanup=true"
-        r = score_live_evidence(BASE + [PG, PG, bad, PG])
+        r = score_live_evidence(BASE + [PG, PG.replace('lsn=0/1538970','lsn=0/1538971'), bad, PG.replace('lsn=0/1538970','lsn=0/1538972')])
         self.assertEqual(
             r["breakdown"]["postgres_fork_3x_consecutive"], 0)
 

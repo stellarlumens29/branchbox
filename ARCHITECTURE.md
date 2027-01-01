@@ -1,5 +1,7 @@
 # Architecture spike — TS SDK surface map + Python design
 
+> **Status update 1 Jan 2027 (supersedes stale status below):** guest/host PASS proof97 (passed=true, host_via=machine-list), Postgres fork 3/3 PASS proof131 (gate_3x=true), strict mechanical leg score 100 with host repo-code re-verify caveat. Canonical ledger: [LIVE_EVIDENCE.md](docs/LIVE_EVIDENCE.md) / [DOSSIER.md](docs/DOSSIER.md). Lines below are the dated record at time of writing.
+
 Upstream checked 22 Dec 2026, commit 501444c (sparse: sdk/typescript,
 sdk/rust, control/api/proto, installer). Text read only; no upstream code
 was run, built or copied. Wire shapes below are from the proto files and
