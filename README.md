@@ -158,7 +158,7 @@ claims `injection_actions` only, public sample **60/60, score 1.00**
 | Postgres branch fork | Live captured | 3/3 consecutive proof131 |
 | eBPF classifier / host loading | Live nested-guest captured | Production-host loading not claimed |
 | Dashboard | Fake-plane screenshot labelled | UI surface, not cluster proof |
-| Clean-clone smoke check | Offline reproducible; external clean-clone check requested 1 Jan 2027, feedback pending | `python3 examples/clean_clone_check.py`; doctor + policy + labelled-fake quickstart, no cluster — offline smoke only, not live-cluster proof |
+| Clean-clone smoke check | Offline reproducible; external Muse clean-clone check passed=true 1 Jan 2027, 12s, Python 3.12, no install; feedback fixed in 3dbcf13 | `python3 examples/clean_clone_check.py`; doctor + policy + labelled-fake quickstart, no cluster — offline smoke only, not live-cluster proof |
 
 ## Egress containment evidence
 
