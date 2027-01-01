@@ -899,6 +899,8 @@ def services_in(services) -> list:
                     ) from exc
                 if len(wire["config"]) > 1 << 20:
                     raise ValueError("service config too large (max 1MiB)")
+        if any(e["service"] == wire["service"] for e in out):
+            raise ValueError(f"duplicate service names: {wire['service']}")
         out.append(wire)
     return out
 

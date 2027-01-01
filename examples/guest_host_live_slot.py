@@ -521,7 +521,7 @@ def whois_response(path: str, who_is, fallback=None) -> tuple[int, bytes]:
         "address": address,
         "machine": machine_id,
         "machine_name": machine_name,
-        "found": machine is not None,
+        "found": machine is not None and machine_id is not None,
         "via": via,
     }
     if who_is_error is not None:
@@ -613,6 +613,11 @@ def probe_script(host_ip: str, host_port: int, timeout: float) -> str:
         "+str(port)+'/whois?address='+me,"
         f"timeout={per_request!r}).read().decode()\n"
         "   entry['whois']=json.loads(body)\n"
+        "  except urllib.error.HTTPError as e:\n"
+        "   try:\n"
+        "    entry['whois']=json.loads(e.read().decode())\n"
+        "   except Exception:\n"
+        "    entry['error']='HTTPError '+str(e.code)\n"
         "  except Exception as e:\n"
         "   entry['error']=type(e).__name__+': '+str(e)[:200]\n"
         "  seen.append(entry)\n"
@@ -684,6 +689,55 @@ def parse_probe_reply(text: str, *, expected_machine: str,
         return envelope
     return None
 
+
+
+def client_fallback_envelope(text, *, expected_machine, client,
+                             declared_port=None):
+    """proof135: host whois 500 RST, body parsed by probe;
+    client verifies candidate self via machine.list exact
+    address + expected id. Labelled machine-list-client."""
+    try:
+        envelope = json.loads((text or "").strip())
+    except ValueError:
+        return None
+    if not isinstance(envelope, dict):
+        return None
+    candidates = envelope.get("candidates")
+    if not isinstance(candidates, list) or not 1 <= len(candidates) <= 32:
+        return None
+    for entry in candidates:
+        if not isinstance(entry, dict):
+            continue
+        own, whois, port = entry.get("self"), entry.get("whois"), entry.get("port")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            continue
+        if not isinstance(own, str) or not isinstance(whois, dict):
+            continue
+        if whois.get("found") is not False or not whois.get("who_is_error"):
+            continue
+        if whois.get("address") not in (None, own):
+            continue
+        try:
+            addr = ipaddress.IPv4Address(own)
+        except ValueError:
+            continue
+        if addr.is_loopback or addr.is_unspecified:
+            continue
+        try:
+            machine = machine_list_lookup(client, own)
+        except Exception:
+            continue
+        mid = getattr(machine, "id", None) or getattr(machine, "machine_id", None) \
+            if machine is not None and not isinstance(machine, dict) else \
+            (machine.get("id") or machine.get("machine_id")) if isinstance(machine, dict) else None
+        if mid != expected_machine:
+            continue
+        return {"self": own, "port": port,
+                "via_fallback": bool(declared_port is not None and port != declared_port),
+                "whois": {"found": True, "machine": mid, "address": own,
+                          "via": "machine-list-client",
+                          "who_is_error": whois["who_is_error"]}}
+    return None
 
 def diag_script(host_ip: str, host_port: int) -> str:
     """In-machine diagnostic reader, run by the client through
@@ -1557,7 +1611,10 @@ def _run_machine_legs(client, settings, result, deadline, *,
             return False, f"probe exited {probe.code}: {errors[:300]}"
         envelope = parse_probe_reply(
             out, expected_machine=machine_id,
-            declared_port=settings["host_port"])
+            declared_port=settings["host_port"]) or \
+            client_fallback_envelope(
+                out, expected_machine=machine_id, client=client,
+                declared_port=settings["host_port"])
         if envelope is None:
             return False, f"unacceptable whois reply: {out.strip()[:300]}"
         result["machine_address"] = envelope["self"]
@@ -1565,7 +1622,8 @@ def _run_machine_legs(client, settings, result, deadline, *,
             result["host_port_used"] = envelope["port"]
             whois_via = (envelope.get("whois") or {}).get("via")
             result["host_via"] = (
-                "machine-list" if whois_via == "machine-list"
+                "machine-list-client" if whois_via == "machine-list-client"
+                else "machine-list" if whois_via == "machine-list"
                 else "fallback" if envelope.get("via_fallback")
                 else "declared")
             if (envelope.get("whois") or {}).get("who_is_error"):

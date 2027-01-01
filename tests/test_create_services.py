@@ -36,3 +36,9 @@ class CreateServicesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class DuplicateServiceTests(unittest.TestCase):
+    def test_duplicate_service_refused(self):
+        with self.assertRaises(ValueError):
+            create_machine_request(from_=IMG, services=[
+                {"service": "branchbox-echo"}, {"service": "branchbox-echo"}])

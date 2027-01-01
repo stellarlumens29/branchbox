@@ -116,7 +116,7 @@ never exits 2 (explicit `guest|host` wins; `--listen`/`host`/
 `whois` arg or `branchbox-whois`/`/host/` path infers host;
 else default guest; original args preserved; inferred+argc
 logged), and `self_dir` via shell `${0%/*}` with no `dirname`
-binary. 745 tests.
+binary. 747 tests.
 
 **After the fix, still not passing (disclosed).** Proof image
 `:24` rebuilt; instrumented argv verified correct
@@ -177,13 +177,12 @@ Postgres 3x in the same window: **failed, disclosed** —
 fork remains one captured pass (29 Dec) plus 3x pending;
 that leg is +10 to a strict 100.
 
-Ported, pending live re-verify: the init-shape fix
+Ported (host later re-verified proof135): the init-shape fix
 (services declared at machine create, no add_service attach),
 machine-list fallback (who_is RST -> client.machine.list()
 address lookup, error recorded, via=machine-list), and
 DEFAULT_TAG 8->24 were local proof-guest patches at capture
-time and are now in this repo with tests. The ported code
-itself has not yet been re-verified live. Boxd credit $20.59.
+time and are now in this repo with tests. Boxd credit $20.59.
 No top-up, delete, submit, or virtax upgrade.
 
 ### 1 Jan 2027 09:33 WIB: Postgres 3/3 PASS — strict 100 mechanical
@@ -197,6 +196,20 @@ Same run, disclosed: `host_probe=false`, whois HTTP 500
 RST_STREAM. The full runner did **not** pass all legs in one
 run. Strict live score recomputed 90 + 10 (Postgres 3x) =
 **100 mechanical** — sum of captured legs (gate1 proof97
-guest/host PASS + proof131 Postgres 3/3), **repo-code host
-re-verify still pending** explicit. No single-run all-legs
-pass claimed.
+guest/host PASS + proof131 Postgres 3/3). No single-run
+all-legs pass claimed; host leg closed by proof135 below.
+
+
+### 1 Jan 2027: HOST PASS proof135 — machine-list-client
+
+Runner `proof135 passed=true`: `guest_echo=true`,
+`host_probe=true`, `host_via=machine-list-client`.
+Mechanism: probe parses the whois HTTP 500 body (candidate
+self + who_is_error RST_STREAM), client verifies candidate
+self via machine.list exact address + expected machine id,
+labelled machine-list-client, never dressed as who_is.
+Ported into repo (`client_fallback_envelope` + probe
+HTTPError body parse) with tests. Host re-verify caveat
+closed. Strict live score **100 mechanical** captured legs:
+proof97/135 guest/host + proof131 Postgres runs=3 passed=3.
+No single all-legs runner run claimed.

@@ -74,7 +74,7 @@ case "$mode" in
     mode=guest
     for arg in "$@"; do
       case "$arg" in
-        *--listen*|*host*|*whois*) mode=host ;;
+        --listen|--listen=*|host|whois|branchbox-whois) mode=host ;;
       esac
     done
     if [ "$mode" = guest ]; then

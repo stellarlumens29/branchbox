@@ -251,6 +251,35 @@ class PureHelperTests(unittest.TestCase):
                 mod.parse_probe_reply(text, expected_machine=MACHINE),
                 text)
 
+    def test_client_fallback_proof135(self):
+        # proof135: whois 500 RST body parsed, client verifies
+        # self via machine.list exact address + expected id.
+        body = {"candidates": [{"self": "10.64.0.2", "port": 80,
+                "whois": {"address": "10.64.0.2", "machine": None,
+                          "found": False,
+                          "who_is_error": "VirtaxError: RST_STREAM"}}]}
+        machine = SimpleNamespace(
+            id=MACHINE, devices=[{"net": {"address": "10.64.0.2"}}])
+        client = SimpleNamespace(machine=SimpleNamespace(
+            list=lambda: [machine]))
+        env = mod.client_fallback_envelope(
+            json.dumps(body), expected_machine=MACHINE,
+            client=client, declared_port=80)
+        self.assertEqual(env["whois"]["via"], "machine-list-client")
+        self.assertEqual(env["whois"]["machine"], MACHINE)
+        # Wrong machine / no who_is_error never passes.
+        other = SimpleNamespace(
+            id="mch_other", devices=[{"net": {"address": "10.64.0.2"}}])
+        client2 = SimpleNamespace(machine=SimpleNamespace(
+            list=lambda: [other]))
+        self.assertIsNone(mod.client_fallback_envelope(
+            json.dumps(body), expected_machine=MACHINE, client=client2))
+        body["candidates"][0]["whois"].pop("who_is_error")
+        self.assertIsNone(mod.client_fallback_envelope(
+            json.dumps(body), expected_machine=MACHINE, client=client))
+        # Probe script parses HTTPError body (500 whois JSON).
+        self.assertIn("HTTPError", mod.probe_script("10.64.0.10", 80, 10))
+
     def test_retry_until(self):
         clock = FakeClock()
         outcomes = iter([(False, "a"), (False, "b"), (True, "c")])
