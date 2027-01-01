@@ -116,7 +116,7 @@ never exits 2 (explicit `guest|host` wins; `--listen`/`host`/
 `whois` arg or `branchbox-whois`/`/host/` path infers host;
 else default guest; original args preserved; inferred+argc
 logged), and `self_dir` via shell `${0%/*}` with no `dirname`
-binary. 752 tests.
+binary. 757 tests.
 
 **After the fix, still not passing (disclosed).** Proof image
 `:24` rebuilt; instrumented argv verified correct

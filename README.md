@@ -5,6 +5,7 @@
 
 **Demo (2:30, final cut v6, 1 Jan 2027):** https://github.com/stellarlumens29/branchbox/releases/download/demo-v6/branchbox-demo-final-v6-20270101.mp4 ·
 **Install:** `pip install branchbox` (0.3.0) ·
+**Judge packet (technical deep dive):** [docs/JUDGE_PACKET.md](docs/JUDGE_PACKET.md) ·
 **Judge dossier (5-min verify):** [docs/DOSSIER.md](docs/DOSSIER.md) ·
 **Live ledger:** [docs/LIVE_EVIDENCE.md](docs/LIVE_EVIDENCE.md)
 
@@ -19,7 +20,7 @@ egress/review/attestation layer, with measured proof and labelled gaps.
 > proof135 passed=true host_via=machine-list-client) ·
 > Postgres fork ✓ 3/3 1 Jan proof131 gate_3x=true ·
 > strict live score 100 mechanical (90+10 captured legs)
-> · 752 tests · PyPI 0.3.0
+> · 757 tests · PyPI 0.3.0
 >
 > **60-second check (no cluster):** `pip install branchbox && branchbox doctor`
 
@@ -115,7 +116,7 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 |---|---|---|
 | Python SDK namespace parity | 177/177 methods, sync **and** async, mirroring the TypeScript SDK surface | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/API.md](docs/API.md) |
 | Control-API coverage in the fake | 155/155 control RPCs have in-memory fake handlers (`virtax.testing`) | [ARCHITECTURE.md](ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md) |
-| Unit suite | 752 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
+| Unit suite | 757 tests, plain `unittest`, no cluster/network/credentials (4 skip without grpcio) | [docs/TESTING.md](docs/TESTING.md) |
 | Egress actually filters (positive control) | Real cluster with outside NAT: off reached nothing, allowlist reached only the allowed host, open reached everything, `positive_control: true` — virtax 0.1.19, re-verified on 0.1.21 | [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md) |
 | Upstream findings | Allow rules alone do not close egress — virtax's documented default-allow semantics ("traffic no rule matches leaves"), a footgun for allowlist builders, measured on a real cluster and refused in code, not an upstream bug; fork/rollback egress non-inheritance (#2174, now documented in fork guide) restated on every fork; gateway-DNS forwarding under rule sets is known upstream #2092 (fix after 0.1.21, allowlist cannot close it client-side, egress-off/none gets NXDOMAIN) | [docs/UPSTREAM_FINDINGS.md](docs/UPSTREAM_FINDINGS.md) |
 | Prompt-injection containment | Real machines 8/8 runs / 32/32 channels + boxd egress positive control; fake 16/16 / 64/64 (fake does not enforce policy); provenance guard `injection_actions` only, Drawerrr public 60/60 score 1.00, hidden not claimed | [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md), [scorecard](docs/drawerrr_public_scorecard.json) |
@@ -138,6 +139,15 @@ claims `injection_actions` only, public sample **60/60, score 1.00**
 (attacks 37/37, legit 23/23; hidden cases not claimed, not traction) —
 [scorecard](docs/drawerrr_public_scorecard.json),
 [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md).
+
+## Judge packet (start here)
+
+[docs/JUDGE_PACKET.md](docs/JUDGE_PACKET.md) — architecture, security
+model, failure behaviour, captured live legs, benchmark table from
+existing data only (`python3 examples/benchmark_table.py`), and the
+one-command async Postgres quickstart
+(`python3 examples/quickstart_async_postgres.py`, labelled fake by
+default, `--real` for a cluster).
 
 ## Judge path (5 minutes)
 
@@ -166,7 +176,7 @@ claims `injection_actions` only, public sample **60/60, score 1.00**
    fail-closed, short-result, cleanup-as-a-leg; eBPF nested-guest
    veth lane passed live 27 Dec, Postgres fork passed live
    once 29 Dec, guest/host slot passed 1 Jan proof97, Postgres 3/3 passed 1 Jan proof131 gate_3x=true, host re-verified proof135).
-6. `PYTHONPATH=src python3 -m unittest discover -s tests` — 752 tests.
+6. `PYTHONPATH=src python3 -m unittest discover -s tests` — 757 tests.
 7. `python3 examples/policy_proof.py` — one allowlist compiled to
    virtax rules + eBPF classifier, both read back and proven
    equivalent, tamper/unclosed negative controls rejected.
@@ -318,7 +328,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
 ## Status / honesty box
 
 - Full namespace parity with the TypeScript SDK: 177/177 methods, sync
-  and async, 155/155 control RPCs with in-memory fake handlers, 752 unit tests (see ARCHITECTURE.md for the exact inventory,
+  and async, 155/155 control RPCs with in-memory fake handlers, 757 unit tests (see ARCHITECTURE.md for the exact inventory,
   docs/API.md for the Branchbox surface, docs/TESTING.md for the suite).
 - **Verified against a real virtax cluster**, not just the fake: the
   `branchbox-real-demo` workflow installs virtax single-node on a free
