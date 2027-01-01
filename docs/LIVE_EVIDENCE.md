@@ -185,3 +185,18 @@ DEFAULT_TAG 8->24 were local proof-guest patches at capture
 time and are now in this repo with tests. The ported code
 itself has not yet been re-verified live. Boxd credit $20.59.
 No top-up, delete, submit, or virtax upgrade.
+
+### 1 Jan 2027 09:33 WIB: Postgres 3/3 PASS — strict 100 mechanical
+
+Runner `proof131`: `guest_echo=true`, Postgres fork **3/3
+consecutive passed**, `gate_3x=true`. What changed: digest
+service old 404 fixed via registry socat, branchbox-proof:24
+control/worker/ingress toml, Postgres socket /tmp.
+
+Same run, disclosed: `host_probe=false`, whois HTTP 500
+RST_STREAM. The full runner did **not** pass all legs in one
+run. Strict live score recomputed 90 + 10 (Postgres 3x) =
+**100 mechanical** — sum of captured legs (gate1 proof97
+guest/host PASS + proof131 Postgres 3/3), **repo-code host
+re-verify still pending** explicit. No single-run all-legs
+pass claimed.

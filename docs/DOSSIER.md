@@ -3,13 +3,15 @@
 1. Live evidence scoreboard (pending labelled, never inflated):
    egress positive-control ✓ (0.1.19, re-verified 0.1.21) ·
    eBPF nested-guest veth ✓ live twice 27 Dec 2026 ·
-   Postgres fork ✓ 1 captured run 29 Dec 2026 (3x pending) ·
+   Postgres fork ✓ 3/3 consecutive 1 Jan proof131 gate_3x=true ·
    guest/host live slot ✓ PASS 1 Jan proof97 (guest attempts=1,
    host attempts=59, host_via=machine-list, cleanup=true;
    proof-guest patches ported, pending live re-verify, disclosed) · proof cluster
    virtax 0.1.25, installer pin 0.1.27 (live legs not yet proven
    on 0.1.27). Ledger: docs/LIVE_EVIDENCE.md; strict live score
-   90/100, gate_90=true; Postgres 3x pending +10 to 100.
+   100/100 mechanical (90+10), gate_90=true gate_3x=true;
+   caveat: proof131 host_probe=false, full runner not passed
+   in one run, repo-code host re-verify pending.
 2. Real-cluster proof: docs/BOXD_PROOF.md (egress positive
    control + benchmarks), docs/POSTGRES_FORK_PROOF.md
    (`POSTGRES-FORK-RESULT passed=true failed=none
@@ -152,9 +154,18 @@ RST fallback to machine.list lookup. Strict live score
 source-ready:machine-stopped gate_3x=false (+10 to 100
 pending). Local proof-guest patches (init shape, machine-list
 fallback, DEFAULT_TAG) ported into repo, pending live re-verify — ported code pending live re-verify. Credit $20.59.
+1 Jan 2027 09:33 WIB proof131: guest_echo=true, Postgres 3/3
+consecutive PASS gate_3x=true (digest service old 404 fixed via
+registry socat, branchbox-proof:24 control/worker/ingress toml,
+Postgres socket /tmp); host_probe=false whois HTTP500
+RST_STREAM in same run. Strict 90+10=100 mechanical, full
+runner single-run pass NOT claimed, repo-code host re-verify
+pending.
 
 Honest gaps: guest/host live slot PASSED 1 Jan proof97 (patches
-ported, pending live re-verify, disclosed above); Postgres 3x pending; bug-hunt
+ported, pending live re-verify, disclosed above); Postgres 3/3
+PASSED 1 Jan proof131 gate_3x=true but host_probe=false in that
+run, so no single all-legs runner pass claimed; bug-hunt
 v3 cases not yet rerun on a real cluster (first run reproduced
 only known duplicates #2174/#2092, no new bug claimed); PyPI `branchbox` 0.2.0 live
 (pip install branchbox); metering is local

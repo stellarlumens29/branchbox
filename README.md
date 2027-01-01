@@ -15,8 +15,9 @@ egress/review/attestation layer, with measured proof and labelled gaps.
 > **Live scoreboard (pending labelled, never inflated):**
 > egress ✓ positive-control · eBPF ✓ live · guest/host ✓ PASS
 > 1 Jan proof97 (guest attempts=1, host attempts=59,
-> host_via=machine-list, cleanup=true; strict live score 90,
-> gate_90=true) · Postgres fork ✓ 1 run (3x pending, +10 to 100)
+> host_via=machine-list, cleanup=true) · Postgres fork ✓ 3/3
+> 1 Jan proof131 gate_3x=true · strict live score 100 mechanical
+> (90+10; host repo-code re-verify pending, see honesty box)
 > · 745 tests · PyPI 0.2.0
 >
 > **60-second check (no cluster):** `pip install branchbox && branchbox doctor`
@@ -92,11 +93,17 @@ claim to be the official virtax package):
   at capture time; they are now **ported into this repo**
   (services-at-create, machine-list fallback, DEFAULT_TAG 24)
   with tests — **live re-verify of the ported code pending**.
-- **Honest pending, not claimed:** Postgres fork 3x
-  consecutive still pending (latest attempt failed
-  `source-ready:machine-stopped`, `gate_3x=false`); that leg
-  is +10 to a strict 100 and is labelled pending, never
-  dressed as proven.
+- **Postgres fork 3/3 PASS 1 Jan 2027 09:33 WIB** proof131:
+  `guest_echo=true`, Postgres 3/3 consecutive passed,
+  `gate_3x=true` (digest service old 404 fixed via registry
+  socat, branchbox-proof:24 control/worker/ingress toml,
+  Postgres socket /tmp). Strict live score 90 + 10 =
+  **100 mechanical**. Caveat, explicit: in proof131
+  `host_probe=false` (whois HTTP 500, RST_STREAM), so the
+  full runner did **not** pass in one run; the 100 is the
+  mechanical sum of captured legs (gate1 proof97 guest/host
+  PASS + proof131 Postgres 3/3), and **repo-code host
+  re-verify is still pending**.
 
 ## Proof at a glance
 
@@ -119,9 +126,9 @@ spelled out in [Status / honesty box](#status--honesty-box) below.
 | Guest/host service runtimes | Unit-tested over real unix-socket gRPC; **live service-slot proof PASSED 1 Jan 2027** proof97 guest attempts=1 host attempts=59 host_via=machine-list cleanup=true (init-shape + machine-list fallback patches ported into repo, pending live re-verify, disclosed) | [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) |
 | Bug-hunt probes (docs-violating behaviour) | 19 cases: gateway-DNS forwarding under egress none (rcode/ancount parsed, NXDOMAIN is not a finding), DNS-over-TCP/UDP, IPv6 bypass, HTTPS-off, allowlist port+address precision, NTP/UDP, branch CoW leak, lateral branch reach, memory-state continuity, rollback byte-exact, fork-identity (new MAC/hostname), point-immutable (second rollback), allowed-host + open TCP/UDP controls, plus 2 known-duplicate cases reported separately (#2174 documented default, #2092 fix after 0.1.21); first real run 26 Dec reproduced only the known duplicates, v3 cases await rerun — no new upstream bug claimed | [docs/BUG_HUNT.md](docs/BUG_HUNT.md), `examples/bug_hunt_real.py` |
 | Systems depth (one point primitive, three lanes) | Warm-pool autoscaler (queue+SLO), hitless ingress drain + canary SLO rollback, Postgres branch plan with WAL/idle + identifier/host injection validation and fail-closed evidence bundle (pg_isready + WAL + LSN + SELECT 1), eBPF default-deny TC compiler with static source verifier + loader plan (catch-all and IPv6 refused, never silently dropped) — controllers unit-tested, `examples/systems_proof.py` judge-runnable | [docs/SYSTEMS_DEPTH.md](docs/SYSTEMS_DEPTH.md), `tests/test_systems.py` |
-| Postgres fork live proof package | `examples/postgres_fork_live.py`: source machine (egress off, unix-socket-only) → seed marker → CHECKPOINT → point → branch fork on isolated network → pg_isready/SELECT 1/marker/divergence-isolation/LSN evidence, cleanup is a leg, one short `POSTGRES-FORK-RESULT` line; fake-tested fail-closed, **live PASSED once 29 Dec 2026** `passed=true failed=none lsn=0/1538970 cleanup=true` (boxd 0.1.25; not yet 3x consecutive) | [docs/POSTGRES_FORK_PROOF.md](docs/POSTGRES_FORK_PROOF.md), `tests/test_systems_live_proof.py` |
+| Postgres fork live proof package | `examples/postgres_fork_live.py`: source machine (egress off, unix-socket-only) → seed marker → CHECKPOINT → point → branch fork on isolated network → pg_isready/SELECT 1/marker/divergence-isolation/LSN evidence, cleanup is a leg, one short `POSTGRES-FORK-RESULT` line; fake-tested fail-closed, **live PASSED once 29 Dec 2026** `passed=true failed=none lsn=0/1538970 cleanup=true` (boxd 0.1.25); **3/3 consecutive PASS 1 Jan 2027 proof131 gate_3x=true** | [docs/POSTGRES_FORK_PROOF.md](docs/POSTGRES_FORK_PROOF.md), `tests/test_systems_live_proof.py` |
 | eBPF host-loading proof package | Live nested-guest veth **PASSED twice 27 Dec 2026** `EBPF-LOAD-RESULT passed=true dry_run=false cleanup=true` (real attach, positive-control probes, targeted detach; production-host loading not claimed; compiler guard added after, current sha needs fresh live run) | [docs/EBPF_HOST_PROOF.md](docs/EBPF_HOST_PROOF.md), `tests/test_systems_live_proof.py` |
-| One-command live proof runner | `examples/live_proof_runner.py`: persistent crane + registry (`--disk`, never /tmp), proof image manifest/blob verify, tomllib-validated cluster.toml service rewrite + `virtax-install up`, then guest/host + Postgres fork + eBPF legs with only short result lines on the terminal (full logs/results 0600 in persistent state); API address/key auto-discovered from env file / cluster.toml / `.virtax-state/api-key` (sources only printed), eBPF veth lane attaches live by default and dry-run never counts; fake-tested; guest/host leg passed live 1 Jan proof97; combined all-legs run with Postgres 3x still pending | [docs/LIVE_PROOF_RUNNER.md](docs/LIVE_PROOF_RUNNER.md), `tests/test_live_proof_runner.py` |
+| One-command live proof runner | `examples/live_proof_runner.py`: persistent crane + registry (`--disk`, never /tmp), proof image manifest/blob verify, tomllib-validated cluster.toml service rewrite + `virtax-install up`, then guest/host + Postgres fork + eBPF legs with only short result lines on the terminal (full logs/results 0600 in persistent state); API address/key auto-discovered from env file / cluster.toml / `.virtax-state/api-key` (sources only printed), eBPF veth lane attaches live by default and dry-run never counts; fake-tested; guest/host leg passed live 1 Jan proof97; Postgres 3/3 passed 1 Jan proof131 gate_3x=true; combined all-legs single run still pending (proof131 host_probe=false) | [docs/LIVE_PROOF_RUNNER.md](docs/LIVE_PROOF_RUNNER.md), `tests/test_live_proof_runner.py` |
 | Installable distribution | `pip install branchbox` 0.2.0 on PyPI, Trusted Publishing + provenance, Apache-2.0 LICENSE detected by GitHub; `scripts/verify_dist.py` verifies a locally built wheel/sdist (contents, RECORD hashes, no operator state) before any publish | https://pypi.org/project/branchbox/, `scripts/verify_dist.py` |
 | One policy, two targets, proven equivalent | `EgressPolicy` canonicalises an IPv4 allowlist (adjacent/overlapping CIDRs merged per port+protocol, sha256 digest spelling-invariant), compiles it to virtax egress rules **and** the default-deny eBPF classifier through the existing validators, then reads both artefacts back and proves they enforce exactly the canonical allow set — tampered eBPF port, unclosed virtax rules, extra narrowing deny, protocol-less allow all fail the proof; IPv6/catch-all/split-catch-all refused, never silently dropped. Judge-runnable: `python3 examples/policy_proof.py`; also a `branchbox doctor` check | `src/branchbox/policy.py`, `tests/test_policy_equivalence.py` |
 | Human review gate | `review()` binds both filesystems' fingerprints into a digest and refuses unhashed (truncated/special) entries; `keep_approved(..., approved_by=...)` freezes the winner, recomputes it, and keeps it frozen through the keep, so a branch changed after review — or during the check — cannot ride the old approval | [docs/API.md](docs/API.md), [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md) |
@@ -158,7 +165,7 @@ claims `injection_actions` only, public sample **60/60, score 1.00**
    [docs/GUEST_HOST_PROOF.md](docs/GUEST_HOST_PROOF.md) (all three
    fail-closed, short-result, cleanup-as-a-leg; eBPF nested-guest
    veth lane passed live 27 Dec, Postgres fork passed live
-   once 29 Dec, guest/host slot passed 1 Jan proof97, Postgres 3x pending).
+   once 29 Dec, guest/host slot passed 1 Jan proof97, Postgres 3/3 passed 1 Jan proof131 gate_3x=true, host repo-code re-verify pending).
 6. `PYTHONPATH=src python3 -m unittest discover -s tests` — 745 tests.
 7. `python3 examples/policy_proof.py` — one allowlist compiled to
    virtax rules + eBPF classifier, both read back and proven
