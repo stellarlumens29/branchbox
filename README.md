@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 **Demo (1:24, earlier cut — final live-capture cut pending, see scoreboard):** https://www.youtube.com/watch?v=b_7iJc8HPN8 ·
-**Install (judges, current main):** `pip install git+https://github.com/stellarlumens29/branchbox` · PyPI `branchbox` 0.2.0 is an older 26 Dec beta (pre-proof97/131) — do not judge current main by it ·
+**Install:** `pip install branchbox` (0.3.0) ·
 **Judge dossier (5-min verify):** [docs/DOSSIER.md](docs/DOSSIER.md) ·
 **Live ledger:** [docs/LIVE_EVIDENCE.md](docs/LIVE_EVIDENCE.md)
 
@@ -360,7 +360,7 @@ python scripts/generate_protos.py --virtax ~/path/to/virtax-checkout
   checkpoint mean 0.314 s, fork 1/2/4/8 mean
   0.127/0.212/0.656/1.783 s (n=3). Details in
   [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md).
-- **Published to PyPI** (26 Dec 2026): `pip install branchbox`
+- **Published to PyPI** (0.3.0, 1 Jan 2027; first 0.2.0 26 Dec 2026): `pip install branchbox`
   (0.3.0, https://pypi.org/project/branchbox/), via PyPI Trusted
   Publishing from GitHub Actions with provenance.
 

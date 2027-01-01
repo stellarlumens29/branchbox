@@ -20,4 +20,4 @@ __all__ = ["AsyncBranchbox", "Branch", "Branchbox", "BranchExpired", "EgressPoli
            "normalize_egress", "policy_equivalence", "postgres_fork_evidence",
            "systems_proof", "verify_ebpf_source", "injection_check_event",
            "__version__"]
-__version__ = "0.2.0"
+__version__ = "0.3.0"
