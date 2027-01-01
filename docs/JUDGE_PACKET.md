@@ -1,5 +1,7 @@
 # Judge packet — technical deep dive
 
+Fork a running agent, isolate its egress, keep only the approved result. This Branchbox is the virtax hackathon project in this repository — not any unrelated product or project that shares the name.
+
 One page for a technology-weighted review. Every number below is
 already captured in this repository; gaps are labelled, not hidden.
 No rival numbers are quoted.
@@ -57,6 +59,22 @@ Detail: [ARCHITECTURE.md](../ARCHITECTURE.md), [API.md](API.md).
   (fix after 0.1.21), so an allowlist cannot close it client-side.
   [UPSTREAM_FINDINGS.md](UPSTREAM_FINDINGS.md)
 
+## Feature status audit
+
+| Feature | Status |
+|---|---|
+| Fork/checkpoint branches | Live captured legs; no single all-legs run claimed |
+| Egress containment | Live positive control; upstream gateway-DNS #2092 disclosed |
+| Review/keep-approved gate | Unit + fake proven; traction 0 |
+| SDK parity | 177/177 methods unit proven |
+| Postgres fork | Live 3/3 proof131 |
+| eBPF | Live nested-guest; production-host loading not claimed |
+| Clean-clone check | Offline: `python3 examples/clean_clone_check.py` |
+
+## Egress containment evidence surface
+
+Captured real-cluster differential: off reached nothing, allowlist only the allowed host, open everything (`positive_control: true`); real-machine prompt-injection containment 8/8 runs, 32/32 channels blocked. No new live claim is made here. Same-network traffic and gateway-DNS #2092 remain disclosed limits.
+
 ## Failure behaviour (what breaks, and how it fails)
 
 | Failure | Behaviour |
@@ -109,7 +127,7 @@ winner, with Postgres-shaped env/args (unix socket only, egress off).
 
 ## Verify in five minutes
 
-1. `pip install branchbox && branchbox doctor`
+1. `pip install branchbox && branchbox doctor` or clean clone `python3 examples/clean_clone_check.py`
 2. `python3 examples/policy_proof.py`
 3. `python3 examples/benchmark_table.py`
 4. `PYTHONPATH=src python3 -m unittest discover -s tests`

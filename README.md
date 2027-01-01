@@ -1,4 +1,6 @@
-# Branchbox — Python SDK for virtax + forkable AI sandboxes
+# Branchbox — fork a running agent, isolate its egress, keep only the approved result
+
+Python SDK for virtax forkable AI sandboxes. This Branchbox is the virtax hackathon project in this repository — not any unrelated product or project that shares the name.
 
 [![PyPI](https://img.shields.io/pypi/v/branchbox)](https://pypi.org/project/branchbox/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
@@ -22,7 +24,7 @@ egress/review/attestation layer, with measured proof and labelled gaps.
 > strict live score 100 mechanical (90+10 captured legs)
 > · 757 tests · PyPI 0.3.0
 >
-> **60-second check (no cluster):** `pip install branchbox && branchbox doctor`
+> **60-second check (no cluster):** `pip install branchbox && branchbox doctor` · clean clone: `python3 examples/clean_clone_check.py`
 
 ![Branchbox dashboard: three forked branches with off/allowlist/open egress, transactional timeline with one committed and one rolled-back step, attestation chains verified](docs/assets/dashboard.png)
 
@@ -139,6 +141,23 @@ claims `injection_actions` only, public sample **60/60, score 1.00**
 (attacks 37/37, legit 23/23; hidden cases not claimed, not traction) —
 [scorecard](docs/drawerrr_public_scorecard.json),
 [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md).
+
+## Feature status audit (1 Jan 2027)
+
+| Feature | Status | Evidence boundary |
+|---|---|---|
+| Fork running sandbox / checkpoint branches | Live captured | proof97/135 guest-host, Postgres proof131; no single all-legs run claimed |
+| Per-branch egress off/allowlist/open | Live captured | Positive control on real cluster; gateway-DNS upstream #2092 disclosed |
+| Human review / keep approved only | Unit + fake proven | Digest-bound review gate; external traction 0 |
+| Python SDK sync/async parity | Unit proven | 177/177 methods, 155/155 fake RPC handlers |
+| Postgres branch fork | Live captured | 3/3 consecutive proof131 |
+| eBPF classifier / host loading | Live nested-guest captured | Production-host loading not claimed |
+| Dashboard | Fake-plane screenshot labelled | UI surface, not cluster proof |
+| Clean-clone smoke check | Offline reproducible | `python3 examples/clean_clone_check.py`; doctor + policy + labelled-fake quickstart, no cluster |
+
+## Egress containment evidence
+
+Existing captured proof only: on a real cluster with outside NAT, egress-off reached nothing, allowlist reached only the allowed host, and open reached everything (`positive_control: true`), so the blocked results cannot be explained by a missing route. Prompt-injection containment adds real-machine 8/8 runs and 32/32 blocked channels. Limits stay explicit: same-network traffic is not egress-filtered, gateway-DNS forwarding under rule sets is upstream #2092, and an allowlist is only as good as its list — diff plus human approval remain the keep gate. Detail: [docs/BOXD_PROOF.md](docs/BOXD_PROOF.md), [docs/PROMPT_INJECTION.md](docs/PROMPT_INJECTION.md).
 
 ## Judge packet (start here)
 

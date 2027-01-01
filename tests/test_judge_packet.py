@@ -74,10 +74,20 @@ class JudgePacketDocTest(unittest.TestCase):
                        "No rival numbers are quoted",
                        "examples/benchmark_table.py",
                        "examples/quickstart_async_postgres.py",
-                       "positive_control: true"):
+                       "positive_control: true",
+                       "Fork a running agent, isolate its egress",
+                       "not any unrelated product",
+                       "Feature status audit",
+                       "Egress containment evidence surface",
+                       "examples/clean_clone_check.py"):
             self.assertIn(needle, text)
         readme = (ROOT / "README.md").read_text()
         self.assertIn("docs/JUDGE_PACKET.md", readme)
+        self.assertIn("fork a running agent, isolate its egress", readme)
+        self.assertIn("not any unrelated product", readme)
+        self.assertIn("Feature status audit", readme)
+        self.assertIn("Egress containment evidence", readme)
+        self.assertTrue((ROOT / "examples" / "clean_clone_check.py").exists())
 
 
 if __name__ == "__main__":
