@@ -64,11 +64,12 @@
 7. Upstream findings, honestly framed (documented
    default-allow footgun refused in code; #2174/#2092
    defended): docs/UPSTREAM_FINDINGS.md.
-8. Demo video: https://www.youtube.com/watch?v=b_7iJc8HPN8
-   (v10, earlier cut; final live-capture cut pending guest/host
-   capture, so v10 stays canonical until then — no recreation
-   is dressed as live proof. Record-ready package prepared
-   31 Dec 2026, fallback pending-labelled version included.)
+8. Demo video (2:30, final cut v6, 1 Jan 2027):
+   https://github.com/stellarlumens29/branchbox/releases/download/demo-v6/branchbox-demo-final-v6-20270101.mp4
+   (guest/host proof97 + proof135, Postgres 3/3 proof131;
+   terminal scenes are captured short lines replayed and
+   labelled cut-for-time, dashboard fake-plane labelled —
+   no recreation is dressed as live proof.)
 9. Latest-virtax integration + blueprint diagnostic:
    docs/VIRTAX_LATEST_INTEGRATION.md (installer pin 0.1.27
    sha256-verified, staged upgrade guard

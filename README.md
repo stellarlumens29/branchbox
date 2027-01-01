@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/branchbox)](https://pypi.org/project/branchbox/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-**Demo (1:24, earlier cut — final live-capture cut pending, see scoreboard):** https://www.youtube.com/watch?v=b_7iJc8HPN8 ·
+**Demo (2:30, final cut v6, 1 Jan 2027):** https://github.com/stellarlumens29/branchbox/releases/download/demo-v6/branchbox-demo-final-v6-20270101.mp4 ·
 **Install:** `pip install branchbox` (0.3.0) ·
 **Judge dossier (5-min verify):** [docs/DOSSIER.md](docs/DOSSIER.md) ·
 **Live ledger:** [docs/LIVE_EVIDENCE.md](docs/LIVE_EVIDENCE.md)
