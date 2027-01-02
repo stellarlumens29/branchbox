@@ -15,14 +15,17 @@ One virtax point primitive, three governed lanes: agent branches,
 Postgres branches, and a warm ingress pool — under one
 egress/review/attestation layer, with measured proof and labelled gaps.
 
-> **Live scoreboard (pending labelled, never inflated):**
+> **Live scoreboard (captured legs, gaps labelled, never inflated):**
 > egress ✓ positive-control · eBPF ✓ live · guest/host ✓ PASS
 > 1 Jan proof97 (guest attempts=1, host attempts=59,
 > host_via=machine-list, cleanup=true; host re-verified
 > proof135 passed=true host_via=machine-list-client) ·
 > Postgres fork ✓ 3/3 1 Jan proof131 gate_3x=true ·
-> strict live score 100 mechanical (90+10 captured legs)
+> strict live score 100 mechanical (90+10 captured legs;
+> no single all-legs run claimed)
 > · 757 tests · PyPI 0.3.0
+> Judged/proven version = virtax 0.1.25; the 0.1.27 installer
+> pin is staged, unproven, and not claimed.
 >
 > **60-second check (no cluster) — pick ONE path, do not mix them:**
 > **A. PyPI install (Python 3.10+):** `pip install branchbox && branchbox doctor`
@@ -79,7 +82,9 @@ claim to be the official virtax package):
   **0.1.27** (rules 15, sha256-verified against the release
   SHA256SUMS); the proof cluster itself is not yet upgraded and
   live legs are not yet proven on 0.1.27 — upgrade path per
-  release notes is 0.1.25 -> 0.1.26 -> 0.1.27.
+  release notes is 0.1.25 -> 0.1.26 -> 0.1.27. Judged/proven
+  version = 0.1.25; the 0.1.27 pin is staged, unproven, and
+  not claimed.
 - **Guest service reaches serving:** after slimming the proof image
   (224 MB → 40.8 MB), guest echo reports `stage=serving`
   (attempts=2) and Postgres guest init passes (`row=42`).
@@ -89,8 +94,10 @@ claim to be the official virtax package):
   branch_ready, checkpoint, fork_created, marker_present,
   divergence_isolated and evidence all true, after mirror-
   registry/pre-pull/pool-cleanup plus bounded cut-short fork
-  retry and exec marker hashing (now in this repo). Not yet
-  3x consecutive, labelled as one run, never inflated.
+  retry and exec marker hashing (now in this repo). This
+  one-run result is superseded by proof131 below
+  (3/3 consecutive, gate_3x=true, 1 Jan 2027); kept here as
+  labelled single-run history, never inflated.
 - **Guest/host PASSED live (gate 1):** 1 Jan 2027 04:10 WIB,
   runner `proof97 passed=true`, guest attempts=1, host
   attempts=59, `host_via=machine-list`, `cleanup=true`, after
